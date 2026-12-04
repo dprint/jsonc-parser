@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796393261323,
+  "lastUpdate": 1796393291257,
   "repoUrl": "https://github.com/dprint/jsonc-parser",
   "entries": {
     "Benchmark": [
@@ -7399,6 +7399,102 @@ window.BENCHMARK_DATA = {
             "name": "tsconfig_json_value",
             "value": 4782.62,
             "range": "± 267.3",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dprintbot@users.noreply.github.com",
+            "name": "dprintbot",
+            "username": "dprintbot"
+          },
+          "committer": {
+            "email": "dprintbot@users.noreply.github.com",
+            "name": "dprintbot",
+            "username": "dprintbot"
+          },
+          "distinct": true,
+          "id": "a384ac67d5fead2c126b57cefcb3273d0ee1ebea",
+          "message": "0.34.1",
+          "timestamp": "2026-12-04T14:06:30Z",
+          "tree_id": "df5c6fa4a132158333a2630af2cf0364b9e4332c",
+          "url": "https://github.com/dprint/jsonc-parser/commit/a384ac67d5fead2c126b57cefcb3273d0ee1ebea"
+        },
+        "date": 1796393290556,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "citm_catalog_json_large_ast",
+            "value": 36913403.7,
+            "range": "± 3721770.29",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_serde",
+            "value": 37196187.8,
+            "range": "± 4988455.8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_serde_value",
+            "value": 44828026,
+            "range": "± 9011823.71",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_value",
+            "value": 28258058.7,
+            "range": "± 2602211.08",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "key_heavy_json_serde_struct",
+            "value": 7509547.7,
+            "range": "± 313326.3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "key_heavy_json_value",
+            "value": 15242096.2,
+            "range": "± 3550115.11",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_ast",
+            "value": 21704.68,
+            "range": "± 387.83",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_serde_value",
+            "value": 32989.44,
+            "range": "± 625.99",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_value",
+            "value": 28459.48,
+            "range": "± 653.51",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_ast",
+            "value": 3525.55,
+            "range": "± 108.32",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_serde_value",
+            "value": 3283.19,
+            "range": "± 101.38",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_value",
+            "value": 3340.88,
+            "range": "± 104.12",
             "unit": "ns/iter"
           }
         ]
