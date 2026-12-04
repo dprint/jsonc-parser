@@ -504,6 +504,10 @@ impl<'a> CharProvider<'a> for Scanner<'a> {
   fn text(&self) -> &'a str {
     self.file_text
   }
+
+  fn move_to(&mut self, byte_index: usize) {
+    self.byte_index = byte_index;
+  }
 }
 
 #[cfg(test)]
@@ -525,6 +529,33 @@ mod tests {
         Token::Comma,
       ],
     );
+  }
+
+  #[test]
+  fn it_tokenizes_text_around_escapes() {
+    // the text between the escapes is skipped over, including characters that are more than a
+    // byte right before a backslash or the closing quote, and the other kind of quote
+    assert_has_tokens(
+      r#""ab\ncdé\t€fg\\'h'ü", 'a\'"b"é\n', "\nx", "é\n€", "xéyz","#,
+      vec![
+        Token::String(Cow::Borrowed("ab\ncdé\t€fg\\'h'ü")),
+        Token::Comma,
+        Token::String(Cow::Borrowed("a'\"b\"é\n")),
+        Token::Comma,
+        Token::String(Cow::Borrowed("\nx")),
+        Token::Comma,
+        Token::String(Cow::Borrowed("é\n€")),
+        Token::Comma,
+        Token::String(Cow::Borrowed("xéyz")),
+        Token::Comma,
+      ],
+    );
+  }
+
+  #[test]
+  fn it_errors_for_an_unterminated_string_with_escapes() {
+    assert_has_error(r#""a\nbcé"#, "Unterminated string literal on line 1 column 1");
+    assert_has_error(r#""a\nbc\"#, "Unterminated string literal on line 1 column 1");
   }
 
   #[test]

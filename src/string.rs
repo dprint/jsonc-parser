@@ -55,6 +55,8 @@ pub trait CharProvider<'a> {
   fn byte_index(&self) -> usize;
   fn move_next_char(&mut self) -> Option<char>;
   fn text(&self) -> &'a str;
+  /// Moves to the character at the byte index, which is the start of a character.
+  fn move_to(&mut self, byte_index: usize);
 }
 
 #[cfg(feature = "cst")]
@@ -86,6 +88,12 @@ pub fn parse_string(text: &str) -> Result<Cow<'_, str>, ParseStringError> {
     fn text(&self) -> &'a str {
       self.text
     }
+
+    fn move_to(&mut self, byte_index: usize) {
+      self.byte_index = byte_index;
+      self.chars = self.text[byte_index..].chars();
+      self.current_char = self.chars.next();
+    }
   }
 
   let mut chars = text.chars();
@@ -110,6 +118,7 @@ pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
     chars.current_char()
   );
   let is_double_quote = chars.current_char() == Some('"');
+  let quote = if is_double_quote { b'"' } else { b'\'' };
   let mut last_start_byte_index = chars.byte_index() + 1;
   let mut text: Option<String> = None;
   let mut last_was_backslash = false;
@@ -182,8 +191,21 @@ pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
     } else if is_double_quote && current_char == '"' || !is_double_quote && current_char == '\'' {
       found_end_string = true;
       break;
+    } else if current_char == '\\' {
+      last_was_backslash = true;
     } else {
-      last_was_backslash = current_char == '\\';
+      // the text up to the next quote or backslash needs no handling, so skip to the
+      // last character before it, which is most of a string that has escapes in it
+      let text = chars.text();
+      let next = chars.byte_index() + current_char.len_utf8();
+      let end = match text.as_bytes()[next..].iter().position(|&b| b == quote || b == b'\\') {
+        Some(offset) => next + offset,
+        // unterminated, which is reported once the text runs out
+        None => text.len(),
+      };
+      if end > next {
+        chars.move_to(last_char_start(text, end));
+      }
     }
   }
 
@@ -338,4 +360,16 @@ fn parse_hex_char<'a, T: CharProvider<'a>>(chars: &mut T) -> Result<char, ParseS
     }
   };
   Ok(hex_char)
+}
+
+/// Gets the start of the character that ends before the byte index.
+///
+/// The text is searched for ascii bytes, which never appear within another character, so
+/// the byte before one ends a character.
+fn last_char_start(text: &str, end: usize) -> usize {
+  let mut start = end - 1;
+  while !text.is_char_boundary(start) {
+    start -= 1;
+  }
+  start
 }
