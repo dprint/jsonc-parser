@@ -1,11 +1,9 @@
 {
   "indentWidth": 2,
-  "exec": {
-    "cwd": "${configDir}",
-    "commands": [{
-      "command": "rustfmt --edition 2024 --config imports_granularity=item",
-      "exts": ["rs"]
-    }]
+  "rustfmt": {
+    "max_width": 120,
+    "edition": "2024",
+    "imports_granularity": "item"
   },
   "includes": ["**/*.{md,rs}"],
   "excludes": [
@@ -14,7 +12,7 @@
   ],
   "plugins": [
     "https://plugins.dprint.dev/markdown-0.22.1.wasm",
-    "https://plugins.dprint.dev/exec-0.7.2.json@6c30bd00dfb176774ece412d0fbf149478269ecc92c55ab2d6f4116938ed993e",
-    "https://plugins.dprint.dev/json-0.22.0.wasm"
+    "https://plugins.dprint.dev/json-0.22.0.wasm",
+    "npm:@dprint/rustfmt@0.7.1"
   ]
 }
