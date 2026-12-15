@@ -381,7 +381,7 @@ impl<'a> Scanner<'a> {
       } else if b >= 0x80 {
         // handle non-ASCII unicode whitespace
         let c = self.file_text[self.byte_index..].chars().next().unwrap();
-        if c.is_whitespace() {
+        if is_non_ascii_whitespace(c) {
           self.byte_index += c.len_utf8();
           continue;
         }
@@ -446,7 +446,7 @@ impl<'a> Scanner<'a> {
       } else {
         // non-ASCII: decode char
         let c = self.file_text[self.byte_index..].chars().next().unwrap();
-        if c.is_whitespace() {
+        if is_non_ascii_whitespace(c) {
           break;
         }
         if c.is_alphanumeric() {
@@ -486,6 +486,12 @@ impl<'a> Scanner<'a> {
     }
     self.current_char()
   }
+}
+
+/// Unicode whitespace, plus U+FEFF (the byte order mark), which JSON5 and ECMAScript count as
+/// whitespace even though Unicode doesn't.
+fn is_non_ascii_whitespace(c: char) -> bool {
+  c.is_whitespace() || c == '\u{FEFF}'
 }
 
 impl<'a> CharProvider<'a> for Scanner<'a> {
@@ -644,6 +650,22 @@ mod tests {
     );
     assert_has_error("//x\r@", "Unexpected token on line 2 column 1");
     assert_has_error("//x\r\n@", "Unexpected token on line 2 column 1");
+  }
+
+  #[test]
+  fn it_skips_byte_order_mark_as_whitespace() {
+    assert_has_tokens(
+      "\u{FEFF}{\u{FEFF}a\u{FEFF}:\u{FEFF}1,\u{A0}2\u{FEFF}}",
+      vec![
+        Token::OpenBrace,
+        Token::Word("a"),
+        Token::Colon,
+        Token::Number("1"),
+        Token::Comma,
+        Token::Number("2"),
+        Token::CloseBrace,
+      ],
+    );
   }
 
   fn no_extended_string_escapes() -> ScannerOptions {
