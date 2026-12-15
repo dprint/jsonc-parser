@@ -41,6 +41,19 @@ pub(crate) fn fill_bare_decimal_point(num: &str) -> std::borrow::Cow<'_, str> {
   std::borrow::Cow::Owned(filled)
 }
 
+/// Converts the digits of a hexadecimal number literal to a number, keeping the values that
+/// fit in a `u64` and `i64::MIN`, which don't fit in an `i64`, the same as the serde deserializer.
+#[cfg(feature = "serde_json")]
+pub(crate) fn hex_to_serde_number(hex_digits: &str, negative: bool) -> Option<serde_json::Number> {
+  let value = i128::from_str_radix(hex_digits, 16).ok()?;
+  let value = if negative { -value } else { value };
+  if let Ok(value) = i64::try_from(value) {
+    Some(value.into())
+  } else {
+    u64::try_from(value).ok().map(Into::into)
+  }
+}
+
 /// Represents an object that has a range in the text.
 pub trait Ranged {
   /// Gets the range.
