@@ -1505,16 +1505,9 @@ impl CstNumberLit {
     if num_str.len() > 2 && (num_str.starts_with("0x") || num_str.starts_with("0X")) {
       // parse hexadecimal and convert to decimal
       let hex_part = &num_str[2..];
-      match i64::from_str_radix(hex_part, 16) {
-        Ok(decimal_value) => {
-          let final_value = if raw.starts_with('-') {
-            -decimal_value
-          } else {
-            decimal_value
-          };
-          Some(serde_json::Value::Number(serde_json::Number::from(final_value)))
-        }
-        Err(_) => Some(serde_json::Value::String(raw)),
+      match crate::common::hex_to_serde_number(hex_part, raw.starts_with('-')) {
+        Some(number) => Some(serde_json::Value::Number(number)),
+        None => Some(serde_json::Value::String(raw)),
       }
     } else {
       // standard decimal number - strip leading + if present (serde_json doesn't accept it)
@@ -5217,6 +5210,13 @@ value3: true
       assert_eq!(value, serde_json::json!([0.5, -0.5, 5.0, 5000.0, "NaN"]));
       assert!(value[2].is_f64());
       assert_eq!(root.to_string(), "[.5, -.5, +5., 5.e3, NaN]");
+    }
+
+    #[test]
+    fn test_cst_to_serde_value_hexadecimal_numbers_outside_i64() {
+      let root = build_cst(r#"[0xFFFFFFFFFFFFFFFF, -0x8000000000000000, 0x10000000000000000]"#);
+      let value = root.to_serde_value().unwrap();
+      assert_eq!(value, serde_json::json!([u64::MAX, i64::MIN, "0x10000000000000000"]));
     }
 
     #[test]

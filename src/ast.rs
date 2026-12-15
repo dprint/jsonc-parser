@@ -74,16 +74,9 @@ impl<'a> From<Value<'a>> for serde_json::Value {
         if num_str.len() > 2 && (num_str.starts_with("0x") || num_str.starts_with("0X")) {
           // Parse hexadecimal and convert to decimal
           let hex_part = &num_str[2..];
-          match i64::from_str_radix(hex_part, 16) {
-            Ok(decimal_value) => {
-              let final_value = if num.value.starts_with('-') {
-                -decimal_value
-              } else {
-                decimal_value
-              };
-              serde_json::Value::Number(serde_json::Number::from(final_value))
-            }
-            Err(_) => serde_json::Value::String(num.value.to_string()),
+          match crate::common::hex_to_serde_number(hex_part, num.value.starts_with('-')) {
+            Some(number) => serde_json::Value::Number(number),
+            None => serde_json::Value::String(num.value.to_string()),
           }
         } else {
           // standard decimal number
@@ -670,6 +663,24 @@ mod test {
     // serde_json cannot hold Infinity, so it keeps the existing fallback to a string
     assert_eq!(serde_value, serde_json::json!([0.5, -0.5, 5.0, 5000.0, "Infinity"]));
     assert!(serde_value[2].is_f64());
+  }
+
+  #[cfg(feature = "serde_json")]
+  #[test]
+  fn it_should_coerce_hexadecimal_numbers_outside_i64_to_serde_value() {
+    let ast = parse_to_ast(
+      r#"[0xFFFFFFFFFFFFFFFF, -0x8000000000000000, 0x10000000000000000, -0x8000000000000001]"#,
+      &Default::default(),
+      &ParseOptions::default(),
+    )
+    .unwrap();
+    let serde_value: serde_json::Value = ast.value.unwrap().into();
+
+    // the values that fit in a u64 or i64 are numbers, the same as the serde deserializer
+    assert_eq!(
+      serde_value,
+      serde_json::json!([u64::MAX, i64::MIN, "0x10000000000000000", "-0x8000000000000001"])
+    );
   }
 
   #[cfg(feature = "serde_json")]
