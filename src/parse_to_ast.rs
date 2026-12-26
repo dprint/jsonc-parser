@@ -1119,4 +1119,121 @@ mod tests {
       "Expected colon after the string or word in object property on line 1 column 6",
     );
   }
+
+  #[test]
+  fn it_should_error_on_unescaped_control_characters_in_strings() {
+    use crate::ParseStringErrorKind;
+
+    let cases = [
+      // fast path (no escapes)
+      (
+        "\"a\x00b\"",
+        Range::new(2, 3),
+        "Unexpected control character in string literal on line 1 column 3",
+      ),
+      (
+        "\"a\tb\"",
+        Range::new(2, 3),
+        "Unexpected control character in string literal on line 1 column 3",
+      ),
+      (
+        "\"line1\nline2\"",
+        Range::new(6, 7),
+        "Unexpected control character in string literal on line 1 column 7",
+      ),
+      (
+        "\"line1\rline2\"",
+        Range::new(6, 7),
+        "Unexpected control character in string literal on line 1 column 7",
+      ),
+      (
+        "\"a\x1fb\"",
+        Range::new(2, 3),
+        "Unexpected control character in string literal on line 1 column 3",
+      ),
+      (
+        "{ \"k\": \"line1\nline2\" }",
+        Range::new(13, 14),
+        "Unexpected control character in string literal on line 1 column 14",
+      ),
+      // slow path (after an escape)
+      (
+        "\"\\n\x00\"",
+        Range::new(3, 4),
+        "Unexpected control character in string literal on line 1 column 4",
+      ),
+      (
+        "\"\\t\n\"",
+        Range::new(3, 4),
+        "Unexpected control character in string literal on line 1 column 4",
+      ),
+      (
+        "\"\\u0041\r\"",
+        Range::new(7, 8),
+        "Unexpected control character in string literal on line 1 column 8",
+      ),
+    ];
+
+    for (input, expected_range, expected_msg) in cases {
+      for options in [ParseOptions::default(), strict_options()] {
+        let err = parse_to_ast(input, &Default::default(), &options).err().unwrap();
+        assert!(
+          matches!(
+            err.kind(),
+            ParseErrorKind::String(ParseStringErrorKind::UnexpectedControlCharacter)
+          ),
+          "input={input:?}",
+        );
+        assert_eq!(err.range(), expected_range, "input={input:?}");
+        assert_eq!(err.to_string(), expected_msg, "input={input:?}");
+      }
+      assert_has_strict_error(input, expected_msg);
+    }
+
+    let err = parse_to_ast("'a\\'b\t'", &Default::default(), &Default::default())
+      .err()
+      .unwrap();
+    assert!(matches!(
+      err.kind(),
+      ParseErrorKind::String(ParseStringErrorKind::UnexpectedControlCharacter)
+    ));
+    assert_eq!(err.range(), Range::new(5, 6));
+    assert_eq!(
+      err.to_string(),
+      "Unexpected control character in string literal on line 1 column 6"
+    );
+  }
+
+  #[test]
+  fn it_should_parse_string_control_character_boundaries() {
+    for options in [ParseOptions::default(), strict_options()] {
+      let result = parse_to_ast(
+        "[\" ~\u{007F}\", \"\\n ~\u{007F}\", \"\\t\\n\\r\\b\\f\\u0000\\u001f\"]",
+        &Default::default(),
+        &options,
+      )
+      .unwrap();
+      let value = result.value.unwrap();
+      let elements = &value.as_array().unwrap().elements;
+      let values: Vec<_> = elements
+        .iter()
+        .map(|el| el.as_string_lit().unwrap().value.as_ref())
+        .collect();
+      assert_eq!(values, vec![" ~\u{007F}", "\n ~\u{007F}", "\t\n\r\u{08}\u{0C}\0\x1f"]);
+    }
+
+    let result = parse_to_ast(
+      "[\"\\0\", \"a\\\nb\", \"a\\\rb\", \"a\\\r\nb\"]",
+      &Default::default(),
+      &Default::default(),
+    )
+    .unwrap();
+    let value = result.value.unwrap();
+    let elements = &value.as_array().unwrap().elements;
+    let values: Vec<_> = elements
+      .iter()
+      .map(|el| el.as_string_lit().unwrap().value.as_ref())
+      .collect();
+    assert_eq!(values, vec!["\0", "ab", "ab", "ab"]);
+  }
 }

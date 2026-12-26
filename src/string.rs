@@ -14,6 +14,7 @@ pub enum ParseStringErrorKind {
   ExpectedTwoHexDigits,
   InvalidUnicodeEscapeSequence(String),
   InvalidEscape,
+  UnexpectedControlCharacter,
   UnterminatedStringLiteral,
 }
 
@@ -43,6 +44,9 @@ impl std::fmt::Display for ParseStringErrorKind {
       }
       ParseStringErrorKind::InvalidEscape => {
         write!(f, "Invalid escape")
+      }
+      ParseStringErrorKind::UnexpectedControlCharacter => {
+        write!(f, "Unexpected control character in string literal")
       }
       ParseStringErrorKind::UnterminatedStringLiteral => {
         write!(f, "Unterminated string literal")
@@ -204,12 +208,20 @@ pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
       break;
     } else if current_char == '\\' {
       last_was_backslash = true;
+    } else if current_char < ' ' {
+      return Err(ParseStringError {
+        byte_index: chars.byte_index(),
+        kind: ParseStringErrorKind::UnexpectedControlCharacter,
+      });
     } else {
-      // the text up to the next quote or backslash needs no handling, so skip to the
-      // last character before it, which is most of a string that has escapes in it
+      // the text up to the next quote, backslash, or control character needs no handling,
+      // so skip to the last character before it, which is most of a string that has escapes in it
       let text = chars.text();
       let next = chars.byte_index() + current_char.len_utf8();
-      let end = match text.as_bytes()[next..].iter().position(|&b| b == quote || b == b'\\') {
+      let end = match text.as_bytes()[next..]
+        .iter()
+        .position(|&b| b == quote || b == b'\\' || b < 0x20)
+      {
         Some(offset) => next + offset,
         // unterminated, which is reported once the text runs out
         None => text.len(),
@@ -466,5 +478,126 @@ mod tests {
     ] {
       assert_eq!(parse_string(input).unwrap(), expected, "input={input:?}");
     }
+  }
+
+  #[test]
+  fn parse_string_with_char_provider_rejects_unescaped_control_characters() {
+    for allow_extended_escapes in [true, false] {
+      for (input, expected_byte_index) in [
+        ("\"a\x00b\"", 2),
+        ("\"a\tb\"", 2),
+        ("\"line1\nline2\"", 6),
+        ("\"line1\rline2\"", 6),
+        ("\"a\x1fb\"", 2),
+        ("\"\\n\x00\"", 3),
+        ("\"\\t\n\"", 3),
+        ("\"\\u0041\r\"", 7),
+        ("\"\\nab\x1fc\"", 5),
+        ("\"\\naé\x00b\"", 6),
+      ] {
+        let mut scanner = Scanner::new(input, &Default::default());
+        assert_eq!(
+          parse_string_with_char_provider(&mut scanner, allow_extended_escapes),
+          Err(ParseStringError {
+            byte_index: expected_byte_index,
+            kind: ParseStringErrorKind::UnexpectedControlCharacter,
+          }),
+          "input={input:?}, allow_extended_escapes={allow_extended_escapes}",
+        );
+      }
+
+      for byte in 0x00u8..=0x1Fu8 {
+        let ctrl = byte as char;
+        for (input, expected_byte_index) in [
+          (format!("\"a{ctrl}b\""), 2),
+          (format!("'a{ctrl}b'"), 2),
+          (format!("\"\\n{ctrl}\""), 3),
+          (format!("\"\\naé{ctrl}b\""), 6),
+        ] {
+          let mut scanner = Scanner::new(&input, &Default::default());
+          assert_eq!(
+            parse_string_with_char_provider(&mut scanner, allow_extended_escapes),
+            Err(ParseStringError {
+              byte_index: expected_byte_index,
+              kind: ParseStringErrorKind::UnexpectedControlCharacter,
+            }),
+            "byte=0x{byte:02x}, input={input:?}, allow_extended_escapes={allow_extended_escapes}",
+          );
+        }
+      }
+    }
+
+    for (input, expected_byte_index) in [("'a\\'b\t'", 5), ("\"a\\\n\tb\"", 4), ("\"a\\\r\n\nb\"", 5)] {
+      let mut scanner = Scanner::new(input, &Default::default());
+      assert_eq!(
+        parse_string_with_char_provider(&mut scanner, true),
+        Err(ParseStringError {
+          byte_index: expected_byte_index,
+          kind: ParseStringErrorKind::UnexpectedControlCharacter,
+        }),
+        "input={input:?}",
+      );
+    }
+  }
+
+  #[test]
+  fn parse_string_with_char_provider_accepts_boundary_and_escaped_control_chars() {
+    for allow_extended_escapes in [true, false] {
+      for (input, expected) in [
+        ("\" ~\u{007F}\"", " ~\u{007F}"),
+        ("\"\\n ~\u{007F}\"", "\n ~\u{007F}"),
+        (r#""\t\n\r\b\f\u0000\u001f""#, "\t\n\r\u{08}\u{0C}\0\x1f"),
+      ] {
+        let mut scanner = Scanner::new(input, &Default::default());
+        assert_eq!(
+          parse_string_with_char_provider(&mut scanner, allow_extended_escapes).unwrap(),
+          expected,
+          "input={input:?}, allow_extended_escapes={allow_extended_escapes}",
+        );
+      }
+    }
+
+    for (input, expected) in [
+      (r#""\0\v\x00\x1f""#, "\0\u{0B}\0\x1f"),
+      ("\"a\\\nb\"", "ab"),
+      ("\"a\\\rb\"", "ab"),
+      ("\"a\\\r\nb\"", "ab"),
+    ] {
+      let mut scanner = Scanner::new(input, &Default::default());
+      assert_eq!(
+        parse_string_with_char_provider(&mut scanner, true).unwrap(),
+        expected,
+        "input={input:?}",
+      );
+    }
+  }
+
+  #[cfg(feature = "cst")]
+  #[test]
+  fn parse_string_rejects_unescaped_control_characters() {
+    for (input, expected_byte_index) in [
+      ("\"a\nb\"", 2),
+      ("\"a\x00b\"", 2),
+      ("\"a\tb\"", 2),
+      ("\"a\rb\"", 2),
+      ("\"a\x1fb\"", 2),
+      ("\"\\n\x00\"", 3),
+      ("\"\\t\n\"", 3),
+      ("\"\\u0041\r\"", 7),
+      ("'a\\'b\t'", 5),
+      ("\"\\naé\x00b\"", 6),
+    ] {
+      assert_eq!(
+        parse_string(input),
+        Err(ParseStringError {
+          byte_index: expected_byte_index,
+          kind: ParseStringErrorKind::UnexpectedControlCharacter,
+        }),
+        "input={input:?}",
+      );
+    }
+
+    assert_eq!(parse_string("\" ~\u{007F}\"").unwrap(), " ~\u{007F}");
+    assert_eq!(parse_string("\"\\n ~\u{007F}\"").unwrap(), "\n ~\u{007F}");
   }
 }
