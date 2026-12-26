@@ -432,12 +432,14 @@ impl<'a> Scanner<'a> {
       let b = self.bytes[self.byte_index];
       if b < 0x80 {
         // ASCII fast path
-        if is_ascii_whitespace(b) || b == b':' {
-          break;
-        }
         // `$` is valid anywhere in a JSON5 (ECMAScript) identifier
         if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'$' {
           self.byte_index += 1;
+        } else if is_ascii_whitespace(b)
+          || matches!(b, b':' | b',' | b'{' | b'}' | b'[' | b']')
+          || (b == b'/' && matches!(self.bytes.get(self.byte_index + 1), Some(b'/' | b'*')))
+        {
+          break;
         } else {
           return Err(self.create_error_for_current_token(ParseErrorKind::UnexpectedToken));
         }
@@ -929,6 +931,126 @@ mod tests {
       vec![Token::OpenBracket, Token::Word("a"), Token::CloseBracket],
     );
     assert_has_error("{a\x08: 1}", "Unexpected token on line 1 column 2");
+  }
+
+  #[test]
+  fn it_ends_word_at_comments_and_structural_punctuation() {
+    assert_has_tokens(
+      "{ foo/*comment*/: 1 }",
+      vec![
+        Token::OpenBrace,
+        Token::Word("foo"),
+        Token::CommentBlock("comment"),
+        Token::Colon,
+        Token::Number("1"),
+        Token::CloseBrace,
+      ],
+    );
+    assert_has_tokens(
+      "{ foo//comment\n: 1 }",
+      vec![
+        Token::OpenBrace,
+        Token::Word("foo"),
+        Token::CommentLine("comment"),
+        Token::Colon,
+        Token::Number("1"),
+        Token::CloseBrace,
+      ],
+    );
+    assert_has_tokens(
+      "{ foo//comment\r: 1, bar//comment\r\n: 2 }",
+      vec![
+        Token::OpenBrace,
+        Token::Word("foo"),
+        Token::CommentLine("comment"),
+        Token::Colon,
+        Token::Number("1"),
+        Token::Comma,
+        Token::Word("bar"),
+        Token::CommentLine("comment"),
+        Token::Colon,
+        Token::Number("2"),
+        Token::CloseBrace,
+      ],
+    );
+    assert_has_tokens(
+      "{ café/*comment*/: 1, café//comment\n: 2 }",
+      vec![
+        Token::OpenBrace,
+        Token::Word("café"),
+        Token::CommentBlock("comment"),
+        Token::Colon,
+        Token::Number("1"),
+        Token::Comma,
+        Token::Word("café"),
+        Token::CommentLine("comment"),
+        Token::Colon,
+        Token::Number("2"),
+        Token::CloseBrace,
+      ],
+    );
+    assert_has_tokens(
+      "[foo]",
+      vec![Token::OpenBracket, Token::Word("foo"), Token::CloseBracket],
+    );
+    assert_has_tokens(
+      "[café]",
+      vec![Token::OpenBracket, Token::Word("café"), Token::CloseBracket],
+    );
+    assert_has_tokens(
+      r#"{"a": foo}"#,
+      vec![
+        Token::OpenBrace,
+        Token::String(Cow::Borrowed("a")),
+        Token::Colon,
+        Token::Word("foo"),
+        Token::CloseBrace,
+      ],
+    );
+    assert_has_tokens(
+      r#"{"a": foo, "b": 1}"#,
+      vec![
+        Token::OpenBrace,
+        Token::String(Cow::Borrowed("a")),
+        Token::Colon,
+        Token::Word("foo"),
+        Token::Comma,
+        Token::String(Cow::Borrowed("b")),
+        Token::Colon,
+        Token::Number("1"),
+        Token::CloseBrace,
+      ],
+    );
+    assert_has_tokens(
+      "{ foo{}, bar[] }",
+      vec![
+        Token::OpenBrace,
+        Token::Word("foo"),
+        Token::OpenBrace,
+        Token::CloseBrace,
+        Token::Comma,
+        Token::Word("bar"),
+        Token::OpenBracket,
+        Token::CloseBracket,
+        Token::CloseBrace,
+      ],
+    );
+
+    // a lone slash that does not start a comment does not split the word
+    let mut scanner = Scanner::new("foo/bar", &Default::default());
+    let err = scanner.scan().unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::UnexpectedToken));
+    assert_eq!(err.range(), Range::new(0, 3));
+
+    assert_has_error("{ foo/bar: 1 }", "Unexpected token on line 1 column 3");
+    assert_has_error("{ foo/: 1 }", "Unexpected token on line 1 column 3");
+    assert_has_error("foo/", "Unexpected token on line 1 column 1");
+    assert_has_error("{ café/bar: 1 }", "Unexpected token on line 1 column 3");
+    assert_has_error("{ a&b: 1 }", "Unexpected token on line 1 column 3");
+    assert_has_error("{ foo\"bar\": 1 }", "Unexpected token on line 1 column 3");
+    assert_has_error("{ foo'bar': 1 }", "Unexpected token on line 1 column 3");
+    assert_has_error("@", "Unexpected token on line 1 column 1");
+    assert_has_error("{ foo/*unterminated", "Unterminated comment block on line 1 column 6");
   }
 
   fn assert_has_tokens(text: &str, tokens: Vec<Token>) {

@@ -1270,6 +1270,52 @@ mod tests {
     ));
   }
 
+  #[test]
+  fn it_should_parse_loose_property_name_followed_by_comment() {
+    let result = parse_to_serde_value::<SerdeValue>(
+      "{ foo/*comment*/: 1, bar//comment\n: 2, café/*comment*/: 3 }",
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(result, serde_json::json!({ "foo": 1, "bar": 2, "café": 3 }));
+
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    struct Config {
+      foo: u32,
+      bar: u32,
+    }
+    let config: Config = parse_to_serde_value("{ foo/*comment*/: 1, bar//comment\n: 2 }", &Default::default()).unwrap();
+    assert_eq!(config, Config { foo: 1, bar: 2 });
+
+    assert_has_error("{ foo/bar: 1 }", "Unexpected token on line 1 column 3");
+    assert_has_error("{ a&b: 1 }", "Unexpected token on line 1 column 3");
+  }
+
+  #[test]
+  fn it_should_report_unexpected_word_before_structural_punctuation() {
+    for (text, expected_range, expected_msg) in [
+      ("[foo]", Range::new(1, 4), "Unexpected word on line 1 column 2"),
+      (r#"{"a": foo}"#, Range::new(6, 9), "Unexpected word on line 1 column 7"),
+      (
+        r#"{"a": foo, "b": 1}"#,
+        Range::new(6, 9),
+        "Unexpected word on line 1 column 7",
+      ),
+    ] {
+      let err = parse_to_serde_value::<SerdeValue>(text, &Default::default()).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::UnexpectedWord), "input: {text}");
+      assert_eq!(err.range(), expected_range, "input: {text}");
+      assert_eq!(err.to_string(), expected_msg, "input: {text}");
+    }
+
+    assert_has_strict_error(r#"{"a": NaN}"#, "Unexpected word on line 1 column 7");
+    assert_has_error(
+      "{ foo{} }",
+      "Expected colon after the string or word in object property on line 1 column 6",
+    );
+  }
+
   #[track_caller]
   fn assert_has_strict_error(text: &str, message: &str) {
     match parse_to_serde_value_strict::<SerdeValue>(text) {
