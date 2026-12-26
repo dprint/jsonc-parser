@@ -232,6 +232,10 @@ fn visit_number<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value,
   let num_str = raw.trim_start_matches('+');
 
   if let Ok(v) = num_str.parse::<i64>() {
+    // `-0` parses as `0i64` and loses the sign; visit `-0.0` to match serde_json
+    if v == 0 && num_str.starts_with('-') {
+      return visitor.visit_f64(-0.0);
+    }
     return visitor.visit_i64(v);
   }
   if let Ok(v) = num_str.parse::<u64>() {
@@ -589,6 +593,233 @@ mod tests {
     let result = parse_to_serde_value::<SerdeValue>(r#"[.5, -.5, 5., 5.e3]"#, &Default::default()).unwrap();
     assert_eq!(result, serde_json::json!([0.5, -0.5, 5.0, 5000.0]));
     assert!(result[2].is_f64());
+  }
+
+  #[test]
+  fn it_should_parse_negative_zero() {
+    let options = ParseOptions::default();
+
+    let val_f64: f64 = parse_to_serde_value("-0", &options).unwrap();
+    assert_eq!(val_f64, 0.0);
+    assert!(val_f64.is_sign_negative());
+    let sj_f64: f64 = serde_json::from_str("-0").unwrap();
+    assert!(sj_f64.is_sign_negative());
+
+    let val_f32: f32 = parse_to_serde_value("-0", &options).unwrap();
+    assert_eq!(val_f32, 0.0);
+    assert!(val_f32.is_sign_negative());
+    let sj_f32: f32 = serde_json::from_str("-0").unwrap();
+    assert!(sj_f32.is_sign_negative());
+
+    let val: SerdeValue = parse_to_serde_value("-0", &options).unwrap();
+    let sj_val: SerdeValue = serde_json::from_str("-0").unwrap();
+    assert!(val.is_f64());
+    assert!(!val.is_i64());
+    assert!(!val.is_u64());
+    assert!(val.as_f64().unwrap().is_sign_negative());
+    assert_eq!(val, sj_val);
+    assert_eq!(val.to_string(), sj_val.to_string());
+
+    let strict_val: SerdeValue = parse_to_serde_value_strict("-0").unwrap();
+    assert!(strict_val.is_f64());
+    assert!(strict_val.as_f64().unwrap().is_sign_negative());
+    let strict_f64: f64 = parse_to_serde_value_strict("-0").unwrap();
+    assert!(strict_f64.is_sign_negative());
+
+    let arr: Vec<f64> = parse_to_serde_value("[-0, 0]", &options).unwrap();
+    assert!(arr[0].is_sign_negative());
+    assert!(arr[1].is_sign_positive());
+
+    let opt: Option<f64> = parse_to_serde_value("-0", &options).unwrap();
+    assert!(opt.unwrap().is_sign_negative());
+
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    struct WithIgnored {
+      kept: f64,
+    }
+    let obj: WithIgnored = parse_to_serde_value(r#"{ "kept": -0, "ignored": -0 }"#, &options).unwrap();
+    assert!(obj.kept.is_sign_negative());
+
+    // serde_json rejects `-0` for 8..64-bit ints and u128 (and from_value rejects i128 too)
+    assert!(serde_json::from_str::<i8>("-0").is_err());
+    assert!(serde_json::from_str::<i16>("-0").is_err());
+    assert!(serde_json::from_str::<i32>("-0").is_err());
+    assert!(serde_json::from_str::<i64>("-0").is_err());
+    assert!(serde_json::from_str::<u8>("-0").is_err());
+    assert!(serde_json::from_str::<u16>("-0").is_err());
+    assert!(serde_json::from_str::<u32>("-0").is_err());
+    assert!(serde_json::from_str::<u64>("-0").is_err());
+    assert!(serde_json::from_str::<u128>("-0").is_err());
+    assert!(serde_json::from_value::<i128>(sj_val).is_err());
+
+    for err in [
+      parse_to_serde_value::<i8>("-0", &options).unwrap_err(),
+      parse_to_serde_value::<i16>("-0", &options).unwrap_err(),
+      parse_to_serde_value::<i32>("-0", &options).unwrap_err(),
+      parse_to_serde_value::<i64>("-0", &options).unwrap_err(),
+      parse_to_serde_value::<i128>("-0", &options).unwrap_err(),
+      parse_to_serde_value::<u8>("-0", &options).unwrap_err(),
+      parse_to_serde_value::<u16>("-0", &options).unwrap_err(),
+      parse_to_serde_value::<u32>("-0", &options).unwrap_err(),
+      parse_to_serde_value::<u64>("-0", &options).unwrap_err(),
+      parse_to_serde_value::<u128>("-0", &options).unwrap_err(),
+    ] {
+      assert_eq!(err.range(), Range::new(0, 2));
+      assert_eq!(err.line_display(), 1);
+      assert_eq!(err.column_display(), 1);
+      assert!(err.to_string().contains("invalid type"), "got: {}", err);
+    }
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct IntField {
+      v: i64,
+    }
+    let err = parse_to_serde_value::<IntField>("{\n  \"v\": -0\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(9, 11));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 8);
+    assert!(err.to_string().contains("invalid type"), "got: {}", err);
+  }
+
+  #[test]
+  fn it_should_parse_all_forms_of_zero_consistently() {
+    let options = ParseOptions::default();
+
+    let assert_neg_zero_value = |v: &SerdeValue, raw: &str| {
+      assert!(v.is_f64(), "expected f64 for {raw}, got {v:?}");
+      assert!(!v.is_i64(), "expected !is_i64 for {raw}, got {v:?}");
+      assert!(!v.is_u64(), "expected !is_u64 for {raw}, got {v:?}");
+      let f = v.as_f64().unwrap();
+      assert_eq!(f, 0.0, "expected 0.0 for {raw}");
+      assert!(f.is_sign_negative(), "expected -0.0 for {raw}");
+    };
+
+    let assert_pos_float_zero_value = |v: &SerdeValue, raw: &str| {
+      assert!(v.is_f64(), "expected f64 for {raw}, got {v:?}");
+      assert!(!v.is_i64(), "expected !is_i64 for {raw}, got {v:?}");
+      assert!(!v.is_u64(), "expected !is_u64 for {raw}, got {v:?}");
+      let f = v.as_f64().unwrap();
+      assert_eq!(f, 0.0, "expected 0.0 for {raw}");
+      assert!(f.is_sign_positive(), "expected +0.0 for {raw}");
+    };
+
+    let assert_int_zero_value = |v: &SerdeValue, raw: &str| {
+      assert!(v.is_i64(), "expected is_i64 for {raw}, got {v:?}");
+      assert!(v.is_u64(), "expected is_u64 for {raw}, got {v:?}");
+      assert!(!v.is_f64(), "expected !is_f64 for {raw}, got {v:?}");
+      assert_eq!(v.as_i64(), Some(0), "expected 0 for {raw}");
+    };
+
+    for raw in [
+      "-0", "-0.0", "-0.", "-.0", "-0e0", "-0E0", "-0e+0", "-0e-0", "-0.0e0", "-0.e0", "-.0e0",
+    ] {
+      let val: SerdeValue = parse_to_serde_value(raw, &options).unwrap();
+      assert_neg_zero_value(&val, raw);
+
+      let f64_val: f64 = parse_to_serde_value(raw, &options).unwrap();
+      assert_eq!(f64_val, 0.0);
+      assert!(f64_val.is_sign_negative(), "expected -0.0f64 for {raw}");
+
+      let f32_val: f32 = parse_to_serde_value(raw, &options).unwrap();
+      assert_eq!(f32_val, 0.0);
+      assert!(f32_val.is_sign_negative(), "expected -0.0f32 for {raw}");
+
+      assert!(parse_to_serde_value::<i64>(raw, &options).is_err(), "{raw}");
+      assert!(parse_to_serde_value::<u64>(raw, &options).is_err(), "{raw}");
+
+      if let Ok(sj_val) = serde_json::from_str::<SerdeValue>(raw) {
+        assert_neg_zero_value(&sj_val, raw);
+        assert_eq!(val, sj_val, "{raw}");
+      }
+
+      #[cfg(feature = "serde_json")]
+      {
+        let ast = crate::parse_to_ast(raw, &Default::default(), &options).unwrap();
+        let ast_val: SerdeValue = ast.value.unwrap().into();
+        assert_neg_zero_value(&ast_val, raw);
+        assert_eq!(val, ast_val, "{raw}");
+      }
+
+      #[cfg(all(feature = "cst", feature = "serde_json"))]
+      {
+        let cst = crate::cst::CstRootNode::parse(raw, &options).unwrap();
+        let cst_val = cst.to_serde_value().unwrap();
+        assert_neg_zero_value(&cst_val, raw);
+        assert_eq!(val, cst_val, "{raw}");
+      }
+    }
+
+    for raw in ["0.0", "+0.0", "0.", "+0.", ".0", "+.0", "0e0", "+0e0"] {
+      let val: SerdeValue = parse_to_serde_value(raw, &options).unwrap();
+      assert_pos_float_zero_value(&val, raw);
+
+      let f64_val: f64 = parse_to_serde_value(raw, &options).unwrap();
+      assert_eq!(f64_val, 0.0);
+      assert!(f64_val.is_sign_positive(), "expected +0.0f64 for {raw}");
+
+      let f32_val: f32 = parse_to_serde_value(raw, &options).unwrap();
+      assert_eq!(f32_val, 0.0);
+      assert!(f32_val.is_sign_positive(), "expected +0.0f32 for {raw}");
+
+      assert!(parse_to_serde_value::<i64>(raw, &options).is_err(), "{raw}");
+      assert!(parse_to_serde_value::<u64>(raw, &options).is_err(), "{raw}");
+
+      #[cfg(feature = "serde_json")]
+      {
+        let ast = crate::parse_to_ast(raw, &Default::default(), &options).unwrap();
+        let ast_val: SerdeValue = ast.value.unwrap().into();
+        assert_pos_float_zero_value(&ast_val, raw);
+        assert_eq!(val, ast_val, "{raw}");
+      }
+
+      #[cfg(all(feature = "cst", feature = "serde_json"))]
+      {
+        let cst = crate::cst::CstRootNode::parse(raw, &options).unwrap();
+        let cst_val = cst.to_serde_value().unwrap();
+        assert_pos_float_zero_value(&cst_val, raw);
+        assert_eq!(val, cst_val, "{raw}");
+      }
+    }
+
+    // hex `-0x0` stays integer `0` to match AST and CST
+    for raw in ["0", "+0", "0x0", "+0x0", "-0x0", "-0X0", "-0x00"] {
+      let val: SerdeValue = parse_to_serde_value(raw, &options).unwrap();
+      assert_int_zero_value(&val, raw);
+
+      let f64_val: f64 = parse_to_serde_value(raw, &options).unwrap();
+      assert_eq!(f64_val, 0.0);
+      assert!(f64_val.is_sign_positive(), "expected +0.0f64 for {raw}");
+
+      let f32_val: f32 = parse_to_serde_value(raw, &options).unwrap();
+      assert_eq!(f32_val, 0.0);
+      assert!(f32_val.is_sign_positive(), "expected +0.0f32 for {raw}");
+
+      assert_eq!(parse_to_serde_value::<i64>(raw, &options).unwrap(), 0);
+      assert_eq!(parse_to_serde_value::<i32>(raw, &options).unwrap(), 0);
+      assert_eq!(parse_to_serde_value::<u64>(raw, &options).unwrap(), 0);
+      assert_eq!(parse_to_serde_value::<u32>(raw, &options).unwrap(), 0);
+      assert_eq!(parse_to_serde_value::<i128>(raw, &options).unwrap(), 0);
+      assert_eq!(parse_to_serde_value::<u128>(raw, &options).unwrap(), 0);
+
+      #[cfg(feature = "serde_json")]
+      {
+        let ast = crate::parse_to_ast(raw, &Default::default(), &options).unwrap();
+        let ast_val: SerdeValue = ast.value.unwrap().into();
+        assert_int_zero_value(&ast_val, raw);
+        assert_eq!(val, ast_val, "{raw}");
+      }
+
+      #[cfg(all(feature = "cst", feature = "serde_json"))]
+      {
+        let cst = crate::cst::CstRootNode::parse(raw, &options).unwrap();
+        let cst_val = cst.to_serde_value().unwrap();
+        assert_int_zero_value(&cst_val, raw);
+        assert_eq!(val, cst_val, "{raw}");
+      }
+    }
   }
 
   #[test]
