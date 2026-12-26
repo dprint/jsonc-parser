@@ -174,17 +174,17 @@ fn deserialize_token<'de, V: Visitor<'de>>(
     },
     Token::OpenBracket => {
       parser.enter_container()?;
-      let finished = Cell::new(false);
+      let seq_state = Cell::new(SeqState::BeforeFirst);
       let result = visitor.visit_seq(ScannerSeqAccess {
         parser,
-        first: true,
-        finished: &finished,
+        state: &seq_state,
       });
-      if result.is_ok() && !finished.get() {
-        if let Err(e) = drain_array(parser) {
-          parser.exit_container();
-          return Err(e);
-        }
+      if result.is_ok()
+        && seq_state.get() != SeqState::Finished
+        && let Err(e) = drain_array(parser, seq_state.get() == SeqState::BeforeFirst)
+      {
+        parser.exit_container();
+        return Err(e);
       }
       parser.exit_container();
       result
@@ -259,10 +259,16 @@ fn number_out_of_range_error() -> ParseError {
 // array handling
 
 /// Consumes remaining array elements and the closing `]` when a visitor
-/// (e.g. for a tuple) stops reading before the end of the array.
-fn drain_array(parser: &mut JsoncParser) -> Result<(), ParseError> {
+/// (e.g. for a tuple or zero-length array) stops reading before the end of the array.
+fn drain_array(parser: &mut JsoncParser, mut first: bool) -> Result<(), ParseError> {
   loop {
-    match parser.scan_array_comma()? {
+    let token = if first {
+      first = false;
+      parser.scan()?
+    } else {
+      parser.scan_array_comma()?
+    };
+    match token {
       Some(Token::CloseBracket) => return Ok(()),
       Some(token) => {
         parser.put_back(token);
@@ -279,29 +285,35 @@ fn drain_array(parser: &mut JsoncParser) -> Result<(), ParseError> {
   }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SeqState {
+  BeforeFirst,
+  AfterElement,
+  Finished,
+}
+
 struct ScannerSeqAccess<'a, 'b> {
   parser: &'b mut JsoncParser<'a>,
-  first: bool,
-  finished: &'b Cell<bool>,
+  state: &'b Cell<SeqState>,
 }
 
 impl<'de, 'b> SeqAccess<'de> for ScannerSeqAccess<'de, 'b> {
   type Error = ParseError;
 
   fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
-    let token = if self.first {
-      self.first = false;
-      self.parser.scan()?
-    } else {
-      self.parser.scan_array_comma()?
+    let token = match self.state.get() {
+      SeqState::BeforeFirst => self.parser.scan()?,
+      SeqState::AfterElement => self.parser.scan_array_comma()?,
+      SeqState::Finished => return Ok(None),
     };
 
     match token {
       Some(Token::CloseBracket) => {
-        self.finished.set(true);
+        self.state.set(SeqState::Finished);
         Ok(None)
       }
       Some(token) => {
+        self.state.set(SeqState::AfterElement);
         self.parser.put_back(token);
         seed.deserialize(&mut *self.parser).map(Some)
       }
@@ -1105,6 +1117,99 @@ mod tests {
     assert_has_strict_drain_error::<(u32,)>("[1 2]", "Expected comma on line 1 column 3");
     // the drained element here ends with a `}`
     assert_has_strict_drain_error::<(u32, SerdeValue)>(r#"[1, {"a":2} 3]"#, "Expected comma on line 1 column 12");
+  }
+
+  #[test]
+  fn draining_array_after_zero_element_sequence_visitor() {
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    struct Empty();
+
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    enum E {
+      Empty(),
+    }
+
+    #[track_caller]
+    fn assert_cases<T: ::serde::de::DeserializeOwned + std::fmt::Debug + PartialEq>(
+      expected: T,
+      wrap: impl Fn(&str) -> String,
+      col_offset: usize,
+    ) {
+      let default_opts = ParseOptions::default();
+      let strict_opts = strict_options();
+
+      let input = wrap("[]");
+      assert_eq!(parse_to_serde_value::<T>(&input, &default_opts).unwrap(), expected);
+      assert_eq!(parse_to_serde_value::<T>(&input, &strict_opts).unwrap(), expected);
+
+      for arr in ["[,]", "[, 1]"] {
+        let input = wrap(arr);
+        let expected_msg = format!("Unexpected comma on line 1 column {}", 2 + col_offset);
+        for opts in [&default_opts, &strict_opts] {
+          let err = parse_to_serde_value::<T>(&input, opts).unwrap_err();
+          assert!(
+            matches!(err.kind(), ParseErrorKind::UnexpectedComma),
+            "input: {input}, got: {err}"
+          );
+          assert_eq!(err.to_string(), expected_msg, "input: {input}");
+        }
+      }
+
+      let input = wrap("[1]");
+      assert_eq!(parse_to_serde_value::<T>(&input, &default_opts).unwrap(), expected);
+      assert_eq!(parse_to_serde_value::<T>(&input, &strict_opts).unwrap(), expected);
+
+      let input = wrap("[1 2]");
+      assert_eq!(parse_to_serde_value::<T>(&input, &default_opts).unwrap(), expected);
+      let err = parse_to_serde_value::<T>(&input, &strict_opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::ExpectedComma), "got: {err}");
+      assert_eq!(
+        err.to_string(),
+        format!("Expected comma on line 1 column {}", 3 + col_offset)
+      );
+
+      let input = wrap("[1,]");
+      assert_eq!(parse_to_serde_value::<T>(&input, &default_opts).unwrap(), expected);
+      let err = parse_to_serde_value::<T>(&input, &strict_opts).unwrap_err();
+      assert!(
+        matches!(err.kind(), ParseErrorKind::TrailingCommasNotAllowed),
+        "got: {err}"
+      );
+      assert_eq!(
+        err.to_string(),
+        format!("Trailing commas are not allowed on line 1 column {}", 3 + col_offset)
+      );
+
+      let input = wrap("[");
+      let expected_msg = format!("Unterminated array on line 1 column {}", 2 + col_offset);
+      for opts in [&default_opts, &strict_opts] {
+        let err = parse_to_serde_value::<T>(&input, opts).unwrap_err();
+        assert!(
+          matches!(err.kind(), ParseErrorKind::UnterminatedArray),
+          "input: {input}, got: {err}"
+        );
+        assert_eq!(err.to_string(), expected_msg, "input: {input}");
+      }
+    }
+
+    assert_cases::<[u8; 0]>([], |s| s.to_string(), 0);
+    assert_cases(Empty(), |s| s.to_string(), 0);
+    assert_cases(
+      E::Empty(),
+      |s| {
+        if s == "[" {
+          r#"{"Empty": ["#.to_string()
+        } else {
+          format!(r#"{{"Empty": {s}}}"#)
+        }
+      },
+      10,
+    );
+
+    assert_depth_zero_after_enum_err::<[u8; 0]>("[,]", &strict_options());
+    assert_depth_zero_after_enum_err::<E>(r#"{"Empty": [,]}"#, &strict_options());
   }
 
   #[test]
