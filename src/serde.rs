@@ -6,6 +6,7 @@ use ::serde::de::EnumAccess;
 use ::serde::de::IntoDeserializer;
 use ::serde::de::MapAccess;
 use ::serde::de::SeqAccess;
+use ::serde::de::Unexpected;
 use ::serde::de::VariantAccess;
 use ::serde::de::Visitor;
 use ::serde::forward_to_deserialize_any;
@@ -65,12 +66,14 @@ pub fn parse_to_serde_value<T: ::serde::de::DeserializeOwned>(
   let mut parser = JsoncParser::new(text, parse_options);
 
   let token = parser.scan()?;
+  let value_start = parser.scanner.token_start();
   match token {
     Some(token) => parser.put_back(token),
     None => parser.put_back(Token::Null),
   }
 
-  let value = T::deserialize(&mut parser)?;
+  let value = T::deserialize(&mut parser)
+    .map_err(|e| e.with_position(Range::new(value_start, parser.scanner.token_end()), text))?;
   if parser.scan()?.is_some() {
     return Err(
       parser
@@ -192,9 +195,11 @@ fn deserialize_token<'de, V: Visitor<'de>>(
     Token::OpenBrace => {
       parser.enter_container()?;
       let map_state = Cell::new(MapState::BeforeFirst);
+      let last_key_range = Cell::new(None);
       let result = visitor.visit_map(ScannerMapAccess {
         parser,
         state: &map_state,
+        last_key_range: &last_key_range,
       });
       if result.is_ok()
         && map_state.get() != MapState::Finished
@@ -204,11 +209,28 @@ fn deserialize_token<'de, V: Visitor<'de>>(
         return Err(e);
       }
       parser.exit_container();
-      result
+      // errors raised immediately after next_key_seed (e.g. duplicate_field) belong to that key
+      let err_range = last_key_range.get().unwrap_or(token_range);
+      return result.map_err(|e| e.with_position(err_range, text));
     }
     other => return Err(parser.unexpected_token_error(&other)),
   };
   result.map_err(|e| e.with_position(token_range, text))
+}
+
+fn deserialize_value<'de, T: DeserializeSeed<'de>>(
+  parser: &mut JsoncParser<'de>,
+  seed: T,
+) -> Result<T::Value, ParseError> {
+  let token = parser.scan()?;
+  let value_start = parser.scanner.token_start();
+  let text = parser.text;
+  if let Some(token) = token {
+    parser.put_back(token);
+  }
+  seed
+    .deserialize(&mut *parser)
+    .map_err(|e| e.with_position(Range::new(value_start, parser.scanner.token_end()), text))
 }
 
 // number handling
@@ -325,8 +347,13 @@ impl<'de, 'b> SeqAccess<'de> for ScannerSeqAccess<'de, 'b> {
       }
       Some(token) => {
         self.state.set(SeqState::AfterElement);
+        let value_start = self.parser.scanner.token_start();
+        let text = self.parser.text;
         self.parser.put_back(token);
-        seed.deserialize(&mut *self.parser).map(Some)
+        seed
+          .deserialize(&mut *self.parser)
+          .map(Some)
+          .map_err(|e| e.with_position(Range::new(value_start, self.parser.scanner.token_end()), text))
       }
       None => Err(
         self
@@ -377,6 +404,7 @@ enum MapState {
 struct ScannerMapAccess<'a, 'b> {
   parser: &'b mut JsoncParser<'a>,
   state: &'b Cell<MapState>,
+  last_key_range: &'b Cell<Option<Range>>,
 }
 
 impl<'de, 'b> MapAccess<'de> for ScannerMapAccess<'de, 'b> {
@@ -386,6 +414,7 @@ impl<'de, 'b> MapAccess<'de> for ScannerMapAccess<'de, 'b> {
     let first = match self.state.get() {
       MapState::BeforeFirst => true,
       MapState::PendingValue => {
+        self.last_key_range.set(None);
         self.parser.scan_object_colon()?;
         self.state.set(MapState::AfterEntry);
         <::serde::de::IgnoredAny as ::serde::Deserialize>::deserialize(&mut *self.parser)?;
@@ -399,26 +428,167 @@ impl<'de, 'b> MapAccess<'de> for ScannerMapAccess<'de, 'b> {
     match key {
       None => {
         self.state.set(MapState::Finished);
+        self.last_key_range.set(None);
         Ok(None)
       }
       Some(key) => {
+        let key_range = Range::new(self.parser.scanner.token_start(), self.parser.scanner.token_end());
+        let text = self.parser.text;
         self.state.set(MapState::PendingValue);
+        self.last_key_range.set(Some(key_range));
         // borrow the key from the source when it's clean, only allocating for
         // owned (escaped) keys — mirrors the value path's `Cow` keys
         seed
-          .deserialize(<Cow<'de, str> as IntoDeserializer<Self::Error>>::into_deserializer(
-            key.into_cow(),
-          ))
+          .deserialize(MapKeyDeserializer(key.into_cow()))
           .map(Some)
+          .map_err(|e| e.with_position(key_range, text))
       }
     }
   }
 
   fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+    self.last_key_range.set(None);
     self.parser.scan_object_colon()?;
     self.state.set(MapState::AfterEntry);
-    seed.deserialize(&mut *self.parser)
+    deserialize_value(self.parser, seed)
   }
+}
+
+struct MapKeyDeserializer<'de>(Cow<'de, str>);
+
+macro_rules! deserialize_int_key {
+  ($method:ident, $visit:ident, $ty:ty, $signed:expr) => {
+    fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      let s = self.0.as_ref();
+      if is_valid_json_int(s, $signed)
+        && let Ok(v) = s.parse::<$ty>()
+      {
+        return visitor.$visit(v);
+      }
+      Err(::serde::de::Error::invalid_type(Unexpected::Str(&self.0), &visitor))
+    }
+  };
+}
+
+macro_rules! deserialize_float_key {
+  ($method:ident, $visit:ident, $ty:ty) => {
+    fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      let s = self.0.as_ref();
+      if is_valid_json_float(s)
+        && let Ok(v) = s.parse::<$ty>()
+        && v.is_finite()
+      {
+        return visitor.$visit(v);
+      }
+      Err(::serde::de::Error::invalid_type(Unexpected::Str(&self.0), &visitor))
+    }
+  };
+}
+
+impl<'de> ::serde::Deserializer<'de> for MapKeyDeserializer<'de> {
+  type Error = ParseError;
+
+  fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    match self.0 {
+      Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
+      Cow::Owned(s) => visitor.visit_string(s),
+    }
+  }
+
+  fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    match self.0.as_ref() {
+      "true" => visitor.visit_bool(true),
+      "false" => visitor.visit_bool(false),
+      _ => Err(::serde::de::Error::invalid_type(Unexpected::Str(&self.0), &visitor)),
+    }
+  }
+
+  deserialize_int_key!(deserialize_i8, visit_i8, i8, true);
+  deserialize_int_key!(deserialize_i16, visit_i16, i16, true);
+  deserialize_int_key!(deserialize_i32, visit_i32, i32, true);
+  deserialize_int_key!(deserialize_i64, visit_i64, i64, true);
+  deserialize_int_key!(deserialize_i128, visit_i128, i128, true);
+  deserialize_int_key!(deserialize_u8, visit_u8, u8, false);
+  deserialize_int_key!(deserialize_u16, visit_u16, u16, false);
+  deserialize_int_key!(deserialize_u32, visit_u32, u32, false);
+  deserialize_int_key!(deserialize_u64, visit_u64, u64, false);
+  deserialize_int_key!(deserialize_u128, visit_u128, u128, false);
+  deserialize_float_key!(deserialize_f32, visit_f32, f32);
+  deserialize_float_key!(deserialize_f64, visit_f64, f64);
+
+  fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    // map keys cannot be null; match serde_json by always visiting Some
+    visitor.visit_some(self)
+  }
+
+  fn deserialize_newtype_struct<V: Visitor<'de>>(
+    self,
+    _name: &'static str,
+    visitor: V,
+  ) -> Result<V::Value, Self::Error> {
+    visitor.visit_newtype_struct(self)
+  }
+
+  fn deserialize_enum<V: Visitor<'de>>(
+    self,
+    _name: &'static str,
+    _variants: &'static [&'static str],
+    visitor: V,
+  ) -> Result<V::Value, Self::Error> {
+    visitor.visit_enum(<Cow<'de, str> as IntoDeserializer<Self::Error>>::into_deserializer(
+      self.0,
+    ))
+  }
+
+  forward_to_deserialize_any! {
+    char str string bytes byte_buf unit unit_struct
+    seq tuple tuple_struct map struct identifier ignored_any
+  }
+}
+
+fn is_valid_json_int(s: &str, signed: bool) -> bool {
+  if s == "0" {
+    return true;
+  }
+  let digits = if signed { s.strip_prefix('-').unwrap_or(s) } else { s };
+  matches!(digits.as_bytes().first(), Some(b'1'..=b'9')) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_json_float(s: &str) -> bool {
+  let bytes = s.as_bytes();
+  let mut i = usize::from(bytes.first() == Some(&b'-'));
+  match bytes.get(i) {
+    Some(b'0') => i += 1,
+    Some(b'1'..=b'9') => {
+      i += 1;
+      while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+        i += 1;
+      }
+    }
+    _ => return false,
+  }
+  if bytes.get(i) == Some(&b'.') {
+    i += 1;
+    if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+      return false;
+    }
+    while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+      i += 1;
+    }
+  }
+  if matches!(bytes.get(i), Some(b'e' | b'E')) {
+    i += 1;
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+      i += 1;
+    }
+    if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+      return false;
+    }
+    while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+      i += 1;
+    }
+  }
+  i == bytes.len()
 }
 
 // enum handling
@@ -489,7 +659,7 @@ impl<'de, 'b> VariantAccess<'de> for ObjectVariantAccess<'de, 'b> {
   }
 
   fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Self::Error> {
-    seed.deserialize(&mut *self.parser)
+    deserialize_value(self.parser, seed)
   }
 
   fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error> {
@@ -533,9 +703,11 @@ fn unexpected_or_expected_error(parser: &JsoncParser, token: Option<Token>, expe
 
 #[cfg(test)]
 mod tests {
+  use std::collections::HashMap;
+  use std::str::FromStr;
+
   use pretty_assertions::assert_eq;
   use serde_json::Value as SerdeValue;
-  use std::str::FromStr;
 
   use super::*;
 
@@ -2130,6 +2302,711 @@ mod tests {
       "{ foo{} }",
       "Expected colon after the string or word in object property on line 1 column 6",
     );
+  }
+
+  #[test]
+  fn it_should_deserialize_typed_map_keys() {
+    let options = ParseOptions::default();
+
+    // newtype string key (clean, escaped, and loose JSONC)
+    #[derive(::serde::Deserialize, Debug, PartialEq, Eq, Hash)]
+    #[serde(crate = "::serde")]
+    struct StrKey(String);
+
+    let map: HashMap<StrKey, u32> = parse_to_serde_value(r#"{ "a": 1, "b\nc": 2, d: 3 }"#, &options).unwrap();
+    assert_eq!(
+      map,
+      HashMap::from([
+        (StrKey("a".to_string()), 1),
+        (StrKey("b\nc".to_string()), 2),
+        (StrKey("d".to_string()), 3),
+      ])
+    );
+
+    // newtype integer key
+    #[derive(::serde::Deserialize, Debug, PartialEq, Eq, Hash)]
+    #[serde(crate = "::serde")]
+    struct IntKey(u32);
+
+    let map: HashMap<IntKey, u32> = parse_to_serde_value(r#"{ "1": 10, 2: 20 }"#, &options).unwrap();
+    assert_eq!(map, HashMap::from([(IntKey(1), 10), (IntKey(2), 20)]));
+
+    // integer keys (quoted JSON and unquoted JSONC)
+    let u32_map: HashMap<u32, String> = parse_to_serde_value(r#"{ "1": "a", 2: "b" }"#, &options).unwrap();
+    assert_eq!(u32_map, HashMap::from([(1, "a".to_string()), (2, "b".to_string())]));
+
+    let i8_map: HashMap<i8, u32> = parse_to_serde_value(r#"{ "-128": 1, 127: 2 }"#, &options).unwrap();
+    assert_eq!(i8_map, HashMap::from([(-128, 1), (127, 2)]));
+
+    let i16_map: HashMap<i16, u32> = parse_to_serde_value(r#"{ "-32768": 1, 32767: 2 }"#, &options).unwrap();
+    assert_eq!(i16_map, HashMap::from([(-32768, 1), (32767, 2)]));
+
+    let i32_map: HashMap<i32, u32> = parse_to_serde_value(r#"{ "-5": 1, -10: 2 }"#, &options).unwrap();
+    assert_eq!(i32_map, HashMap::from([(-5, 1), (-10, 2)]));
+
+    let i64_map: HashMap<i64, u32> =
+      parse_to_serde_value(r#"{ "-9223372036854775808": 1, "9223372036854775807": 2 }"#, &options).unwrap();
+    assert_eq!(i64_map, HashMap::from([(i64::MIN, 1), (i64::MAX, 2)]));
+
+    let i128_map: HashMap<i128, u32> = parse_to_serde_value(
+      r#"{ "-170141183460469231731687303715884105728": 1, "170141183460469231731687303715884105727": 2 }"#,
+      &options,
+    )
+    .unwrap();
+    assert_eq!(i128_map, HashMap::from([(i128::MIN, 1), (i128::MAX, 2)]));
+
+    let u8_map: HashMap<u8, u32> = parse_to_serde_value(r#"{ "0": 1, "255": 2 }"#, &options).unwrap();
+    assert_eq!(u8_map, HashMap::from([(0, 1), (255, 2)]));
+
+    let u16_map: HashMap<u16, u32> = parse_to_serde_value(r#"{ "0": 1, "65535": 2 }"#, &options).unwrap();
+    assert_eq!(u16_map, HashMap::from([(0, 1), (65535, 2)]));
+
+    let u64_map: HashMap<u64, u32> = parse_to_serde_value(r#"{ "18446744073709551615": 1 }"#, &options).unwrap();
+    assert_eq!(u64_map, HashMap::from([(u64::MAX, 1)]));
+
+    let u128_map: HashMap<u128, u32> =
+      parse_to_serde_value(r#"{ "340282366920938463463374607431768211455": 1 }"#, &options).unwrap();
+    assert_eq!(u128_map, HashMap::from([(u128::MAX, 1)]));
+
+    // boolean keys (quoted JSON and unquoted JSONC)
+    let bool_map: HashMap<bool, u32> = parse_to_serde_value(r#"{ "true": 1, "false": 2 }"#, &options).unwrap();
+    assert_eq!(bool_map, HashMap::from([(true, 1), (false, 2)]));
+    let bool_map_loose: HashMap<bool, u32> = parse_to_serde_value("{ true: 1, false: 2 }", &options).unwrap();
+    assert_eq!(bool_map_loose, HashMap::from([(true, 1), (false, 2)]));
+
+    // Option<K> keys always visit Some (matching serde_json)
+    let opt_str_map: HashMap<Option<String>, u32> = parse_to_serde_value(r#"{ "a": 1, "null": 2 }"#, &options).unwrap();
+    assert_eq!(
+      opt_str_map,
+      HashMap::from([(Some("a".to_string()), 1), (Some("null".to_string()), 2)])
+    );
+    let sj_opt: HashMap<Option<String>, u32> = serde_json::from_str(r#"{ "a": 1, "null": 2 }"#).unwrap();
+    assert_eq!(opt_str_map, sj_opt);
+
+    let opt_int_map: HashMap<Option<u32>, u32> = parse_to_serde_value(r#"{ "7": 1 }"#, &options).unwrap();
+    assert_eq!(opt_int_map, HashMap::from([(Some(7), 1)]));
+
+    // char keys (clean and escaped)
+    let char_map: HashMap<char, u32> = parse_to_serde_value(r#"{ "x": 1, "\u0061": 2 }"#, &options).unwrap();
+    assert_eq!(char_map, HashMap::from([('x', 1), ('a', 2)]));
+
+    // unit enum keys (quoted, escaped, and loose JSONC)
+    #[derive(::serde::Deserialize, Debug, PartialEq, Eq, Hash)]
+    #[serde(crate = "::serde")]
+    enum Color {
+      Red,
+      Green,
+      Blue,
+    }
+
+    let color_map: HashMap<Color, u32> =
+      parse_to_serde_value(r#"{ "Red": 1, "\u0047reen": 2, Blue: 3 }"#, &options).unwrap();
+    assert_eq!(
+      color_map,
+      HashMap::from([(Color::Red, 1), (Color::Green, 2), (Color::Blue, 3)])
+    );
+
+    // float keys via custom visitors calling deserialize_f32 / deserialize_f64
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct F32Key(u32);
+
+    impl<'de> ::serde::Deserialize<'de> for F32Key {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct F32Visitor;
+        impl Visitor<'_> for F32Visitor {
+          type Value = F32Key;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an f32")
+          }
+          fn visit_f32<E: ::serde::de::Error>(self, v: f32) -> Result<Self::Value, E> {
+            Ok(F32Key(v.to_bits()))
+          }
+        }
+        deserializer.deserialize_f32(F32Visitor)
+      }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct F64Key(u64);
+
+    impl<'de> ::serde::Deserialize<'de> for F64Key {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct F64Visitor;
+        impl Visitor<'_> for F64Visitor {
+          type Value = F64Key;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an f64")
+          }
+          fn visit_f64<E: ::serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(F64Key(v.to_bits()))
+          }
+        }
+        deserializer.deserialize_f64(F64Visitor)
+      }
+    }
+
+    let f32_map: HashMap<F32Key, u32> = parse_to_serde_value(r#"{ "1.5": 1, -0.0: 2 }"#, &options).unwrap();
+    assert_eq!(
+      f32_map,
+      HashMap::from([(F32Key(1.5f32.to_bits()), 1), (F32Key((-0.0f32).to_bits()), 2)])
+    );
+
+    let f64_map: HashMap<F64Key, u32> = parse_to_serde_value(r#"{ "2.25": 1, 0.5: 2, "1e+2": 3 }"#, &options).unwrap();
+    assert_eq!(
+      f64_map,
+      HashMap::from([
+        (F64Key(2.25f64.to_bits()), 1),
+        (F64Key(0.5f64.to_bits()), 2),
+        (F64Key(100.0f64.to_bits()), 3),
+      ])
+    );
+
+    // zero-copy borrowing for clean quoted and loose keys, owned for escaped keys
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct ZeroCopyKey<'a>(Cow<'a, str>);
+
+    impl<'de> ::serde::Deserialize<'de> for ZeroCopyKey<'de> {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ZeroCopyVisitor;
+        impl<'de> Visitor<'de> for ZeroCopyVisitor {
+          type Value = ZeroCopyKey<'de>;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a string")
+          }
+          fn visit_borrowed_str<E: ::serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(ZeroCopyKey(Cow::Borrowed(v)))
+          }
+          fn visit_string<E: ::serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(ZeroCopyKey(Cow::Owned(v)))
+          }
+          fn visit_str<E: ::serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(ZeroCopyKey(Cow::Owned(v.to_string())))
+          }
+        }
+        deserializer.deserialize_str(ZeroCopyVisitor)
+      }
+    }
+
+    let text = r#"{ "clean": 1, "esc\naped": 2, loose: 3 }"#;
+    let mut parser = JsoncParser::new(text, &options);
+    let borrowed_map = <HashMap<ZeroCopyKey<'_>, u32> as ::serde::Deserialize>::deserialize(&mut parser).unwrap();
+    let entries: Vec<(bool, &str, u32)> = [("clean", 1), ("esc\naped", 2), ("loose", 3)]
+      .into_iter()
+      .map(|(k, expected_v)| {
+        let (key, &v) = borrowed_map.get_key_value(&ZeroCopyKey(Cow::Borrowed(k))).unwrap();
+        assert_eq!(v, expected_v);
+        (matches!(key.0, Cow::Borrowed(_)), key.0.as_ref(), v)
+      })
+      .collect();
+    assert_eq!(
+      entries,
+      vec![(true, "clean", 1), (false, "esc\naped", 2), (true, "loose", 3)]
+    );
+
+    // &'de str keys also borrow directly from the source
+    let text = r#"{ "clean": 1, loose: 2 }"#;
+    let mut parser = JsoncParser::new(text, &options);
+    let str_map = <HashMap<&str, u32> as ::serde::Deserialize>::deserialize(&mut parser).unwrap();
+    assert_eq!(str_map, HashMap::from([("clean", 1), ("loose", 2)]));
+  }
+
+  #[test]
+  fn it_should_report_accurate_positions_for_invalid_map_keys() {
+    let options = ParseOptions::default();
+
+    // invalid integer key points at the offending key
+    let text = "{\n  \"1\": \"a\",\n  \"bad\": \"b\"\n}";
+    let err = parse_to_serde_value::<HashMap<u32, String>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(16, 21));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 3);
+    assert!(err.to_string().contains("invalid type"), "got: {err}");
+
+    // negative and overflowing integer keys point at the offending key
+    let text = "{\n  \"-1\": \"a\"\n}";
+    let err = parse_to_serde_value::<HashMap<u32, String>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 8));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+
+    let text = "{\n  \"99999999999999999999\": \"a\"\n}";
+    let err = parse_to_serde_value::<HashMap<u32, String>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 26));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+
+    // invalid boolean key
+    let text = "{\n  \"true\": 1,\n  \"yes\": 2\n}";
+    let err = parse_to_serde_value::<HashMap<bool, u32>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(17, 22));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 3);
+    assert!(err.to_string().contains("invalid type"), "got: {err}");
+
+    // invalid char key (multi-char and empty)
+    let text = "{\n  \"x\": 1,\n  \"ab\": 2\n}";
+    let err = parse_to_serde_value::<HashMap<char, u32>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(14, 18));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 3);
+
+    let text = "{\n  \"\": 1\n}";
+    let err = parse_to_serde_value::<HashMap<char, u32>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 6));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+
+    // invalid unit enum key
+    #[derive(::serde::Deserialize, Debug, PartialEq, Eq, Hash)]
+    #[serde(crate = "::serde")]
+    enum Color {
+      Red,
+      Green,
+    }
+    let text = "{\n  \"Red\": 1,\n  \"Blue\": 2\n}";
+    let err = parse_to_serde_value::<HashMap<Color, u32>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(16, 22));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 3);
+    assert!(err.to_string().contains("unknown variant"), "got: {err}");
+
+    // invalid newtype key
+    #[derive(::serde::Deserialize, Debug, PartialEq, Eq, Hash)]
+    #[serde(crate = "::serde")]
+    struct IntKey(u32);
+    let text = "{\n  \"1\": 1,\n  \"nope\": 2\n}";
+    let err = parse_to_serde_value::<HashMap<IntKey, u32>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(14, 20));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 3);
+
+    // invalid and non-finite float keys
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct F32Key(u32);
+    impl<'de> ::serde::Deserialize<'de> for F32Key {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct F32Visitor;
+        impl Visitor<'_> for F32Visitor {
+          type Value = F32Key;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an f32")
+          }
+          fn visit_f32<E: ::serde::de::Error>(self, v: f32) -> Result<Self::Value, E> {
+            Ok(F32Key(v.to_bits()))
+          }
+        }
+        deserializer.deserialize_f32(F32Visitor)
+      }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct F64Key(u64);
+    impl<'de> ::serde::Deserialize<'de> for F64Key {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct F64Visitor;
+        impl Visitor<'_> for F64Visitor {
+          type Value = F64Key;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an f64")
+          }
+          fn visit_f64<E: ::serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(F64Key(v.to_bits()))
+          }
+        }
+        deserializer.deserialize_f64(F64Visitor)
+      }
+    }
+
+    for bad in [
+      "\"NaN\"",
+      "\"Infinity\"",
+      "\"-Infinity\"",
+      "\"1e39\"",
+      "\"+1.5\"",
+      "\"01.5\"",
+      "\"-00.5\"",
+      "\".5\"",
+      "\"5.\"",
+      "\"bad\"",
+    ] {
+      let text = format!("{{\n  {bad}: 1\n}}");
+      let err = parse_to_serde_value::<HashMap<F32Key, u32>>(&text, &options).unwrap_err();
+      assert_eq!(err.range(), Range::new(4, 4 + bad.len()), "key: {bad}");
+      assert_eq!(err.line_display(), 2, "key: {bad}");
+      assert_eq!(err.column_display(), 3, "key: {bad}");
+    }
+
+    for bad in [
+      "\"NaN\"",
+      "\"Infinity\"",
+      "\"-Infinity\"",
+      "\"1e400\"",
+      "\"+1.5\"",
+      "\"01.5\"",
+      "\"-00.5\"",
+      "\".5\"",
+      "\"5.\"",
+      "\"bad\"",
+    ] {
+      let text = format!("{{\n  {bad}: 1\n}}");
+      let err = parse_to_serde_value::<HashMap<F64Key, u32>>(&text, &options).unwrap_err();
+      assert_eq!(err.range(), Range::new(4, 4 + bad.len()), "key: {bad}");
+      assert_eq!(err.line_display(), 2, "key: {bad}");
+      assert_eq!(err.column_display(), 3, "key: {bad}");
+    }
+
+    // non-JSON numeric formats (-0, leading +, leading zeros) are rejected for integer keys
+    for bad in ["\"-0\"", "\"+1\"", "\"+0\"", "\"01\"", "\"00\"", "\"-01\"", "\"-00\""] {
+      let text = format!("{{\n  {bad}: 1\n}}");
+      let err = parse_to_serde_value::<HashMap<i64, u32>>(&text, &options).unwrap_err();
+      assert_eq!(err.range(), Range::new(4, 4 + bad.len()), "i64 key: {bad}");
+      assert_eq!(err.line_display(), 2, "i64 key: {bad}");
+      assert_eq!(err.column_display(), 3, "i64 key: {bad}");
+
+      let err = parse_to_serde_value::<HashMap<u64, u32>>(&text, &options).unwrap_err();
+      assert_eq!(err.range(), Range::new(4, 4 + bad.len()), "u64 key: {bad}");
+      assert_eq!(err.line_display(), 2, "u64 key: {bad}");
+      assert_eq!(err.column_display(), 3, "u64 key: {bad}");
+    }
+
+    // non-unit enum variant as a map key reports the key range
+    #[derive(::serde::Deserialize, Debug, PartialEq, Eq, Hash)]
+    #[serde(crate = "::serde")]
+    enum NonUnit {
+      Tuple(u32),
+    }
+    let text = "{\n  \"Tuple\": 1\n}";
+    let err = parse_to_serde_value::<HashMap<NonUnit, u32>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 11));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+
+    // escaped key failing zero-copy &'de str deserialization reports the key range
+    let text = "{\n  \"a\\nb\": 1\n}";
+    let mut parser = JsoncParser::new(text, &options);
+    let err = <HashMap<&str, u32> as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 10));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+  }
+
+  #[test]
+  fn it_should_report_accurate_positions_for_unknown_duplicate_and_missing_fields() {
+    let options = ParseOptions::default();
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde", deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct StrictConfig {
+      a: u32,
+    }
+
+    // deny_unknown_fields points at the unknown key, not `{`
+    let text = "{\n  \"a\": 1,\n  \"unknown\": 2\n}";
+    let err = parse_to_serde_value::<StrictConfig>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(14, 23));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 3);
+    assert!(err.to_string().contains("unknown field"), "got: {err}");
+
+    // loose JSONC unknown key points at the word
+    let text = "{\n  a: 1,\n  unknown: 2\n}";
+    let err = parse_to_serde_value::<StrictConfig>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(12, 19));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 3);
+    assert!(err.to_string().contains("unknown field"), "got: {err}");
+
+    // duplicate_field points at the duplicate key, not `{`
+    let text = "{\n  \"a\": 1,\n  \"a\": 2\n}";
+    let err = parse_to_serde_value::<StrictConfig>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(14, 17));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 3);
+    assert!(err.to_string().contains("duplicate field"), "got: {err}");
+
+    // escaped duplicate key points at the escaped key's source range
+    let text = "{\n  \"a\": 1,\n  \"\\u0061\": 2\n}";
+    let err = parse_to_serde_value::<StrictConfig>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(14, 22));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 3);
+    assert!(err.to_string().contains("duplicate field"), "got: {err}");
+
+    // duplicate_field and unknown_field inside an enum struct variant point at the inner key
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde", deny_unknown_fields)]
+    #[allow(dead_code)]
+    enum Shape {
+      Rect { width: f64, height: f64 },
+    }
+    let text = "{\n  \"Rect\": {\n    \"width\": 1.0,\n    \"width\": 2.0\n  }\n}";
+    let err = parse_to_serde_value::<Shape>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(36, 43));
+    assert_eq!(err.line_display(), 4);
+    assert_eq!(err.column_display(), 5);
+    assert!(err.to_string().contains("duplicate field"), "got: {err}");
+
+    let text = "{\n  \"Rect\": {\n    \"width\": 1.0,\n    \"extra\": 2.0\n  }\n}";
+    let err = parse_to_serde_value::<Shape>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(36, 43));
+    assert_eq!(err.line_display(), 4);
+    assert_eq!(err.column_display(), 5);
+    assert!(err.to_string().contains("unknown field"), "got: {err}");
+
+    // missing_field points at the enclosing `{`
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct TwoFields {
+      a: u32,
+      b: u32,
+    }
+    let text = "{\n  \"a\": 1\n}";
+    let err = parse_to_serde_value::<TwoFields>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(0, 1));
+    assert_eq!(err.line_display(), 1);
+    assert_eq!(err.column_display(), 1);
+    assert!(err.to_string().contains("missing field `b`"), "got: {err}");
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct Outer {
+      inner: TwoFields,
+    }
+    let text = "{\n  \"inner\": {\n    \"a\": 1\n  }\n}";
+    let err = parse_to_serde_value::<Outer>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(13, 14));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 12);
+    assert!(err.to_string().contains("missing field `b`"), "got: {err}");
+  }
+
+  #[test]
+  fn it_should_report_accurate_positions_for_post_token_deserialization_errors() {
+    let options = ParseOptions::default();
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde", untagged)]
+    #[allow(dead_code)]
+    enum Untagged {
+      Int(u32),
+      Obj { x: u32 },
+    }
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde", tag = "t")]
+    #[allow(dead_code)]
+    enum Tagged {
+      A { x: u32 },
+    }
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct WithUntagged {
+      a: u32,
+      v: Untagged,
+    }
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct WithTagged {
+      item: Tagged,
+    }
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    enum Wrapper<T> {
+      Wrap(T),
+    }
+
+    // untagged at root after leading comment
+    let text = "// comment\n\"bad\"";
+    let err = parse_to_serde_value::<Untagged>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(11, 16));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 1);
+    assert!(err.to_string().contains("did not match any variant"), "got: {err}");
+
+    // untagged container at root after leading comment
+    let text = "// comment\n{\n  \"x\": \"bad\"\n}";
+    let err = parse_to_serde_value::<Untagged>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(11, text.len()));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 1);
+
+    // untagged inside object field (primitive value)
+    let text = "{\n  \"a\": 1,\n  \"v\": \"bad\"\n}";
+    let err = parse_to_serde_value::<WithUntagged>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(19, 24));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 8);
+
+    // untagged inside object field (nested container value)
+    let text = "{\n  \"a\": 1,\n  \"v\": {\n    \"x\": \"bad\"\n  }\n}";
+    let err = parse_to_serde_value::<WithUntagged>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(19, 39));
+    assert_eq!(&text[err.range().start..err.range().end], "{\n    \"x\": \"bad\"\n  }");
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 8);
+
+    // untagged inside array
+    let text = "[\n  1,\n  \"bad\"\n]";
+    let err = parse_to_serde_value::<Vec<Untagged>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(9, 14));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 3);
+
+    // untagged inside externally-tagged enum newtype variant
+    let text = "{\n  \"Wrap\": \"bad\"\n}";
+    let err = parse_to_serde_value::<Wrapper<Untagged>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(12, 17));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 11);
+
+    // internally-tagged enum at root after comment, in object, in array, and in enum variant
+    let text = "// comment\n{\n  \"t\": \"A\",\n  \"x\": \"bad\"\n}";
+    let err = parse_to_serde_value::<Tagged>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(11, text.len()));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 1);
+
+    let expected_tagged_obj = "{\n    \"t\": \"A\",\n    \"x\": \"bad\"\n  }";
+    let text = "{\n  \"item\": {\n    \"t\": \"A\",\n    \"x\": \"bad\"\n  }\n}";
+    let err = parse_to_serde_value::<WithTagged>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(12, 46));
+    assert_eq!(&text[err.range().start..err.range().end], expected_tagged_obj);
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 11);
+
+    let text = "[\n  {\n    \"t\": \"A\",\n    \"x\": \"bad\"\n  }\n]";
+    let err = parse_to_serde_value::<Vec<Tagged>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 38));
+    assert_eq!(&text[err.range().start..err.range().end], expected_tagged_obj);
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+
+    let text = "{\n  \"Wrap\": {\n    \"t\": \"A\",\n    \"x\": \"bad\"\n  }\n}";
+    let err = parse_to_serde_value::<Wrapper<Tagged>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(12, 46));
+    assert_eq!(&text[err.range().start..err.range().end], expected_tagged_obj);
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 11);
+
+    // deserialize_with rejecting a deserialized value (including null via Option)
+    fn deserialize_positive<'de, D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+      let value = <u32 as ::serde::Deserialize>::deserialize(deserializer)?;
+      if value == 0 {
+        return Err(::serde::de::Error::custom("must be positive"));
+      }
+      Ok(value)
+    }
+
+    fn deserialize_non_null<'de, D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+      match <Option<u32> as ::serde::Deserialize>::deserialize(deserializer)? {
+        Some(v) => Ok(v),
+        None => Err(::serde::de::Error::custom("must not be null")),
+      }
+    }
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct WithCustom {
+      #[serde(deserialize_with = "deserialize_positive")]
+      positive: u32,
+      #[serde(deserialize_with = "deserialize_non_null")]
+      required: u32,
+    }
+
+    let text = "{\n  \"positive\": 0,\n  \"required\": 1\n}";
+    let err = parse_to_serde_value::<WithCustom>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(16, 17));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 15);
+    assert_eq!(err.to_string(), "must be positive on line 2 column 15");
+
+    let text = "{\n  \"positive\": 1,\n  \"required\": null\n}";
+    let err = parse_to_serde_value::<WithCustom>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(33, 37));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 15);
+    assert_eq!(err.to_string(), "must not be null on line 3 column 15");
+
+    // try_from at root, in object, in array, and in enum variant
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde", try_from = "u32")]
+    #[allow(dead_code)]
+    struct NonZero(u32);
+
+    impl TryFrom<u32> for NonZero {
+      type Error = &'static str;
+      fn try_from(value: u32) -> Result<Self, Self::Error> {
+        if value == 0 {
+          Err("must be non-zero")
+        } else {
+          Ok(Self(value))
+        }
+      }
+    }
+
+    let err = parse_to_serde_value::<NonZero>("// comment\n0", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(11, 12));
+    assert_eq!(err.to_string(), "must be non-zero on line 2 column 1");
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct WithTryFrom {
+      n: NonZero,
+    }
+    let err = parse_to_serde_value::<WithTryFrom>("{\n  \"n\": 0\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(9, 10));
+    assert_eq!(err.to_string(), "must be non-zero on line 2 column 8");
+
+    let err = parse_to_serde_value::<Vec<NonZero>>("[\n  1,\n  0\n]", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(9, 10));
+    assert_eq!(err.to_string(), "must be non-zero on line 3 column 3");
+
+    let err = parse_to_serde_value::<Wrapper<NonZero>>("{\n  \"Wrap\": 0\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(12, 13));
+    assert_eq!(err.to_string(), "must be non-zero on line 2 column 11");
+
+    // comments immediately preceding a value are skipped before recording value_start
+    let text = "{\n  \"a\": 1,\n  \"v\": // comment\n  \"bad\"\n}";
+    let err = parse_to_serde_value::<WithUntagged>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(32, 37));
+    assert_eq!(err.line_display(), 4);
+    assert_eq!(err.column_display(), 3);
+
+    let text = "[\n  /* c */ \"bad\"\n]";
+    let err = parse_to_serde_value::<Vec<Untagged>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(12, 17));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 11);
+
+    let text = "[\n  1,\n  /* c */ \"bad\"\n]";
+    let err = parse_to_serde_value::<Vec<Untagged>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(17, 22));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 11);
+
+    let text = "{\n  \"Wrap\": // comment\n  \"bad\"\n}";
+    let err = parse_to_serde_value::<Wrapper<Untagged>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(25, 30));
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 3);
+
+    // comment-only root input reports the EOF position for post-token errors
+    let text = "// comment\n";
+    let err = parse_to_serde_value::<Untagged>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(text.len(), text.len()));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 1);
   }
 
   #[track_caller]
