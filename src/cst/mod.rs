@@ -2694,9 +2694,10 @@ impl<'a> PropertySort<'a> {
   ///
   /// `rule` is handed the property and the comments written above it, in the order they appear,
   /// and returns how many of them, counting from the top, stay where they were written. The rest
-  /// travel with the property, as does the blank line under whatever stayed.
+  /// travel with the property, while any blank line under what stayed stays with the header.
   ///
-  /// Returning `comments.len()` pins everything above the property and `0` pins nothing, so
+  /// Returning `comments.len()` pins every comment above the property and `0` pins none (a
+  /// leading blank line above the comments still stays put), so
   /// [`PropertySort::pin_comment_headers`] is `if prop.has_blank_line_before() { comments.len() }
   /// else { 0 }`. A count in between splits a block that is partly a heading and partly a note
   /// about the property itself.
@@ -2881,8 +2882,18 @@ struct Separator {
   /// The line break that ended the previous element line, whatever of the trivia under it was
   /// written as a header for what follows, and on a single line the space between two elements.
   before: Range<usize>,
-  /// The indentation directly in front of the element.
+  /// The indentation at the start of the element's line, or empty when the element shares a line
+  /// with what precedes it.
   indent: Range<usize>,
+  /// Whether `before` ends on a line break, placing the element on a line of its own.
+  starts_line: bool,
+}
+
+/// Leading trivia belonging to an element, split between full lines above it and inline trivia
+/// written directly before it on its own line.
+struct LeadingTrivia {
+  lines: Range<usize>,
+  inline: Range<usize>,
 }
 
 /// An element of a comma separated container along with the trivia that travels with it.
@@ -2894,8 +2905,13 @@ struct SortableGroup {
   /// Whether a blank line separates this element from the one before it, which is what divides a
   /// container into groups.
   starts_group: bool,
-  /// What was written before the element and belongs to it: its own comments and indentation.
-  leading: Range<usize>,
+  /// Complete lines written above the element that belong to it: its own comments and blank lines.
+  leading_lines: Range<usize>,
+  /// The indentation on the element's original line, used when `leading_lines` forces a line break
+  /// in an inline slot.
+  original_indent: Range<usize>,
+  /// Inline trivia written directly before the element on its own line (such as a block comment).
+  inline_leading: Range<usize>,
   element: CstNode,
   /// Whatever separates the element from its comma, the comma, and any comment written after that
   /// on the same line.
@@ -2939,12 +2955,15 @@ fn sort_comma_separated_children(
     let run = run_start..index;
     let starts_group = has_blank_line(region[run.clone()].iter().cloned());
     let (separator, leading) = split_separator(region, run, &region[index], starts_group, &mut options);
+    let original_indent = separator.indent.clone();
     separators.push(separator);
     let trailing = index + 1..trailing_run_end(region, index + 1);
     groups.push(SortableGroup {
       index: groups.len(),
       starts_group,
-      leading,
+      leading_lines: leading.lines,
+      original_indent,
+      inline_leading: leading.inline,
       element: region[index].clone(),
       comma: region[trailing.clone()]
         .iter()
@@ -2989,27 +3008,43 @@ fn sort_comma_separated_children(
   }
 
   // a blank line here reads as a gap under the open token rather than as something written with
-  // the element that follows, so it doesn't travel with whatever sorted to the top
-  let first_leading = &mut groups[0].leading;
-  first_leading.start += leading_blank_line_len(&region[first_leading.clone()]);
+  // the element that follows, so it doesn't travel with a different element that sorted to the top
+  if groups[0].index != 0 {
+    let first_leading = &mut groups[0].leading_lines;
+    first_leading.start += leading_blank_line_len(&region[first_leading.clone()]);
+  }
 
+  let newline_kind = container
+    .root_node()
+    .map(|root| root.newline_kind())
+    .unwrap_or(CstNewlineKind::LineFeed);
   let last_index = groups.len() - 1;
   let mut new_children = Vec::with_capacity(children.len());
   new_children.push(children[0].clone());
   for (position, (separator, group)) in separators.into_iter().zip(groups).enumerate() {
-    new_children.extend_from_slice(&region[separator.before]);
-    new_children.extend_from_slice(&region[group.leading]);
-    new_children.extend_from_slice(&region[separator.indent]);
+    if !separator.starts_line && !group.leading_lines.is_empty() {
+      // an inline slot cannot hold full-line leading trivia on the previous line, so break onto a
+      // new line and copy the element's own line indentation as fresh whitespace nodes (the
+      // original nodes belong to the element's original slot separator)
+      new_children.push(CstNewline::new(newline_kind).into());
+      new_children.extend_from_slice(&region[group.leading_lines]);
+      for node in &region[group.original_indent] {
+        if let CstNode::Leaf(CstLeafNode::Whitespace(ws)) = node {
+          new_children.push(CstWhitespace::new(ws.value()).into());
+        }
+      }
+    } else {
+      new_children.extend_from_slice(&region[separator.before]);
+      new_children.extend_from_slice(&region[group.leading_lines]);
+      new_children.extend_from_slice(&region[separator.indent]);
+    }
+    new_children.extend_from_slice(&region[group.inline_leading]);
     new_children.push(group.element);
     let wants_comma = position < last_index || ends_with_comma;
     push_trailing(&mut new_children, region, group.trailing, group.comma, wants_comma);
   }
   new_children.extend_from_slice(&region[tail]);
   new_children.push(children[children.len() - 1].clone());
-  let newline_kind = container
-    .root_node()
-    .map(|root| root.newline_kind())
-    .unwrap_or(CstNewlineKind::LineFeed);
   restore_line_comment_line_ends(&mut new_children, newline_kind);
   container.raw_set_children(new_children);
 }
@@ -3075,40 +3110,49 @@ fn split_separator(
   element: &CstNode,
   starts_group: bool,
   options: &mut SortOptions<'_>,
-) -> (Separator, Range<usize>) {
+) -> (Separator, LeadingTrivia) {
   let nodes = &region[run.clone()];
-  let Some(newline) = nodes.iter().position(|n| n.is_newline()) else {
+  let Some(first_newline) = nodes.iter().position(|n| n.is_newline()) else {
     // nothing indents anything on a single line, so all that is here is the space between the two
     let before = nodes.iter().take_while(|n| n.is_whitespace()).count();
     return (
       Separator {
         before: run.start..run.start + before,
         indent: run.end..run.end,
+        starts_line: false,
       },
-      run.start + before..run.end,
+      LeadingTrivia {
+        lines: run.end..run.end,
+        inline: run.start + before..run.end,
+      },
     );
   };
-  let indent_len = nodes[newline + 1..]
+  let last_newline = nodes
     .iter()
-    .rev()
-    .take_while(|n| n.is_whitespace())
-    .count();
-  let indent_start = nodes.len() - indent_len;
-  let leading = &nodes[newline + 1..indent_start];
+    .rposition(|n| n.is_newline())
+    .expect("at least one newline exists");
+  let own_line_start = last_newline + 1;
+  let above_lines = &nodes[first_newline + 1..own_line_start];
   let header_len = if starts_group && options.within_groups {
     // the blank line and whatever was written under it are the boundary between two groups, and a
     // boundary is not something an element sorts past, so none of it travels
-    leading.len()
+    above_lines.len()
   } else {
-    header_len(leading, element, options)
+    header_len(above_lines, element, options)
   };
-  let leading_start = newline + 1 + header_len;
+  let leading_start = first_newline + 1 + header_len;
+  let indent_len = nodes[own_line_start..].iter().take_while(|n| n.is_whitespace()).count();
+  let inline_start = own_line_start + indent_len;
   (
     Separator {
       before: run.start..run.start + leading_start,
-      indent: run.start + indent_start..run.end,
+      indent: run.start + own_line_start..run.start + inline_start,
+      starts_line: true,
     },
-    run.start + leading_start..run.start + indent_start,
+    LeadingTrivia {
+      lines: run.start + leading_start..run.start + own_line_start,
+      inline: run.start + inline_start..run.end,
+    },
   )
 }
 
@@ -3203,14 +3247,27 @@ fn push_trailing(
 ) {
   match comma {
     Some(comma) if !wants_comma => {
-      // the space that offset the comma has nothing left to offset
-      let end = if comma > trailing.start && region[comma - 1].is_whitespace() {
+      let has_after = comma + 1 < trailing.end;
+      let preceded_by_whitespace = comma > trailing.start && region[comma - 1].is_whitespace();
+      let after_newline = if preceded_by_whitespace {
+        comma >= trailing.start + 2 && region[comma - 2].is_newline()
+      } else {
+        comma > trailing.start && region[comma - 1].is_newline()
+      };
+      // keep line indentation when trivia follows a line-leading comma, and drop the space that
+      // offset the comma from that trivia instead
+      let end = if preceded_by_whitespace && !(after_newline && has_after) {
         comma - 1
       } else {
         comma
       };
+      let after_start = if after_newline && has_after && region[comma + 1].is_whitespace() {
+        comma + 2
+      } else {
+        comma + 1
+      };
       out.extend_from_slice(&region[trailing.start..end]);
-      out.extend_from_slice(&region[comma + 1..trailing.end]);
+      out.extend_from_slice(&region[after_start..trailing.end]);
     }
     None if wants_comma => {
       out.push(CstToken::new(',').into());
@@ -5002,6 +5059,113 @@ value3: true
     );
     // but one that ends up under the open brace reads as a gap rather than as part of a property
     run_test("{\n  \"b\": 2,\n\n  \"a\": 1\n}", "{\n  \"a\": 1,\n  \"b\": 2\n}");
+    // a blank line under the open brace stays when the first property does not move
+    run_test(
+      "{\n\n  \"a\": 1,\n  \"c\": 3,\n  \"b\": 2\n}",
+      "{\n\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}",
+    );
+    run_test(
+      "{\n\n  // about a\n  \"a\": 1,\n  \"c\": 3,\n  \"b\": 2\n}",
+      "{\n\n  // about a\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}",
+    );
+    // dropping a line-leading comma keeps its line indentation when a comment follows it
+    run_test(
+      "{\n  \"b\": 2\n  , // about b\n  \"a\": 1\n}",
+      "{\n  \"a\": 1,\n  \"b\": 2\n  // about b\n}",
+    );
+    run_test(
+      "{\n  \"b\": 2\n  ,/* about b */\n  \"a\": 1\n}",
+      "{\n  \"a\": 1,\n  \"b\": 2\n  /* about b */\n}",
+    );
+    run_test(
+      "{\n  \"b\": 2\n, // about b\n  \"a\": 1\n}",
+      "{\n  \"a\": 1,\n  \"b\": 2\n// about b\n}",
+    );
+  }
+
+  #[test]
+  fn sort_properties_mixed_lines_and_inline_comments() {
+    #[track_caller]
+    fn run_test(json: &str, expected: &str, expected_reversed: &str) {
+      let cst = build_cst(json);
+      let root_obj = cst.object_value().unwrap();
+      root_obj.sort_properties().by_key(|prop| prop.decoded_name());
+      assert_eq!(cst.to_string(), expected);
+      build_cst(&cst.to_string());
+      // sorting again changes nothing
+      root_obj.sort_properties().by_key(|prop| prop.decoded_name());
+      assert_eq!(cst.to_string(), expected);
+      // reverse sorting and re-sorting preserves comments and indentation
+      root_obj
+        .sort_properties()
+        .by_key(|prop| std::cmp::Reverse(prop.decoded_name()));
+      assert_eq!(cst.to_string(), expected_reversed);
+      build_cst(&cst.to_string());
+      root_obj.sort_properties().by_key(|prop| prop.decoded_name());
+      assert_eq!(cst.to_string(), expected);
+    }
+
+    // full-line comment landing in an inline slot breaks onto a new line with its indentation
+    run_test(
+      "{\n  // about b\n  \"b\": 2, \"a\": 1\n}",
+      "{\n  \"a\": 1,\n  // about b\n  \"b\": 2\n}",
+      "{\n  // about b\n  \"b\": 2,\n  \"a\": 1\n}",
+    );
+    // full-line comment landing on the open brace line breaks onto a new line rather than detaching
+    run_test(
+      "{ \"b\": 2,\n  // about a\n  \"a\": 1\n}",
+      "{\n  // about a\n  \"a\": 1,\n  \"b\": 2\n}",
+      "{\n  \"b\": 2,\n  // about a\n  \"a\": 1\n}",
+    );
+    // inline block comment landing in a line-start slot sits after the slot's indentation
+    run_test(
+      "{\n  \"b\": 2, /* about a */ \"a\": 1\n}",
+      "{\n  /* about a */ \"a\": 1, \"b\": 2\n}",
+      "{\n  \"b\": 2, /* about a */ \"a\": 1\n}",
+    );
+    // inline block comments on multi-line properties keep the property line's indentation
+    run_test(
+      "{\n    \"b\": 2,\n    /* about a */\"a\": 1\n}",
+      "{\n    /* about a */\"a\": 1,\n    \"b\": 2\n}",
+      "{\n    \"b\": 2,\n    /* about a */\"a\": 1\n}",
+    );
+    run_test(
+      "{\n  \"b\": 2,\n  /* about a */ \"a\": 1\n}",
+      "{\n  /* about a */ \"a\": 1,\n  \"b\": 2\n}",
+      "{\n  \"b\": 2,\n  /* about a */ \"a\": 1\n}",
+    );
+
+    // an inline block comment on a group boundary line stays with its property, not the boundary
+    let json = "{\n  \"z\": 1,\n\n  /* header */ \"c\": 2,\n  // about a\n  \"a\": 1,\n  \"b\": 3\n}";
+    let cst = build_cst(json);
+    let root_obj = cst.object_value().unwrap();
+    root_obj
+      .sort_properties()
+      .within_groups()
+      .by_key(|prop| prop.decoded_name());
+    let expected = "{\n  \"z\": 1,\n\n  // about a\n  \"a\": 1,\n  \"b\": 3,\n  /* header */ \"c\": 2\n}";
+    assert_eq!(cst.to_string(), expected);
+    build_cst(&cst.to_string());
+    root_obj
+      .sort_properties()
+      .within_groups()
+      .by_key(|prop| prop.decoded_name());
+    assert_eq!(cst.to_string(), expected);
+
+    let cst = build_cst(json);
+    let root_obj = cst.object_value().unwrap();
+    root_obj
+      .sort_properties()
+      .pin_comment_headers()
+      .by_key(|prop| prop.decoded_name());
+    let expected = "{\n  // about a\n  \"a\": 1,\n\n  \"b\": 3,\n  /* header */ \"c\": 2,\n  \"z\": 1\n}";
+    assert_eq!(cst.to_string(), expected);
+    build_cst(&cst.to_string());
+    root_obj
+      .sort_properties()
+      .pin_comment_headers()
+      .by_key(|prop| prop.decoded_name());
+    assert_eq!(cst.to_string(), expected);
   }
 
   #[test]
@@ -5028,10 +5192,10 @@ value3: true
       "{\n  // about b\n  \"b\": 2,\n  \"a\": 1\n}",
       "{\n  \"a\": 1,\n  // about b\n  \"b\": 2\n}",
     );
-    // the two can sit in the same object
+    // the two can sit in the same object while both annotated properties move
     run_test(
-      "{\n  \"c\": 3,\n\n  // section\n  // about b\n  \"b\": 2,\n  \"a\": 1\n}",
-      "{\n  \"a\": 1,\n\n  // section\n  // about b\n  \"b\": 2,\n  \"c\": 3\n}",
+      "{\n  \"c\": 3,\n\n  // section\n  \"d\": 4,\n  // about a\n  \"a\": 1,\n  \"b\": 2\n}",
+      "{\n  // about a\n  \"a\": 1,\n\n  // section\n  \"b\": 2,\n  \"c\": 3,\n  \"d\": 4\n}",
     );
     // a blank line with no comment under it stays where it is as well
     run_test(
@@ -5112,16 +5276,28 @@ value3: true
       build_cst(&cst.to_string());
     }
 
-    // the first comment heads the group and the second describes the property under it
+    // the first comment heads the group and the second travels with its moving property
     run_test(
-      "{\n  \"c\": 3,\n\n  // section\n  // about b\n  \"b\": 2,\n  \"a\": 1\n}",
-      "{\n  \"a\": 1,\n\n  // section\n  // about b\n  \"b\": 2,\n  \"c\": 3\n}",
+      "{\n  \"b\": 2,\n\n  // section\n  // about d\n  \"d\": 4,\n  \"a\": 1\n}",
+      "{\n  \"a\": 1,\n\n  // section\n  \"b\": 2,\n  // about d\n  \"d\": 4\n}",
     );
     // a blank line between the header and the note keeps the blank with the header
     run_test(
-      "{\n  \"c\": 3,\n\n  // section\n\n  // about b\n  \"b\": 2,\n  \"a\": 1\n}",
-      "{\n  \"a\": 1,\n\n  // section\n\n  // about b\n  \"b\": 2,\n  \"c\": 3\n}",
+      "{\n  \"b\": 2,\n\n  // section\n\n  // about d\n  \"d\": 4,\n  \"a\": 1\n}",
+      "{\n  \"a\": 1,\n\n  // section\n\n  \"b\": 2,\n  // about d\n  \"d\": 4\n}",
     );
+    // returning 0 pins no comments while leaving a leading blank line in place
+    let cst = build_cst("{\n  \"b\": 2,\n\n  // about d\n  \"d\": 4,\n  \"a\": 1\n}");
+    let root_obj = cst.object_value().unwrap();
+    root_obj
+      .sort_properties()
+      .pin_comment_headers_with(|_, _| 0)
+      .by_key(|prop| prop.decoded_name());
+    assert_eq!(
+      cst.to_string(),
+      "{\n  \"a\": 1,\n\n  \"b\": 2,\n  // about d\n  \"d\": 4\n}"
+    );
+    build_cst(&cst.to_string());
   }
 
   #[test]
@@ -5247,6 +5423,58 @@ value3: true
     run_test("[2, // about 2\n1]", "[1,\n2 // about 2\n]");
     // a blank line above an element travels with it
     run_test("[\n  3,\n\n  1\n]", "[\n  1,\n  3\n]");
+    // a blank line under the open bracket stays when the first element does not move
+    run_test("[\n\n  1,\n  3,\n  2\n]", "[\n\n  1,\n  2,\n  3\n]");
+    // mixed single-line and multi-line comments keep ownership and indentation
+    #[track_caller]
+    fn run_round_trip(json: &str, expected: &str, expected_reversed: &str) {
+      let cst = build_cst(json);
+      let array = cst.array_value().unwrap();
+      array.sort_elements().by_key(|element| element.to_string());
+      assert_eq!(cst.to_string(), expected);
+      build_cst(&cst.to_string());
+      array.sort_elements().by_key(|element| element.to_string());
+      assert_eq!(cst.to_string(), expected);
+      array
+        .sort_elements()
+        .by_key(|element| std::cmp::Reverse(element.to_string()));
+      assert_eq!(cst.to_string(), expected_reversed);
+      build_cst(&cst.to_string());
+      array.sort_elements().by_key(|element| element.to_string());
+      assert_eq!(cst.to_string(), expected);
+    }
+
+    run_round_trip(
+      "[\n  // about 2\n  2, 1\n]",
+      "[\n  1,\n  // about 2\n  2\n]",
+      "[\n  // about 2\n  2,\n  1\n]",
+    );
+    run_round_trip(
+      "[ 2,\n  // about 1\n  1\n]",
+      "[\n  // about 1\n  1,\n  2\n]",
+      "[\n  2,\n  // about 1\n  1\n]",
+    );
+    run_round_trip(
+      "[\n  2, /* about 1 */ 1\n]",
+      "[\n  /* about 1 */ 1, 2\n]",
+      "[\n  2, /* about 1 */ 1\n]",
+    );
+    run_round_trip(
+      "[\n    2,\n    /* about 1 */1\n]",
+      "[\n    /* about 1 */1,\n    2\n]",
+      "[\n    2,\n    /* about 1 */1\n]",
+    );
+    // dropping a line-leading comma keeps its line indentation before a comment
+    run_test("[\n  2\n  , // about 2\n  1\n]", "[\n  1,\n  2\n  // about 2\n]");
+    // an inline block comment on a group boundary line stays with its element
+    let cst = build_cst("[\n  3,\n\n  /* header */ 2,\n  // about 1\n  1\n]");
+    let array = cst.array_value().unwrap();
+    array
+      .sort_elements()
+      .within_groups()
+      .by_key(|element| element.to_string());
+    assert_eq!(cst.to_string(), "[\n  3,\n\n  // about 1\n  1,\n  /* header */ 2\n]");
+    build_cst(&cst.to_string());
     // nothing to do
     run_test("[]", "[]");
     run_test("[1]", "[1]");

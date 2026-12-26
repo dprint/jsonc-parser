@@ -7,6 +7,8 @@
 
 #![cfg(feature = "cst")]
 
+use std::cmp::Reverse;
+
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::CstArray;
 use jsonc_parser::cst::CstObject;
@@ -19,7 +21,11 @@ fn sorting_generated_documents_preserves_them() {
     // the options only change which trivia travels and how far an element may move, so every
     // combination has to hold the same invariants
     let options = Options {
-      pin_headers: random.chance(2),
+      header_pin: match random.below(3) {
+        0 => HeaderPin::None,
+        1 => HeaderPin::BlankLine,
+        _ => HeaderPin::FirstComment,
+      },
       within_groups: random.chance(2),
     };
     check(&mut random, Shape::Object, options);
@@ -34,97 +40,228 @@ fn check(random: &mut Random, shape: Shape, options: Options) {
     return;
   };
   let before = contents(&root);
+  let groups_before = grouped_contents(&root);
   let comments_before = comments(&text);
 
-  match shape {
-    Shape::Object => {
-      let Some(object) = root.object_value() else {
-        return;
-      };
-      sort_properties(&object, options);
-    }
-    Shape::Array => {
-      let Some(array) = root.array_value() else {
-        return;
-      };
-      sort_elements(&array, options);
-    }
+  if !sort_root(&root, shape, options, Direction::Ascending) {
+    return;
   }
-
   let sorted = root.to_string();
-  let reparsed = CstRootNode::parse(&sorted, &ParseOptions::default())
-    .unwrap_or_else(|err| panic!("did not re-parse: {err}\n--- input ---\n{text}\n--- output ---\n{sorted}"));
-
-  let after = contents(&reparsed);
-  assert_eq!(
-    sorted_lines(&before),
-    sorted_lines(&after),
-    "contents changed\n--- input ---\n{text}\n--- output ---\n{sorted}"
-  );
-  // Only the key decides the order, and members sharing one keep the order they were written
-  // in. Grouping deliberately leaves the container unsorted as a whole, so this only holds when
-  // the sort was free to move a member anywhere.
-  if !options.within_groups {
-    assert!(
-      after.windows(2).all(|pair| pair[0].0 <= pair[1].0),
-      "not in order\n--- input ---\n{text}\n--- output ---\n{sorted}"
-    );
-  }
-  assert_eq!(
-    keyed_order(&before),
-    keyed_order(&after),
-    "members sharing a key changed order\n--- input ---\n{text}\n--- output ---\n{sorted}"
-  );
-  assert_eq!(
-    comments_before,
-    comments(&sorted),
-    "comments changed\n--- input ---\n{text}\n--- output ---\n{sorted}"
+  let reparsed = verify_sorted(
+    &text,
+    &sorted,
+    &before,
+    &groups_before,
+    &comments_before,
+    options,
+    Direction::Ascending,
   );
 
-  // sorting what is already sorted leaves it alone
-  match shape {
-    Shape::Object => sort_properties(&reparsed.object_value().unwrap(), options),
-    Shape::Array => sort_elements(&reparsed.array_value().unwrap(), options),
-  }
+  // sorting what is already sorted leaves it alone (both in place and after re-parsing)
+  sort_root(&root, shape, options, Direction::Ascending);
+  assert_eq!(
+    root.to_string(),
+    sorted,
+    "in-place sort not idempotent\n--- input ---\n{text}\n--- output ---\n{sorted}"
+  );
+  sort_root(&reparsed, shape, options, Direction::Ascending);
   assert_eq!(
     reparsed.to_string(),
     sorted,
     "not idempotent\n--- input ---\n{text}\n--- output ---\n{sorted}"
   );
+
+  // reverse-sorting in place exercises both live CST integrity and moving elements that started sorted
+  sort_root(&root, shape, options, Direction::Descending);
+  let reversed = root.to_string();
+  let reparsed_rev = verify_sorted(
+    &sorted,
+    &reversed,
+    &before,
+    &groups_before,
+    &comments_before,
+    options,
+    Direction::Descending,
+  );
+  sort_root(&reparsed_rev, shape, options, Direction::Descending);
+  assert_eq!(
+    reparsed_rev.to_string(),
+    reversed,
+    "reverse sort not idempotent\n--- input ---\n{sorted}\n--- output ---\n{reversed}"
+  );
+
+  // sorting back to ascending in place must preserve all invariants as well
+  sort_root(&root, shape, options, Direction::Ascending);
+  let resorted = root.to_string();
+  let reparsed_resorted = verify_sorted(
+    &reversed,
+    &resorted,
+    &before,
+    &groups_before,
+    &comments_before,
+    options,
+    Direction::Ascending,
+  );
+  sort_root(&reparsed_resorted, shape, options, Direction::Ascending);
+  assert_eq!(
+    reparsed_resorted.to_string(),
+    resorted,
+    "re-sort not idempotent\n--- input ---\n{reversed}\n--- output ---\n{resorted}"
+  );
+}
+
+fn verify_sorted(
+  input: &str,
+  output: &str,
+  before: &[(String, String)],
+  groups_before: &[Vec<(String, String)>],
+  comments_before: &[String],
+  options: Options,
+  direction: Direction,
+) -> CstRootNode {
+  let reparsed = CstRootNode::parse(output, &ParseOptions::default())
+    .unwrap_or_else(|err| panic!("did not re-parse: {err}\n--- input ---\n{input}\n--- output ---\n{output}"));
+
+  let after = contents(&reparsed);
+  assert_eq!(
+    sorted_lines(before),
+    sorted_lines(&after),
+    "contents changed\n--- input ---\n{input}\n--- output ---\n{output}"
+  );
+  if options.within_groups {
+    let groups_after = grouped_contents(&reparsed);
+    assert_eq!(
+      groups_before.len(),
+      groups_after.len(),
+      "group count changed\n--- input ---\n{input}\n--- output ---\n{output}"
+    );
+    for (before_group, after_group) in groups_before.iter().zip(groups_after.iter()) {
+      assert_eq!(
+        sorted_lines(before_group),
+        sorted_lines(after_group),
+        "group boundary was crossed\n--- input ---\n{input}\n--- output ---\n{output}"
+      );
+      assert!(
+        is_ordered(after_group, direction),
+        "group not in order\n--- input ---\n{input}\n--- output ---\n{output}"
+      );
+      assert_eq!(
+        keyed_order(before_group),
+        keyed_order(after_group),
+        "members sharing a key changed order within group\n--- input ---\n{input}\n--- output ---\n{output}"
+      );
+    }
+  } else {
+    assert!(
+      is_ordered(&after, direction),
+      "not in order\n--- input ---\n{input}\n--- output ---\n{output}"
+    );
+  }
+  assert_eq!(
+    keyed_order(before),
+    keyed_order(&after),
+    "members sharing a key changed order\n--- input ---\n{input}\n--- output ---\n{output}"
+  );
+  assert_eq!(
+    comments_before,
+    comments(output),
+    "comments changed\n--- input ---\n{input}\n--- output ---\n{output}"
+  );
+
+  reparsed
+}
+
+#[derive(Clone, Copy)]
+enum HeaderPin {
+  None,
+  BlankLine,
+  FirstComment,
 }
 
 #[derive(Clone, Copy)]
 struct Options {
-  pin_headers: bool,
+  header_pin: HeaderPin,
   within_groups: bool,
 }
 
-fn sort_properties(object: &CstObject, options: Options) {
-  let mut sort = object.sort_properties();
-  if options.pin_headers {
-    sort = sort.pin_comment_headers();
-  }
-  if options.within_groups {
-    sort = sort.within_groups();
-  }
-  sort.by_key(|prop| prop.decoded_name());
-}
-
-fn sort_elements(array: &CstArray, options: Options) {
-  let mut sort = array.sort_elements();
-  if options.pin_headers {
-    sort = sort.pin_comment_headers();
-  }
-  if options.within_groups {
-    sort = sort.within_groups();
-  }
-  sort.by_key(|element| element.to_string());
+#[derive(Clone, Copy)]
+enum Direction {
+  Ascending,
+  Descending,
 }
 
 #[derive(Clone, Copy)]
 enum Shape {
   Object,
   Array,
+}
+
+#[derive(Clone, Copy)]
+enum Layout {
+  SingleLine,
+  MultiLine,
+  Mixed,
+}
+
+fn sort_root(root: &CstRootNode, shape: Shape, options: Options, direction: Direction) -> bool {
+  match shape {
+    Shape::Object => {
+      let Some(object) = root.object_value() else {
+        return false;
+      };
+      sort_properties(&object, options, direction);
+    }
+    Shape::Array => {
+      let Some(array) = root.array_value() else {
+        return false;
+      };
+      sort_elements(&array, options, direction);
+    }
+  }
+  true
+}
+
+fn sort_properties(object: &CstObject, options: Options, direction: Direction) {
+  let mut sort = object.sort_properties();
+  sort = match options.header_pin {
+    HeaderPin::None => sort,
+    HeaderPin::BlankLine => sort.pin_comment_headers(),
+    HeaderPin::FirstComment => {
+      sort.pin_comment_headers_with(|prop, _| if prop.has_blank_line_before() { 1 } else { 0 })
+    }
+  };
+  if options.within_groups {
+    sort = sort.within_groups();
+  }
+  match direction {
+    Direction::Ascending => sort.by_key(|prop| prop.decoded_name()),
+    Direction::Descending => sort.by_key(|prop| Reverse(prop.decoded_name())),
+  }
+}
+
+fn sort_elements(array: &CstArray, options: Options, direction: Direction) {
+  let mut sort = array.sort_elements();
+  sort = match options.header_pin {
+    HeaderPin::None => sort,
+    HeaderPin::BlankLine => sort.pin_comment_headers(),
+    HeaderPin::FirstComment => {
+      sort.pin_comment_headers_with(|element, _| if element.has_blank_line_before() { 1 } else { 0 })
+    }
+  };
+  if options.within_groups {
+    sort = sort.within_groups();
+  }
+  match direction {
+    Direction::Ascending => sort.by_key(|element| element.to_string()),
+    Direction::Descending => sort.by_key(|element| Reverse(element.to_string())),
+  }
+}
+
+fn is_ordered(items: &[(String, String)], direction: Direction) -> bool {
+  items.windows(2).all(|pair| match direction {
+    Direction::Ascending => pair[0].0 <= pair[1].0,
+    Direction::Descending => pair[0].0 >= pair[1].0,
+  })
 }
 
 /// The sort key and value of each member, which reordering must leave untouched as a set.
@@ -147,6 +284,32 @@ fn contents(root: &CstRootNode) -> Vec<(String, String)> {
   } else {
     Vec::new()
   }
+}
+
+/// The members split at blank-line boundaries, matching how `within_groups` partitions a container.
+fn grouped_contents(root: &CstRootNode) -> Vec<Vec<(String, String)>> {
+  let mut groups: Vec<Vec<(String, String)>> = Vec::new();
+  if let Some(object) = root.object_value() {
+    for prop in object.properties() {
+      let value = prop.value().map(|v| v.to_string()).unwrap_or_default();
+      let item = (prop.decoded_name().unwrap_or_default(), value.trim().to_string());
+      if groups.is_empty() || prop.has_blank_line_before() {
+        groups.push(vec![item]);
+      } else {
+        groups.last_mut().unwrap().push(item);
+      }
+    }
+  } else if let Some(array) = root.array_value() {
+    for element in array.elements() {
+      let item = (element.to_string(), element.to_string());
+      if groups.is_empty() || element.has_blank_line_before() {
+        groups.push(vec![item]);
+      } else {
+        groups.last_mut().unwrap().push(item);
+      }
+    }
+  }
+  groups
 }
 
 fn sorted_lines(values: &[(String, String)]) -> Vec<(String, String)> {
@@ -176,12 +339,13 @@ fn comments(text: &str) -> Vec<String> {
   let mut comments = Vec::new();
   let bytes = text.as_bytes();
   let mut index = 0;
-  let mut in_string = false;
+  let mut string_quote: Option<u8> = None;
   while index < bytes.len() {
     match bytes[index] {
-      b'\\' if in_string => index += 1,
-      b'"' => in_string = !in_string,
-      b'/' if !in_string && index + 1 < bytes.len() && bytes[index + 1] == b'/' => {
+      b'\\' if string_quote.is_some() => index += 1,
+      b @ (b'"' | b'\'') if string_quote.is_none() => string_quote = Some(b),
+      b if string_quote == Some(b) => string_quote = None,
+      b'/' if string_quote.is_none() && index + 1 < bytes.len() && bytes[index + 1] == b'/' => {
         let start = index;
         while index < bytes.len() && bytes[index] != b'\n' && bytes[index] != b'\r' {
           index += 1;
@@ -189,7 +353,7 @@ fn comments(text: &str) -> Vec<String> {
         comments.push(text[start..index].trim_end().to_string());
         continue;
       }
-      b'/' if !in_string && index + 1 < bytes.len() && bytes[index + 1] == b'*' => {
+      b'/' if string_quote.is_none() && index + 1 < bytes.len() && bytes[index + 1] == b'*' => {
         let start = index;
         index += 2;
         while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
@@ -208,25 +372,67 @@ fn comments(text: &str) -> Vec<String> {
 }
 
 fn generate(random: &mut Random, shape: Shape) -> String {
-  let newline = if random.chance(4) { "\r\n" } else { "\n" };
-  let multiline = random.chance(2);
+  let newline = match random.below(6) {
+    0 => "\r\n",
+    1 => "\r",
+    _ => "\n",
+  };
+  let layout = match random.below(3) {
+    0 => Layout::SingleLine,
+    1 => Layout::MultiLine,
+    _ => Layout::Mixed,
+  };
+  let indent = match random.below(4) {
+    0 => "    ",
+    1 => "",
+    _ => "  ",
+  };
   let member_count = 2 + random.below(4);
   let (open, close) = match shape {
     Shape::Object => ('{', '}'),
     Shape::Array => ('[', ']'),
   };
 
+  let mut slot_multiline = Vec::with_capacity(member_count + 1);
+  for _ in 0..=member_count {
+    slot_multiline.push(match layout {
+      Layout::SingleLine => false,
+      Layout::MultiLine => true,
+      Layout::Mixed => random.chance(2),
+    });
+  }
+
   let mut text = String::new();
   text.push(open);
-  text.push_str(&trivia(random, newline, multiline, true));
+  let mut line_broken_by_open = false;
+  if random.chance(5) {
+    text.push_str(" // about the whole thing");
+    text.push_str(newline);
+    line_broken_by_open = true;
+  }
   for index in 0..member_count {
-    text.push_str(&trivia(random, newline, multiline, false));
+    let multiline = slot_multiline[index] || (index == 0 && line_broken_by_open);
+    if index == 0 && line_broken_by_open {
+      if random.chance(4) {
+        text.push_str(newline);
+      }
+      push_above_comments(random, &mut text, newline, indent);
+    } else {
+      push_leading_trivia(random, &mut text, newline, indent, multiline, index == 0);
+    }
     if multiline {
-      text.push_str("  ");
+      text.push_str(indent);
+      if random.chance(4) {
+        text.push_str(if random.chance(2) {
+          "/* inline */ "
+        } else {
+          "/* inline */"
+        });
+      }
     }
     match shape {
       Shape::Object => {
-        text.push_str(&format!("\"{}\"", name(random, index)));
+        text.push_str(&property_name(random, index));
         text.push(':');
         text.push(' ');
       }
@@ -234,60 +440,95 @@ fn generate(random: &mut Random, shape: Shape) -> String {
     }
     text.push_str(&value(random, index));
     let last = index + 1 == member_count;
-    if !last || random.chance(3) {
-      // a comma sometimes lands after the trailing trivia, which is legal and worth exercising
-      if random.chance(6) {
-        text.push_str(&trailing_trivia(random, newline));
-        text.push(',');
-      } else {
-        text.push(',');
-        text.push_str(&trailing_trivia(random, newline));
+    let has_comma = if last { random.chance(3) } else { !random.chance(6) };
+    let next_starts_with_newline = slot_multiline[index + 1];
+    if has_comma {
+      match random.below(8) {
+        0 => {
+          // comma after trailing trivia, including on a later line
+          text.push_str(&trailing_trivia(random, newline, false));
+          text.push(',');
+        }
+        1 => {
+          text.push_str(newline);
+          text.push_str(indent);
+          text.push(',');
+          text.push_str(&trailing_trivia(random, newline, next_starts_with_newline));
+        }
+        2 => {
+          text.push_str(" ,");
+          text.push_str(&trailing_trivia(random, newline, next_starts_with_newline));
+        }
+        _ => {
+          text.push(',');
+          text.push_str(&trailing_trivia(random, newline, next_starts_with_newline));
+        }
       }
     } else {
-      text.push_str(&trailing_trivia(random, newline));
+      text.push_str(&trailing_trivia(random, newline, next_starts_with_newline));
     }
   }
-  text.push_str(&trivia(random, newline, multiline, false));
+  push_leading_trivia(random, &mut text, newline, indent, slot_multiline[member_count], false);
   text.push(close);
   text
 }
 
-/// Trivia written above a member: line breaks, blank lines, and comments on their own line.
-fn trivia(random: &mut Random, newline: &str, multiline: bool, after_open: bool) -> String {
-  let mut text = String::new();
-  if after_open && random.chance(4) {
-    text.push_str(" // about the whole thing");
-    text.push_str(newline);
-    return text;
-  }
+/// Trivia written before a member or closing token.
+fn push_leading_trivia(
+  random: &mut Random,
+  text: &mut String,
+  newline: &str,
+  indent: &str,
+  multiline: bool,
+  after_open: bool,
+) {
   if multiline {
     text.push_str(newline);
     if random.chance(4) {
       text.push_str(newline);
     }
-    if random.chance(3) {
-      text.push_str("  ");
-      text.push_str(if random.chance(2) {
-        "// written above"
-      } else {
-        "/* written above */"
-      });
-      text.push_str(newline);
+    push_above_comments(random, text, newline, indent);
+  } else {
+    if !after_open || random.chance(2) {
+      text.push(' ');
     }
-  } else if !after_open {
-    text.push(' ');
     if random.chance(5) {
-      text.push_str("/* between */ ");
+      text.push_str(if random.chance(2) {
+        "/* between */ "
+      } else {
+        "/* between */"
+      });
     }
   }
-  text
 }
 
-/// Trivia written after a member on its own line.
-fn trailing_trivia(random: &mut Random, newline: &str) -> String {
+fn push_above_comments(random: &mut Random, text: &mut String, newline: &str, indent: &str) {
+  let count = match random.below(6) {
+    0 => 2,
+    1 | 2 => 1,
+    _ => 0,
+  };
+  for i in 0..count {
+    if i > 0 && random.chance(3) {
+      text.push_str(newline);
+    }
+    text.push_str(indent);
+    text.push_str(if random.chance(2) {
+      "// written above"
+    } else {
+      "/* written above */"
+    });
+    text.push_str(newline);
+  }
+}
+
+/// Trivia written after a member on the same line.
+fn trailing_trivia(random: &mut Random, newline: &str, next_starts_with_newline: bool) -> String {
   if random.chance(4) {
     let mut text = String::from(" // trailing");
-    text.push_str(newline);
+    if !next_starts_with_newline || random.chance(3) {
+      text.push_str(newline);
+    }
     text
   } else if random.chance(6) {
     String::from(" /* trailing */")
@@ -296,21 +537,29 @@ fn trailing_trivia(random: &mut Random, newline: &str) -> String {
   }
 }
 
-fn name(random: &mut Random, index: usize) -> String {
-  match random.below(4) {
+fn property_name(random: &mut Random, index: usize) -> String {
+  let raw = match random.below(5) {
     0 => format!("key{}", random.below(5)),
-    1 => format!("\\u006bey{}", index),
-    2 => format!("Key{}", random.below(5)),
+    1 => format!("Key{}", random.below(5)),
+    2 => format!("\\u006bey{}", index),
+    3 => format!("key//{}", random.below(4)),
     _ => format!("key{}", index),
+  };
+  match random.below(4) {
+    0 if !raw.contains('\\') && !raw.contains('/') => raw,
+    1 => format!("'{raw}'"),
+    _ => format!("\"{raw}\""),
   }
 }
 
 fn value(random: &mut Random, index: usize) -> String {
-  match random.below(5) {
+  match random.below(7) {
     0 => format!("{}", index),
     1 => format!("\"value{}\"", index),
-    2 => String::from("{ \"nested\": true }"),
-    3 => String::from("[1, 2]"),
+    2 => format!("'val//{}'", index),
+    3 => format!("'v/*{}*/'", index),
+    4 => String::from("{ \"nested\": true }"),
+    5 => String::from("[1, 2]"),
     _ => String::from("null"),
   }
 }
@@ -335,6 +584,6 @@ impl Random {
   }
 
   fn chance(&mut self, one_in: u64) -> bool {
-    self.next() % one_in == 0
+    self.next().is_multiple_of(one_in)
   }
 }
