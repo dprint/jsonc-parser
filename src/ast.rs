@@ -60,7 +60,6 @@ impl<'a> Value<'a> {
 #[cfg(feature = "serde_json")]
 impl<'a> From<Value<'a>> for serde_json::Value {
   fn from(value: Value<'a>) -> Self {
-    use std::str::FromStr;
     match value {
       Value::Array(arr) => {
         let vec = arr.elements.into_iter().map(|v| v.into()).collect();
@@ -68,32 +67,7 @@ impl<'a> From<Value<'a>> for serde_json::Value {
       }
       Value::BooleanLit(b) => serde_json::Value::Bool(b.value),
       Value::NullKeyword(_) => serde_json::Value::Null,
-      Value::NumberLit(num) => {
-        // check if this is a hexadecimal literal (0x or 0X prefix)
-        let num_str = num.value.trim_start_matches(['-', '+']);
-        if num_str.len() > 2 && (num_str.starts_with("0x") || num_str.starts_with("0X")) {
-          // Parse hexadecimal and convert to decimal
-          let hex_part = &num_str[2..];
-          match i64::from_str_radix(hex_part, 16) {
-            Ok(decimal_value) => {
-              let final_value = if num.value.starts_with('-') {
-                -decimal_value
-              } else {
-                decimal_value
-              };
-              serde_json::Value::Number(serde_json::Number::from(final_value))
-            }
-            Err(_) => serde_json::Value::String(num.value.to_string()),
-          }
-        } else {
-          // standard decimal number
-          let num_for_parsing = crate::common::fill_bare_decimal_point(num.value.trim_start_matches('+'));
-          match serde_json::Number::from_str(&num_for_parsing) {
-            Ok(number) => serde_json::Value::Number(number),
-            Err(_) => serde_json::Value::String(num.value.to_string()),
-          }
-        }
-      }
+      Value::NumberLit(num) => crate::common::number_str_to_serde_value(num.value),
       Value::Object(obj) => {
         let mut map = serde_json::map::Map::new();
         for prop in obj.properties {
@@ -670,6 +644,95 @@ mod test {
     // serde_json cannot hold Infinity, so it keeps the existing fallback to a string
     assert_eq!(serde_value, serde_json::json!([0.5, -0.5, 5.0, 5000.0, "Infinity"]));
     assert!(serde_value[2].is_f64());
+  }
+
+  #[cfg(feature = "serde_json")]
+  #[test]
+  fn it_should_coerce_hexadecimal_numbers_outside_i64_to_serde_value() {
+    let valid_text = r#"[
+      0x0,
+      -0x0,
+      +0x0,
+      0x7FFFFFFFFFFFFFFF,
+      -0x7FFFFFFFFFFFFFFF,
+      0x8000000000000000,
+      +0x8000000000000000,
+      -0x8000000000000000,
+      -0X8000000000000000,
+      0xFFFFFFFFFFFFFFFF,
+      +0xFFFFFFFFFFFFFFFF,
+      0XFFFFFFFFFFFFFFFF,
+      0x00000000000000000000000000000000FFFFFFFFFFFFFFFF
+    ]"#;
+    let ast = parse_to_ast(valid_text, &Default::default(), &ParseOptions::default()).unwrap();
+    let serde_value: serde_json::Value = ast.value.unwrap().into();
+    let expected = serde_json::json!([
+      0,
+      0,
+      0,
+      i64::MAX,
+      -i64::MAX,
+      9_223_372_036_854_775_808_u64,
+      9_223_372_036_854_775_808_u64,
+      i64::MIN,
+      i64::MIN,
+      u64::MAX,
+      u64::MAX,
+      u64::MAX,
+      u64::MAX,
+    ]);
+    assert_eq!(serde_value, expected);
+    assert!(serde_value[3].is_i64());
+    assert!(serde_value[5].is_u64() && !serde_value[5].is_i64());
+    assert!(serde_value[7].is_i64() && !serde_value[7].is_u64());
+    assert!(serde_value[9].is_u64() && !serde_value[9].is_i64());
+
+    #[cfg(feature = "serde")]
+    {
+      let from_serde: serde_json::Value = crate::parse_to_serde_value(valid_text, &ParseOptions::default()).unwrap();
+      assert_eq!(from_serde, expected);
+    }
+
+    let out_of_range = parse_to_ast(
+      r#"[0x10000000000000000, -0x8000000000000001, -0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF]"#,
+      &Default::default(),
+      &ParseOptions::default(),
+    )
+    .unwrap();
+    let out_of_range_value: serde_json::Value = out_of_range.value.unwrap().into();
+    assert_eq!(
+      out_of_range_value,
+      serde_json::json!([
+        "0x10000000000000000",
+        "-0x8000000000000001",
+        "-0xFFFFFFFFFFFFFFFF",
+        "0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+      ])
+    );
+
+    // malformed raw number literals fall back to strings without panicking
+    for raw in [
+      "0x",
+      "-0x",
+      "+0x",
+      "0x+1",
+      "0x-1",
+      "-0x-1",
+      "-0x-80000000000000000000000000000000",
+      "--0x1",
+      "+-0x1",
+      "-+0x1",
+      "++1",
+    ] {
+      let value = Value::NumberLit(NumberLit {
+        range: Range::new(0, raw.len()),
+        value: raw,
+      });
+      assert_eq!(
+        serde_json::Value::from(value),
+        serde_json::Value::String(raw.to_string())
+      );
+    }
   }
 
   #[cfg(feature = "serde_json")]
