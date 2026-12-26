@@ -120,9 +120,9 @@ impl<'a> Scanner<'a> {
         b'.' if matches!(self.bytes.get(self.byte_index + 1), Some(b'0'..=b'9')) => self.parse_number(),
         b'I' if self.allow_non_finite_numbers && self.try_move_whole_word("Infinity") => Ok(Token::Number("Infinity")),
         b'N' if self.allow_non_finite_numbers && self.try_move_whole_word("NaN") => Ok(Token::Number("NaN")),
-        b't' if self.try_move_word("true") => Ok(Token::Boolean(true)),
-        b'f' if self.try_move_word("false") => Ok(Token::Boolean(false)),
-        b'n' if self.try_move_word("null") => Ok(Token::Null),
+        b't' if self.try_move_keyword("true") => Ok(Token::Boolean(true)),
+        b'f' if self.try_move_keyword("false") => Ok(Token::Boolean(false)),
+        b'n' if self.try_move_keyword("null") => Ok(Token::Null),
         _ => self.parse_word(),
       };
       match token_result {
@@ -416,6 +416,16 @@ impl<'a> Scanner<'a> {
     }
     self.byte_index = end;
     true
+  }
+
+  /// Like `try_move_word`, but also refuses a following `_` so a property name like
+  /// `true_count` or `null_value` still scans as one word. A following `-` is still
+  /// treated as a keyword boundary (`[true-1]`).
+  fn try_move_keyword(&mut self, text: &str) -> bool {
+    if self.bytes.get(self.byte_index + text.len()) == Some(&b'_') {
+      return false;
+    }
+    self.try_move_word(text)
   }
 
   /// Like `try_move_word`, but also refuses the characters `parse_word` continues a word with,
