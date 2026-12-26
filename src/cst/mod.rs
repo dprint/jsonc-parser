@@ -78,7 +78,7 @@ macro_rules! add_parent_info_methods {
     /// Returns `None` if this node has become disconnected from
     /// the tree by being removed.
     pub fn parent(&self) -> Option<CstContainerNode> {
-      self.parent_info().map(|p| p.parent.as_container_node())
+      self.parent_info().and_then(|p| p.parent.as_container_node())
     }
 
     /// An iterator of ancestors of this node.
@@ -89,7 +89,11 @@ macro_rules! add_parent_info_methods {
     /// Current child index of the node within the children of the
     /// parent node.
     pub fn child_index(&self) -> usize {
-      self.parent_info().map(|p| p.child_index).unwrap_or(0)
+      self
+        .parent_info()
+        .filter(|p| p.parent.is_alive())
+        .map(|p| p.child_index)
+        .unwrap_or(0)
     }
 
     /// Node that comes before this one that shares the same parent.
@@ -100,7 +104,7 @@ macro_rules! add_parent_info_methods {
       }
       parent_info
         .parent
-        .as_container_node()
+        .as_container_node()?
         .child_at_index(parent_info.child_index - 1)
     }
 
@@ -115,7 +119,7 @@ macro_rules! add_parent_info_methods {
       let parent_info = self.parent_info()?;
       parent_info
         .parent
-        .as_container_node()
+        .as_container_node()?
         .child_at_index(parent_info.child_index + 1)
     }
 
@@ -289,16 +293,21 @@ impl WeakParent {
     }
   }
 
-  pub fn as_container_node(&self) -> CstContainerNode {
-    // It's much better to panic here to let the developer know an ancestor has been
-    // lost due to being dropped because if we did something like returning None then
-    // it might create strange bugs that are hard to track down.
-    const PANIC_MSG: &str = "Programming error. Ensure you keep around the RootNode for the duration of using the CST.";
+  pub fn as_container_node(&self) -> Option<CstContainerNode> {
     match self {
-      WeakParent::Root(weak) => CstRootNode(weak.upgrade().expect(PANIC_MSG)).into(),
-      WeakParent::Object(weak) => CstObject(weak.upgrade().expect(PANIC_MSG)).into(),
-      WeakParent::ObjectProp(weak) => CstObjectProp(weak.upgrade().expect(PANIC_MSG)).into(),
-      WeakParent::Array(weak) => CstArray(weak.upgrade().expect(PANIC_MSG)).into(),
+      WeakParent::Root(weak) => weak.upgrade().map(|n| CstRootNode(n).into()),
+      WeakParent::Object(weak) => weak.upgrade().map(|n| CstObject(n).into()),
+      WeakParent::ObjectProp(weak) => weak.upgrade().map(|n| CstObjectProp(n).into()),
+      WeakParent::Array(weak) => weak.upgrade().map(|n| CstArray(n).into()),
+    }
+  }
+
+  pub fn is_alive(&self) -> bool {
+    match self {
+      WeakParent::Root(weak) => weak.strong_count() > 0,
+      WeakParent::Object(weak) => weak.strong_count() > 0,
+      WeakParent::ObjectProp(weak) => weak.strong_count() > 0,
+      WeakParent::Array(weak) => weak.strong_count() > 0,
     }
   }
 }
@@ -598,10 +607,11 @@ impl CstNode {
     let Some(parent_info) = self.parent_info() else {
       return; // already removed
     };
-    parent_info
-      .parent
-      .as_container_node()
-      .remove_child_set_no_parent(parent_info.child_index);
+    if let Some(parent) = parent_info.parent.as_container_node() {
+      parent.remove_child_set_no_parent(parent_info.child_index);
+    } else {
+      self.set_parent(None);
+    }
   }
 
   /// Converts a CST node to a `serde_json::Value`.
@@ -1139,11 +1149,10 @@ impl_container_methods!(CstRootNode, Root);
 impl CstRootNode {
   /// Parses the text into a CST.
   ///
-  /// WARNING: You MUST not drop the root node for the duration of using the CST
-  /// or a panic could occur in certain scenarios. This is because the CST uses weak
-  /// references for ancestors and if the root node is dropped then the weak reference
-  /// will be lost and the CST will panic to prevent bugs when a descendant node
-  /// attempts to access an ancestor that was dropped.
+  /// Note: Keep the root node alive for the duration of using the CST. Because
+  /// parent links use weak references, dropping the root node disconnects its
+  /// descendants from the tree (so methods like `parent()` and `root_node()`
+  /// return `None`).
   ///
   /// ```
   /// use jsonc_parser::cst::CstRootNode;
@@ -3933,7 +3942,7 @@ struct AncestorIterator {
 impl AncestorIterator {
   pub fn new(node: CstNode) -> Self {
     Self {
-      next: node.parent_info().map(|i| i.parent.as_container_node()),
+      next: node.parent_info().and_then(|i| i.parent.as_container_node()),
     }
   }
 }
@@ -3943,7 +3952,7 @@ impl Iterator for AncestorIterator {
 
   fn next(&mut self) -> Option<Self::Item> {
     let next = self.next.take()?;
-    self.next = next.parent_info().map(|i| i.parent.as_container_node());
+    self.next = next.parent_info().and_then(|i| i.parent.as_container_node());
     Some(next)
   }
 }
@@ -6956,6 +6965,220 @@ value3: true
       assert!(!cst.uses_trailing_commas());
       assert!(with_trailing.uses_trailing_commas());
       assert!(with_trailing.get("x").unwrap().value().unwrap().uses_trailing_commas());
+    }
+  }
+
+  #[test]
+  fn disconnected_descendant_after_prop_remove() {
+    let root = build_cst("{\n  \"a\": 1,\n  \"b\": 2\n}");
+    let prop = root.object_value().unwrap().get("a").unwrap();
+    let val = prop.value().unwrap();
+    let name = prop.name().unwrap();
+    assert!(val.child_index() > 0);
+    prop.remove();
+
+    assert!(val.parent().is_none());
+    assert!(val.root_node().is_none());
+    assert!(val.next_sibling().is_none());
+    assert!(val.previous_sibling().is_none());
+    assert!(val.next_siblings().next().is_none());
+    assert!(val.previous_siblings().next().is_none());
+    assert!(val.ancestors().next().is_none());
+    assert_eq!(val.child_index(), 0);
+    assert!(val.element_index().is_none());
+    assert!(val.trailing_comma().is_none());
+    assert!(val.indent_text().is_none());
+    assert!(!val.has_blank_line_before());
+    assert!(!val.uses_trailing_commas());
+    assert!(val.as_number_lit().unwrap().replace_with(json!(99)).is_none());
+    val.remove();
+
+    assert!(name.parent().is_none());
+    assert!(name.root_node().is_none());
+    assert!(name.next_sibling().is_none());
+    assert!(name.previous_sibling().is_none());
+    assert!(name.ancestors().next().is_none());
+    assert_eq!(name.child_index(), 0);
+
+    assert_eq!(root.to_string(), "{\n  \"b\": 2\n}");
+  }
+
+  #[test]
+  fn disconnected_grandchild_with_and_without_intermediate_handle() {
+    // without holding the intermediate container handle
+    {
+      let root = build_cst("{\n  \"a\": {\n    \"b\": 1,\n    \"c\": 2\n  },\n  \"keep\": true\n}");
+      let obj = root.object_value().unwrap();
+      let b_prop = obj.object_value("a").unwrap().get("b").unwrap();
+      obj.get("a").unwrap().remove();
+
+      assert!(b_prop.root_node().is_none());
+      assert!(b_prop.parent().is_none());
+      assert!(b_prop.next_sibling().is_none());
+      assert!(b_prop.previous_sibling().is_none());
+      assert!(b_prop.ancestors().next().is_none());
+      assert_eq!(b_prop.child_index(), 0);
+      assert_eq!(b_prop.property_index(), 0);
+      assert!(b_prop.previous_property().is_none());
+      assert!(b_prop.next_property().is_none());
+      assert!(b_prop.clone().replace_with("d", json!(3)).is_none());
+      b_prop.remove();
+
+      assert_eq!(root.to_string(), "{\n  \"keep\": true\n}");
+    }
+
+    // while holding the intermediate container handle
+    {
+      let root = build_cst("{\n  \"a\": {\n    \"b\": 1,\n    \"c\": 2\n  },\n  \"keep\": true\n}");
+      let obj = root.object_value().unwrap();
+      let a_obj = obj.object_value("a").unwrap();
+      let b_prop = a_obj.get("b").unwrap();
+      obj.get("a").unwrap().remove();
+
+      assert!(b_prop.parent().is_some());
+      assert!(a_obj.parent().is_none());
+      assert!(b_prop.root_node().is_none());
+      assert!(a_obj.root_node().is_none());
+      assert_eq!(b_prop.ancestors().count(), 1);
+      assert!(b_prop.child_index() > 0);
+
+      drop(a_obj);
+      assert!(b_prop.parent().is_none());
+      assert!(b_prop.root_node().is_none());
+      assert!(b_prop.ancestors().next().is_none());
+      assert_eq!(b_prop.child_index(), 0);
+      b_prop.remove();
+
+      assert_eq!(root.to_string(), "{\n  \"keep\": true\n}");
+    }
+  }
+
+  #[test]
+  fn disconnected_descendants_after_array_and_value_replacement() {
+    // array element after removing the containing array
+    {
+      let root = build_cst("[\n  [1, 2],\n  [3]\n]");
+      let outer_arr = root.array_value().unwrap();
+      let inner_arr = outer_arr.elements()[0].as_array().unwrap();
+      let elem = inner_arr.elements()[1].clone();
+      inner_arr.remove();
+
+      assert!(elem.parent().is_none());
+      assert!(elem.root_node().is_none());
+      assert!(elem.previous_sibling().is_none());
+      assert!(elem.next_sibling().is_none());
+      assert!(elem.ancestors().next().is_none());
+      assert!(elem.element_index().is_none());
+      assert_eq!(elem.child_index(), 0);
+      elem.remove();
+
+      assert_eq!(root.to_string(), "[\n  [3]\n]");
+    }
+
+    // descendants after prop.set_value(...) and comment removal
+    {
+      let root = build_cst("{\n  \"a\": {\n    // note\n    \"b\": [10, 20]\n  }\n}");
+      let prop_a = root.object_value().unwrap().get("a").unwrap();
+      let a_obj = prop_a.object_value().unwrap();
+      let comment = a_obj.children().into_iter().find(|n| n.is_comment()).unwrap();
+      let elem = a_obj.array_value("b").unwrap().elements()[0].clone();
+      drop(a_obj);
+      prop_a.set_value(json!(42));
+
+      assert!(comment.parent().is_none());
+      assert!(comment.root_node().is_none());
+      assert!(elem.parent().is_none());
+      assert!(elem.root_node().is_none());
+      assert!(elem.ancestors().next().is_none());
+      assert_eq!(elem.child_index(), 0);
+      comment.remove();
+      elem.remove();
+
+      assert_eq!(root.to_string(), "{\n  \"a\": 42\n}");
+    }
+  }
+
+  #[test]
+  fn disconnected_descendants_after_root_mutations_and_drop() {
+    // after root.set_value(...)
+    {
+      let root = build_cst("{\n  \"a\": [1, 2]\n}");
+      let elem = root.object_value().unwrap().array_value("a").unwrap().elements()[0].clone();
+      root.set_value(json!({ "fresh": true }));
+
+      assert!(elem.parent().is_none());
+      assert!(elem.root_node().is_none());
+      assert!(elem.next_sibling().is_none());
+      assert!(elem.previous_sibling().is_none());
+      assert!(elem.ancestors().next().is_none());
+      assert_eq!(elem.child_index(), 0);
+      elem.remove();
+
+      assert_eq!(root.to_string(), "{\n  \"fresh\": true\n}");
+    }
+
+    // after root.clear_children()
+    {
+      let root = build_cst("{\n  \"a\": 1\n}");
+      let prop = root.object_value().unwrap().get("a").unwrap();
+      root.clear_children();
+
+      assert!(prop.parent().is_none());
+      assert!(prop.root_node().is_none());
+      assert!(prop.next_sibling().is_none());
+      assert!(prop.previous_sibling().is_none());
+      assert!(prop.ancestors().next().is_none());
+      assert_eq!(prop.child_index(), 0);
+      prop.remove();
+
+      assert_eq!(root.to_string(), "");
+    }
+
+    // after dropping root itself: direct root child (expired WeakParent::Root)
+    {
+      let root = build_cst("{\n  \"a\": 1\n}");
+      let obj = root.object_value().unwrap();
+      drop(root);
+
+      assert!(obj.parent().is_none());
+      assert!(obj.root_node().is_none());
+      assert!(obj.next_sibling().is_none());
+      assert!(obj.previous_sibling().is_none());
+      assert!(obj.ancestors().next().is_none());
+      assert_eq!(obj.child_index(), 0);
+      assert!(obj.clone().replace_with(json!(1)).is_none());
+      obj.remove();
+    }
+
+    // after dropping root itself: nested descendant without intermediate handle
+    {
+      let root = build_cst("{\n  \"a\": 1\n}");
+      let prop = root.object_value().unwrap().get("a").unwrap();
+      drop(root);
+
+      assert!(prop.parent().is_none());
+      assert!(prop.root_node().is_none());
+      assert!(prop.next_sibling().is_none());
+      assert!(prop.previous_sibling().is_none());
+      assert!(prop.ancestors().next().is_none());
+      assert_eq!(prop.child_index(), 0);
+      prop.remove();
+    }
+
+    // after dropping root itself: nested descendant while holding intermediate handle
+    {
+      let root = build_cst("{\n  \"a\": 1,\n  \"b\": 2\n}");
+      let obj = root.object_value().unwrap();
+      let prop = obj.get("a").unwrap();
+      drop(root);
+
+      assert!(obj.parent().is_none());
+      assert!(obj.root_node().is_none());
+      assert!(prop.parent().is_some());
+      assert!(prop.root_node().is_none());
+      assert_eq!(prop.ancestors().count(), 1);
+      prop.remove();
+      assert_eq!(obj.to_string(), "{\n  \"b\": 2\n}");
     }
   }
 }
