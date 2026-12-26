@@ -2903,7 +2903,7 @@ fn sort_comma_separated_children(
 ) {
   let children = container.children();
   // the surrounding tokens are what the elements sit between, so there's nothing to sort without them
-  if children.len() < 2 || !children[0].is_token() || !children[children.len() - 1].is_token() {
+  if !has_surrounding_tokens(container, &children) {
     return;
   }
   let region = &children[1..children.len() - 1];
@@ -3322,11 +3322,10 @@ fn remove_comma_separated(node: CstNode) {
       }
       CstContainerNode::Object(_) | CstContainerNode::Array(_) => {
         let children = parent.children();
-        if children
-          .iter()
-          .skip(1)
-          .take(children.len() - 2)
-          .all(|c| c.is_whitespace() || c.is_newline())
+        if has_surrounding_tokens(&parent, &children)
+          && children[1..children.len() - 1]
+            .iter()
+            .all(|c| c.is_whitespace() || c.is_newline())
         {
           for c in children {
             if c.is_whitespace() || c.is_newline() {
@@ -3500,17 +3499,32 @@ fn insert_or_append_to_container(
       inserted_node = container.child_at_index(insert_index - 1).unwrap();
     }
   } else {
+    let delimiters = container_delimiter_tokens(container);
     insert_index = if elements.is_empty() {
-      children
-        .iter()
-        .rev()
-        .skip(1)
-        .take_while(|t| t.is_whitespace() || t.is_newline())
-        .last()
-        .unwrap_or_else(|| children.last().unwrap())
-        .child_index()
+      let has_close = delimiters.is_some_and(|(_, close)| children.last().and_then(|c| c.token_char()) == Some(close));
+      if has_close {
+        children
+          .iter()
+          .rev()
+          .skip(1)
+          .take_while(|t| t.is_whitespace() || t.is_newline())
+          .last()
+          .or_else(|| children.last())
+          .map(|n| n.child_index())
+          .unwrap_or(0)
+      } else {
+        children
+          .iter()
+          .rev()
+          .take_while(|t| t.is_whitespace() || t.is_newline())
+          .last()
+          .map(|n| n.child_index())
+          .unwrap_or(children.len())
+      }
+    } else if delimiters.is_some_and(|(open, _)| children.first().and_then(|c| c.token_char()) == Some(open)) {
+      children[0].child_index() + 1
     } else {
-      children.first().unwrap().child_index() + 1
+      0
     };
     if force_multiline {
       container.raw_insert_children(
@@ -3629,11 +3643,10 @@ fn trim_inner_start_and_end_blanklines(node: &CstContainerNode) {
   }
 
   let children = node.children();
-  let len = children.len();
-
-  if len < 2 {
-    return; // should never happen because this should only be called for array and object
+  if !has_surrounding_tokens(node, &children) {
+    return;
   }
+  let len = children.len();
 
   // remove blank lines from the front and back
   let mut children = children.into_iter().skip(1).take(len - 2).peekable();
@@ -3644,7 +3657,7 @@ fn trim_inner_start_and_end_blanklines(node: &CstContainerNode) {
 
 fn ensure_multiline(container: &CstContainerNode) {
   let children = container.children();
-  if children.iter().any(|c| c.is_newline()) {
+  if !has_surrounding_tokens(container, &children) || children.iter().any(|c| c.is_newline()) {
     return;
   }
 
@@ -3698,6 +3711,24 @@ fn ensure_multiline(container: &CstContainerNode) {
   container.raw_insert_child(Some(&mut index), CstNewline::new(newline_kind).into());
   if !indents.current_indent.is_empty() {
     container.raw_insert_child(Some(&mut index), CstWhitespace::new(indents.current_indent).into());
+  }
+}
+
+/// Whether an object or array starts and ends with its opening and closing delimiter tokens.
+fn has_surrounding_tokens(container: &CstContainerNode, children: &[CstNode]) -> bool {
+  let Some((open, close)) = container_delimiter_tokens(container) else {
+    return false;
+  };
+  children.len() >= 2
+    && children.first().and_then(|c| c.token_char()) == Some(open)
+    && children.last().and_then(|c| c.token_char()) == Some(close)
+}
+
+fn container_delimiter_tokens(container: &CstContainerNode) -> Option<(char, char)> {
+  match container {
+    CstContainerNode::Object(_) => Some(('{', '}')),
+    CstContainerNode::Array(_) => Some(('[', ']')),
+    CstContainerNode::Root(_) | CstContainerNode::ObjectProp(_) => None,
   }
 }
 
@@ -5763,6 +5794,55 @@ value3: true
   }
 
   #[test]
+  fn remove_child_after_removing_container_delimiter_tokens() {
+    // object with single property: open, close, or both braces removed
+    for (remove_open, remove_close, expected) in [(true, false, "}"), (false, true, "{"), (true, true, "")] {
+      let cst = build_cst(r#"{"a": 1}"#);
+      let obj = cst.object_value().unwrap();
+      let children = obj.children();
+      if remove_open {
+        children.first().unwrap().as_token().unwrap().remove();
+      }
+      if remove_close {
+        children.last().unwrap().as_token().unwrap().remove();
+      }
+      obj.get("a").unwrap().remove();
+      assert_eq!(cst.to_string(), expected);
+    }
+
+    // array with single element: open, close, or both brackets removed
+    for (remove_open, remove_close, expected) in [(true, false, "]"), (false, true, "["), (true, true, "")] {
+      let cst = build_cst("[1]");
+      let arr = cst.array_value().unwrap();
+      let children = arr.children();
+      if remove_open {
+        children.first().unwrap().as_token().unwrap().remove();
+      }
+      if remove_close {
+        children.last().unwrap().as_token().unwrap().remove();
+      }
+      arr.elements().into_iter().next().unwrap().remove();
+      assert_eq!(cst.to_string(), expected);
+    }
+
+    // removing a sibling when a delimiter is missing preserves whitespace around remaining items
+    {
+      let cst = build_cst(r#"{"a": 1, "b": 2 }"#);
+      let obj = cst.object_value().unwrap();
+      obj.children().first().unwrap().as_token().unwrap().remove();
+      obj.get("b").unwrap().remove();
+      assert_eq!(cst.to_string(), r#""a": 1 }"#);
+    }
+    {
+      let cst = build_cst("[ 1, 2]");
+      let arr = cst.array_value().unwrap();
+      arr.children().last().unwrap().as_token().unwrap().remove();
+      arr.elements().into_iter().nth(1).unwrap().remove();
+      assert_eq!(cst.to_string(), "[ 1");
+    }
+  }
+
+  #[test]
   fn comments_after_unquoted_property_names_round_trip() {
     for (text, key) in [
       ("{ foo/*comment*/: 1 }", "foo"),
@@ -5813,5 +5893,157 @@ value3: true
 
     let err = CstRootNode::parse("{ foo/bar: 1 }", &Default::default()).unwrap_err();
     assert!(matches!(err.kind(), crate::errors::ParseErrorKind::UnexpectedToken));
+  }
+
+  #[test]
+  fn ensure_multiline_after_removing_container_delimiter_tokens() {
+    // empty object: open, close, or both braces removed
+    for (remove_open, remove_close, expected) in [(true, false, "}"), (false, true, "{"), (true, true, "")] {
+      let cst = build_cst("{}");
+      let obj = cst.object_value().unwrap();
+      let children = obj.children();
+      if remove_open {
+        children.first().unwrap().as_token().unwrap().remove();
+      }
+      if remove_close {
+        children.last().unwrap().as_token().unwrap().remove();
+      }
+      obj.ensure_multiline();
+      assert_eq!(cst.to_string(), expected);
+    }
+
+    // empty array: open, close, or both brackets removed
+    for (remove_open, remove_close, expected) in [(true, false, "]"), (false, true, "["), (true, true, "")] {
+      let cst = build_cst("[]");
+      let arr = cst.array_value().unwrap();
+      let children = arr.children();
+      if remove_open {
+        children.first().unwrap().as_token().unwrap().remove();
+      }
+      if remove_close {
+        children.last().unwrap().as_token().unwrap().remove();
+      }
+      arr.ensure_multiline();
+      assert_eq!(cst.to_string(), expected);
+    }
+
+    // non-empty containers missing a delimiter are left unchanged
+    {
+      let cst = build_cst(r#"{"a": 1, "b": 2}"#);
+      let obj = cst.object_value().unwrap();
+      obj.children().first().unwrap().as_token().unwrap().remove();
+      obj.ensure_multiline();
+      assert_eq!(cst.to_string(), r#""a": 1, "b": 2}"#);
+    }
+    {
+      let cst = build_cst("[1, 2]");
+      let arr = cst.array_value().unwrap();
+      arr.children().last().unwrap().as_token().unwrap().remove();
+      arr.ensure_multiline();
+      assert_eq!(cst.to_string(), "[1, 2");
+    }
+    // trailing comma must not be mistaken for a closing delimiter
+    {
+      let cst = build_cst("[1,]");
+      let arr = cst.array_value().unwrap();
+      arr.children().last().unwrap().as_token().unwrap().remove();
+      arr.ensure_multiline();
+      assert_eq!(cst.to_string(), "[1,");
+    }
+  }
+
+  #[test]
+  fn append_and_sort_after_removing_container_delimiter_tokens() {
+    // appending to an empty object or array with missing delimiters does not panic or invert delimiter order
+    {
+      let cst = build_cst("{}");
+      let obj = cst.object_value().unwrap();
+      for child in obj.children() {
+        child.as_token().unwrap().remove();
+      }
+      let prop = obj.append("a", json!(1));
+      assert_eq!(prop.decoded_name().as_deref(), Some("a"));
+    }
+    {
+      let cst = build_cst("{}");
+      let obj = cst.object_value().unwrap();
+      obj.children().first().unwrap().as_token().unwrap().remove();
+      let prop = obj.append("a", json!(1));
+      assert_eq!(prop.decoded_name().as_deref(), Some("a"));
+    }
+    {
+      let cst = build_cst("{}");
+      let obj = cst.object_value().unwrap();
+      obj.children().last().unwrap().as_token().unwrap().remove();
+      obj.append("a", json!(1));
+      assert_eq!(cst.to_string(), "{\n  \"a\": 1\n");
+    }
+    {
+      let cst = build_cst("[]");
+      let arr = cst.array_value().unwrap();
+      for child in arr.children() {
+        child.as_token().unwrap().remove();
+      }
+      arr.append(json!(1));
+      assert_eq!(cst.to_string(), "1");
+    }
+    {
+      let cst = build_cst("[]");
+      let arr = cst.array_value().unwrap();
+      arr.children().first().unwrap().as_token().unwrap().remove();
+      arr.append(json!(1));
+      assert_eq!(cst.to_string(), "1]");
+    }
+    {
+      let cst = build_cst("[]");
+      let arr = cst.array_value().unwrap();
+      arr.children().last().unwrap().as_token().unwrap().remove();
+      arr.append(json!(1));
+      assert_eq!(cst.to_string(), "[1");
+    }
+    {
+      let cst = build_cst("[/* c */]");
+      let arr = cst.array_value().unwrap();
+      arr.children().last().unwrap().as_token().unwrap().remove();
+      arr.append(json!(1));
+      assert_eq!(cst.to_string(), "[/* c */1");
+    }
+
+    // inserting at index 0 when the opening delimiter is missing inserts before existing items
+    {
+      let cst = build_cst("[1]");
+      let arr = cst.array_value().unwrap();
+      arr.children().first().unwrap().as_token().unwrap().remove();
+      arr.insert(0, json!(2));
+      assert_eq!(cst.to_string(), "2, 1]");
+      let elems: Vec<String> = arr.elements().into_iter().map(|e| e.to_string()).collect();
+      assert_eq!(elems, vec!["2", "1"]);
+    }
+    {
+      let cst = build_cst("[/* c */ 1]");
+      let arr = cst.array_value().unwrap();
+      arr.children().first().unwrap().as_token().unwrap().remove();
+      arr.insert(0, json!(2));
+      assert_eq!(cst.to_string(), "2, /* c */ 1]");
+      let elems: Vec<String> = arr.elements().into_iter().map(|e| e.to_string()).collect();
+      assert_eq!(elems, vec!["2", "1"]);
+    }
+    {
+      let cst = build_cst(r#"{"a": 1}"#);
+      let obj = cst.object_value().unwrap();
+      obj.children().first().unwrap().as_token().unwrap().remove();
+      obj.insert(0, "b", json!(2));
+      let names: Vec<Option<String>> = obj.properties().into_iter().map(|p| p.decoded_name()).collect();
+      assert_eq!(names, vec![Some("b".to_string()), Some("a".to_string())]);
+    }
+
+    // sorting skips containers whose closing bracket was removed even with a trailing comma
+    {
+      let cst = build_cst("[2, 1,]");
+      let arr = cst.array_value().unwrap();
+      arr.children().last().unwrap().as_token().unwrap().remove();
+      arr.sort_elements().by_key(|el| el.to_string());
+      assert_eq!(cst.to_string(), "[2, 1,");
+    }
   }
 }
