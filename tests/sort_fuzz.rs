@@ -21,10 +21,11 @@ fn sorting_generated_documents_preserves_them() {
     // the options only change which trivia travels and how far an element may move, so every
     // combination has to hold the same invariants
     let options = Options {
-      header_pin: match random.below(3) {
+      header_pin: match random.below(4) {
         0 => HeaderPin::None,
         1 => HeaderPin::BlankLine,
-        _ => HeaderPin::FirstComment,
+        2 => HeaderPin::FirstComment,
+        _ => HeaderPin::AlwaysFirst,
       },
       within_groups: random.chance(2),
     };
@@ -176,6 +177,7 @@ enum HeaderPin {
   None,
   BlankLine,
   FirstComment,
+  AlwaysFirst,
 }
 
 #[derive(Clone, Copy)]
@@ -229,6 +231,7 @@ fn sort_properties(object: &CstObject, options: Options, direction: Direction) {
     HeaderPin::FirstComment => {
       sort.pin_comment_headers_with(|prop, _| if prop.has_blank_line_before() { 1 } else { 0 })
     }
+    HeaderPin::AlwaysFirst => sort.pin_comment_headers_with(|_, _| 1),
   };
   if options.within_groups {
     sort = sort.within_groups();
@@ -247,6 +250,7 @@ fn sort_elements(array: &CstArray, options: Options, direction: Direction) {
     HeaderPin::FirstComment => {
       sort.pin_comment_headers_with(|element, _| if element.has_blank_line_before() { 1 } else { 0 })
     }
+    HeaderPin::AlwaysFirst => sort.pin_comment_headers_with(|_, _| 1),
   };
   if options.within_groups {
     sort = sort.within_groups();
@@ -405,16 +409,36 @@ fn generate(random: &mut Random, shape: Shape) -> String {
   let mut text = String::new();
   text.push(open);
   let mut line_broken_by_open = false;
-  if random.chance(5) {
-    text.push_str(" // about the whole thing");
-    text.push_str(newline);
-    line_broken_by_open = true;
+  match random.below(8) {
+    0 => {
+      text.push_str(" // about the whole thing");
+      text.push_str(newline);
+      line_broken_by_open = true;
+    }
+    1 => {
+      text.push_str(" /* about the whole thing */");
+      if random.chance(2) {
+        text.push_str(newline);
+        line_broken_by_open = true;
+      }
+    }
+    2 => {
+      text.push_str(" /* open1");
+      text.push_str(newline);
+      text.push_str(indent);
+      text.push_str("open2 */");
+      if random.chance(2) {
+        text.push_str(newline);
+        line_broken_by_open = true;
+      }
+    }
+    _ => {}
   }
   for index in 0..member_count {
     let multiline = slot_multiline[index] || (index == 0 && line_broken_by_open);
     if index == 0 && line_broken_by_open {
       if random.chance(4) {
-        text.push_str(newline);
+        push_blank_line(random, &mut text, newline, indent);
       }
       push_above_comments(random, &mut text, newline, indent);
     } else {
@@ -423,11 +447,7 @@ fn generate(random: &mut Random, shape: Shape) -> String {
     if multiline {
       text.push_str(indent);
       if random.chance(4) {
-        text.push_str(if random.chance(2) {
-          "/* inline */ "
-        } else {
-          "/* inline */"
-        });
+        push_inline_block_comment(random, &mut text, newline, indent, "inline");
       }
     }
     match shape {
@@ -446,26 +466,26 @@ fn generate(random: &mut Random, shape: Shape) -> String {
       match random.below(8) {
         0 => {
           // comma after trailing trivia, including on a later line
-          text.push_str(&trailing_trivia(random, newline, false));
+          text.push_str(&trailing_trivia(random, newline, indent, false));
           text.push(',');
         }
         1 => {
           text.push_str(newline);
           text.push_str(indent);
           text.push(',');
-          text.push_str(&trailing_trivia(random, newline, next_starts_with_newline));
+          text.push_str(&trailing_trivia(random, newline, indent, next_starts_with_newline));
         }
         2 => {
           text.push_str(" ,");
-          text.push_str(&trailing_trivia(random, newline, next_starts_with_newline));
+          text.push_str(&trailing_trivia(random, newline, indent, next_starts_with_newline));
         }
         _ => {
           text.push(',');
-          text.push_str(&trailing_trivia(random, newline, next_starts_with_newline));
+          text.push_str(&trailing_trivia(random, newline, indent, next_starts_with_newline));
         }
       }
     } else {
-      text.push_str(&trailing_trivia(random, newline, next_starts_with_newline));
+      text.push_str(&trailing_trivia(random, newline, indent, next_starts_with_newline));
     }
   }
   push_leading_trivia(random, &mut text, newline, indent, slot_multiline[member_count], false);
@@ -485,7 +505,7 @@ fn push_leading_trivia(
   if multiline {
     text.push_str(newline);
     if random.chance(4) {
-      text.push_str(newline);
+      push_blank_line(random, text, newline, indent);
     }
     push_above_comments(random, text, newline, indent);
   } else {
@@ -493,12 +513,44 @@ fn push_leading_trivia(
       text.push(' ');
     }
     if random.chance(5) {
-      text.push_str(if random.chance(2) {
-        "/* between */ "
-      } else {
-        "/* between */"
-      });
+      push_inline_block_comment(random, text, newline, indent, "between");
     }
+  }
+}
+
+fn push_blank_line(random: &mut Random, text: &mut String, newline: &str, indent: &str) {
+  if random.chance(2) {
+    text.push_str(if indent.is_empty() { "  " } else { indent });
+  }
+  text.push_str(newline);
+}
+
+fn push_inline_block_comment(random: &mut Random, text: &mut String, newline: &str, indent: &str, label: &str) {
+  match random.below(4) {
+    0 => {
+      text.push_str("/* ");
+      text.push_str(label);
+      text.push('1');
+      text.push_str(newline);
+      text.push_str(indent);
+      text.push_str(label);
+      text.push_str("2 */");
+    }
+    1 => {
+      text.push_str("/* ");
+      text.push_str(label);
+      text.push_str(" a */ /* ");
+      text.push_str(label);
+      text.push_str(" b */");
+    }
+    _ => {
+      text.push_str("/* ");
+      text.push_str(label);
+      text.push_str(" */");
+    }
+  }
+  if random.chance(2) {
+    text.push(' ');
   }
 }
 
@@ -510,31 +562,82 @@ fn push_above_comments(random: &mut Random, text: &mut String, newline: &str, in
   };
   for i in 0..count {
     if i > 0 && random.chance(3) {
-      text.push_str(newline);
+      push_blank_line(random, text, newline, indent);
     }
     text.push_str(indent);
-    text.push_str(if random.chance(2) {
-      "// written above"
-    } else {
-      "/* written above */"
-    });
+    match random.below(5) {
+      0 => text.push_str("// written above"),
+      1 => text.push_str("/* written above */"),
+      2 => {
+        text.push_str("/* above1");
+        text.push_str(newline);
+        text.push_str(indent);
+        text.push_str("above2 */");
+      }
+      3 => text.push_str("/* above a */ /* above b */"),
+      _ => text.push_str("/* above a */ // above b"),
+    }
     text.push_str(newline);
+  }
+  if count > 0 && random.chance(4) {
+    push_blank_line(random, text, newline, indent);
   }
 }
 
 /// Trivia written after a member on the same line.
-fn trailing_trivia(random: &mut Random, newline: &str, next_starts_with_newline: bool) -> String {
-  if random.chance(4) {
-    let mut text = String::from(" // trailing");
-    if !next_starts_with_newline || random.chance(3) {
-      text.push_str(newline);
+fn trailing_trivia(random: &mut Random, newline: &str, indent: &str, next_starts_with_newline: bool) -> String {
+  let mut text = String::new();
+  let ends_with_line_comment = match random.below(15) {
+    0 | 1 => {
+      text.push_str(" // trailing");
+      true
     }
-    text
-  } else if random.chance(6) {
-    String::from(" /* trailing */")
-  } else {
-    String::new()
+    2 => {
+      text.push_str(" /* trailing */");
+      false
+    }
+    3 => {
+      text.push_str(" /* line1");
+      text.push_str(newline);
+      text.push_str(indent);
+      text.push_str("line2 */");
+      false
+    }
+    4 => {
+      text.push_str(" /* a */ /* b */");
+      false
+    }
+    5 => {
+      text.push_str(" /* a */ // b");
+      true
+    }
+    6 => {
+      text.push_str(" /* a */ /* line1");
+      text.push_str(newline);
+      text.push_str(indent);
+      text.push_str("line2 */");
+      false
+    }
+    7 => {
+      text.push_str(" /* line1");
+      text.push_str(newline);
+      text.push_str(indent);
+      text.push_str("line2 */ // b");
+      true
+    }
+    8 => {
+      text.push_str(" /* line1");
+      text.push_str(newline);
+      text.push_str(indent);
+      text.push_str("line2 */ /* b */");
+      false
+    }
+    _ => return text,
+  };
+  if ends_with_line_comment && (!next_starts_with_newline || random.chance(3)) {
+    text.push_str(newline);
   }
+  text
 }
 
 fn property_name(random: &mut Random, index: usize) -> String {

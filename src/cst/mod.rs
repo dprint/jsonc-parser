@@ -2823,16 +2823,20 @@ impl<'a> PropertySort<'a> {
   ///
   /// The sort is stable, so properties that compare equal keep the order they were written in. The
   /// comparator must describe a total order, as the sort may panic otherwise, and it must not
-  /// change the object's children; see [`PropertySort::pin_comment_headers_with`].
+  /// change the object's children; see [`PropertySort::pin_comment_headers_with`]. A child that
+  /// isn't a property, which is only possible if the tree has been manipulated into holding
+  /// something else, sorts above every property.
   pub fn by(self, mut compare: impl FnMut(&CstObjectProp, &CstObjectProp) -> Ordering) {
     let object = self.object.clone().into();
     sort_comma_separated_children(&object, self.options, |groups| {
       groups.sort_by(|left, right| {
         match (left.element.as_object_prop(), right.element.as_object_prop()) {
           (Some(left), Some(right)) => compare(&left, &right),
-          // an object holds properties, so this only happens if the tree has been manipulated into
-          // holding something else, in which case leaving the order alone is the safe answer
-          _ => Ordering::Equal,
+          // an object holds properties, so non-properties only appear if the tree was manipulated;
+          // ordering them before properties keeps the comparator transitive and matches `by_key`
+          (None, None) => Ordering::Equal,
+          (None, Some(_)) => Ordering::Less,
+          (Some(_), None) => Ordering::Greater,
         }
       })
     });
@@ -3285,6 +3289,14 @@ fn trailing_run_end(region: &[CstNode], start: usize) -> usize {
     for (index, node) in region.iter().enumerate().skip(end) {
       if node.is_newline() {
         break;
+      } else if is_multiline_comment(node) {
+        // a multiline block comment ends on a later line, so it belongs to this element only if
+        // nothing non-trivia shares its closing line
+        if rest_of_line_is_trivia(region, index + 1) {
+          end = index + 1;
+        } else {
+          break;
+        }
       } else if node.is_comment() {
         end = index + 1;
       }
@@ -3295,12 +3307,18 @@ fn trailing_run_end(region: &[CstNode], start: usize) -> usize {
 
 /// Whether the rest of the line holds nothing but whitespace and comments, which is what decides
 /// whether a comment there was written with what precedes it or with what follows.
+///
+/// Stops at a newline or a multiline block comment, whose embedded newline ends the current line.
 fn rest_of_line_is_trivia(region: &[CstNode], start: usize) -> bool {
-  region
-    .iter()
-    .skip(start)
-    .take_while(|n| !n.is_newline())
-    .all(|n| n.is_whitespace() || n.is_comment())
+  for node in &region[start..] {
+    if node.is_newline() || is_multiline_comment(node) {
+      return true;
+    }
+    if !node.is_whitespace() && !node.is_comment() {
+      return false;
+    }
+  }
+  true
 }
 
 /// Writes out what followed the element, with its comma added or dropped to suit its new position.
@@ -3314,21 +3332,24 @@ fn push_trailing(
   match comma {
     Some(comma) if !wants_comma => {
       let has_after = comma + 1 < trailing.end;
-      let preceded_by_whitespace = comma > trailing.start && region[comma - 1].is_whitespace();
-      let after_newline = if preceded_by_whitespace {
-        comma >= trailing.start + 2 && region[comma - 2].is_newline()
-      } else {
-        comma > trailing.start && region[comma - 1].is_newline()
-      };
+      let mut ws_before_start = comma;
+      while ws_before_start > trailing.start && region[ws_before_start - 1].is_whitespace() {
+        ws_before_start -= 1;
+      }
+      let mut ws_after_end = comma + 1;
+      while ws_after_end < trailing.end && region[ws_after_end].is_whitespace() {
+        ws_after_end += 1;
+      }
+      let after_newline = ws_before_start > trailing.start && region[ws_before_start - 1].is_newline();
       // keep line indentation when trivia follows a line-leading comma, and drop the space that
       // offset the comma from that trivia instead
-      let end = if preceded_by_whitespace && !(after_newline && has_after) {
-        comma - 1
+      let end = if !(after_newline && has_after) {
+        ws_before_start
       } else {
         comma
       };
-      let after_start = if after_newline && has_after && region[comma + 1].is_whitespace() {
-        comma + 2
+      let after_start = if after_newline && has_after {
+        ws_after_end
       } else {
         comma + 1
       };
@@ -3348,16 +3369,32 @@ fn push_trailing(
 /// A line comment runs to the end of its line, so moving one can leave it in front of what used to
 /// come earlier, commenting out the next element or the closing token.
 fn restore_line_comment_line_ends(children: &mut Vec<CstNode>, newline_kind: CstNewlineKind) {
-  let mut index = 0;
-  while index < children.len() {
-    if is_line_comment(&children[index])
-      && let Some(next) = children[index + 1..].iter().position(|n| !n.is_whitespace())
-      && !children[index + 1 + next].is_newline()
-    {
-      children.insert(index + 1, CstNewline::new(newline_kind).into());
+  let mut insert_after = Vec::new();
+  let mut next_is_non_newline = false;
+  for (index, node) in children.iter().enumerate().rev() {
+    if is_line_comment(node) && next_is_non_newline {
+      insert_after.push(index);
     }
-    index += 1;
+    if node.is_newline() {
+      next_is_non_newline = false;
+    } else if !node.is_whitespace() {
+      next_is_non_newline = true;
+    }
   }
+  if insert_after.is_empty() {
+    return;
+  }
+
+  let mut rebuilt = Vec::with_capacity(children.len() + insert_after.len());
+  let mut next_insert = insert_after.pop();
+  for (index, node) in children.drain(..).enumerate() {
+    rebuilt.push(node);
+    if next_insert == Some(index) {
+      rebuilt.push(CstNewline::new(newline_kind).into());
+      next_insert = insert_after.pop();
+    }
+  }
+  *children = rebuilt;
 }
 
 fn is_line_comment(node: &CstNode) -> bool {
@@ -3366,6 +3403,13 @@ fn is_line_comment(node: &CstNode) -> bool {
 
 fn comment_has_newline(comment: &CstComment) -> bool {
   comment.0.borrow().value.contains(['\n', '\r'])
+}
+
+fn is_multiline_comment(node: &CstNode) -> bool {
+  matches!(
+    node,
+    CstNode::Leaf(CstLeafNode::Comment(comment)) if comment_has_newline(comment)
+  )
 }
 
 fn remove_comma_separated(node: CstNode) {
@@ -5660,6 +5704,171 @@ value3: true
     run_test("[1]", "[1]");
     // an array sorts before an object by text, so these are already in order
     run_test("[\n  [3, 2],\n  {\"a\": 1}\n]", "[\n  [3, 2],\n  {\"a\": 1}\n]");
+  }
+
+  #[test]
+  fn sort_restores_many_line_comment_line_ends() {
+    // 2,500 inline elements followed by 2,500 line-commented elements that sort ahead of them,
+    // forcing a newline insertion after every line comment in a single pass
+    let mut text = String::from("{ ");
+    for i in 0..2_500 {
+      text.push_str(&format!("\"b{i:04}\": {i}, "));
+    }
+    for i in 0..2_500 {
+      if i > 0 {
+        text.push_str("  ");
+      }
+      text.push_str(&format!("\"a{i:04}\": {i}"));
+      if i + 1 < 2_500 {
+        text.push(',');
+      }
+      text.push_str(&format!(" // c{i}\n"));
+    }
+    text.push('}');
+
+    let cst = build_cst(&text);
+    let obj = cst.object_value().unwrap();
+    obj.sort_properties().by_key(|prop| prop.decoded_name());
+
+    let sorted = cst.to_string();
+    let reparsed = build_cst(&sorted);
+    let names: Vec<String> = reparsed
+      .object_value()
+      .unwrap()
+      .properties()
+      .into_iter()
+      .map(|p| p.decoded_name().unwrap())
+      .collect();
+    assert_eq!(names.len(), 5_000);
+    assert_eq!(names[0], "a0000");
+    assert_eq!(names[2_499], "a2499");
+    assert_eq!(names[2_500], "b0000");
+    assert_eq!(names[4_999], "b2499");
+    assert!(names.windows(2).all(|w| w[0] < w[1]));
+    for i in [0, 1, 1_234, 2_499] {
+      assert!(sorted.contains(&format!("// c{i}\n")));
+    }
+
+    // sorting again leaves the tree unchanged
+    obj.sort_properties().by_key(|prop| prop.decoded_name());
+    assert_eq!(cst.to_string(), sorted);
+  }
+
+  #[test]
+  fn sort_drops_contiguous_whitespace_runs_around_removed_comma() {
+    #[track_caller]
+    fn remove_comments_and_sort(json: &str, expected: &str) {
+      let cst = build_cst(json);
+      let obj = cst.object_value().unwrap();
+      for child in obj.children() {
+        if let Some(comment) = child.as_comment()
+          && !comment.is_line_comment()
+        {
+          comment.remove();
+        }
+      }
+      obj.sort_properties().by_key(|prop| prop.decoded_name());
+      assert_eq!(cst.to_string(), expected);
+      build_cst(&cst.to_string());
+      let sorted = cst.to_string();
+      obj.sort_properties().by_key(|prop| prop.decoded_name());
+      assert_eq!(cst.to_string(), sorted);
+    }
+
+    remove_comments_and_sort(r#"{ "b": 2 /* c */ , "a": 1 }"#, r#"{ "a": 1, "b": 2 }"#);
+    remove_comments_and_sort(r#"{ "b": 2 /* c1 */ /* c2 */ , "a": 1 }"#, r#"{ "a": 1, "b": 2 }"#);
+    remove_comments_and_sort(
+      "{\n  \"b\": 2\n  , /* c */ // about b\n  \"a\": 1\n}",
+      "{\n  \"a\": 1,\n  \"b\": 2\n  // about b\n}",
+    );
+    remove_comments_and_sort(
+      "{\n  \"b\": 2\n  /* c */ ,\n  \"a\": 1\n}",
+      "{\n  \"a\": 1,\n  \"b\": 2\n\n}",
+    );
+  }
+
+  #[test]
+  fn sort_handles_multiline_block_comments_on_element_lines() {
+    #[track_caller]
+    fn run_round_trip(json: &str, expected: &str) {
+      let cst = build_cst(json);
+      let obj = cst.object_value().unwrap();
+      obj.sort_properties().by_key(|prop| prop.decoded_name());
+      assert_eq!(cst.to_string(), expected);
+      build_cst(&cst.to_string());
+      obj.sort_properties().by_key(|prop| prop.decoded_name());
+      assert_eq!(cst.to_string(), expected);
+      obj
+        .sort_properties()
+        .by_key(|prop| std::cmp::Reverse(prop.decoded_name()));
+      assert_eq!(cst.to_string(), json);
+      build_cst(&cst.to_string());
+    }
+
+    run_round_trip(
+      "{\n  \"b\": 2, /* about b */ /*\n  about a */ \"a\": 1\n}",
+      "{\n  /*\n  about a */ \"a\": 1, \"b\": 2 /* about b */\n}",
+    );
+    run_round_trip(
+      "{\n  \"b\": 2, /* line1\n  line2 */\n  \"a\": 1\n}",
+      "{\n  \"a\": 1,\n  \"b\": 2 /* line1\n  line2 */\n}",
+    );
+    run_round_trip(
+      "{\r  \"b\": 2, /* about b */ /*\r  about a */ \"a\": 1\r}",
+      "{\r  /*\r  about a */ \"a\": 1, \"b\": 2 /* about b */\r}",
+    );
+    run_round_trip(
+      "{\n  \"b\": 2, /* line1\n  line2 */ // after\n  \"a\": 1\n}",
+      "{\n  \"a\": 1,\n  \"b\": 2 /* line1\n  line2 */ // after\n}",
+    );
+    run_round_trip(
+      "{\n  \"b\": 2, /* about b */ /* line1\n  line2 */ /* about a */ \"a\": 1\n}",
+      "{\n  /* line1\n  line2 */ /* about a */ \"a\": 1, \"b\": 2 /* about b */\n}",
+    );
+    run_round_trip(
+      "{\n  \"b\": 2, /* line1\n  line2 */ /* line3\n  line4 */ \"a\": 1\n}",
+      "{\n  /* line3\n  line4 */ \"a\": 1, \"b\": 2 /* line1\n  line2 */\n}",
+    );
+
+    // array elements follow the same ownership rules
+    let cst = build_cst("[\n  2, /* about 2 */ /*\n  about 1 */ 1\n]");
+    let arr = cst.array_value().unwrap();
+    arr.sort_elements().by_key(|el| el.to_string());
+    assert_eq!(cst.to_string(), "[\n  /*\n  about 1 */ 1, 2 /* about 2 */\n]");
+    build_cst(&cst.to_string());
+  }
+
+  #[test]
+  fn sort_properties_by_is_transitive_with_non_property_children() {
+    fn build_object_with_stray_nodes() -> (CstRootNode, super::CstObject) {
+      let mut parts = Vec::new();
+      for i in (0..30).rev() {
+        parts.push(format!("\"k{i:02}\": {i}"));
+      }
+      let cst = build_cst(&format!("{{{}}}", parts.join(", ")));
+      let obj = cst.object_value().unwrap();
+      let container: super::CstContainerNode = obj.clone().into();
+      // insert non-property children at multiple positions so sorting exercises transitivity
+      for (pos, value) in [(1usize, "901"), (10, "902"), (25, "903")] {
+        let mut insert_at = pos;
+        container.raw_insert_child(Some(&mut insert_at), super::CstNumberLit::new(value.to_string()).into());
+        container.raw_insert_child(Some(&mut insert_at), super::CstToken::new(',').into());
+        container.raw_insert_child(Some(&mut insert_at), super::CstWhitespace::new(" ".to_string()).into());
+      }
+      (cst, obj)
+    }
+
+    let (cst_by, obj_by) = build_object_with_stray_nodes();
+    obj_by
+      .sort_properties()
+      .by(|left, right| left.decoded_name().cmp(&right.decoded_name()));
+
+    let (cst_key, obj_key) = build_object_with_stray_nodes();
+    obj_key.sort_properties().by_key(|prop| prop.decoded_name());
+
+    assert_eq!(cst_by.to_string(), cst_key.to_string());
+    // non-property children sort before properties and keep their relative order
+    assert!(cst_by.to_string().starts_with("{901, 902, 903, \"k00\": 0,"));
   }
 
   #[track_caller]
