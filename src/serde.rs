@@ -4,7 +4,6 @@ use std::marker::PhantomData;
 
 use ::serde::de::DeserializeSeed;
 use ::serde::de::EnumAccess;
-use ::serde::de::IntoDeserializer;
 use ::serde::de::MapAccess;
 use ::serde::de::SeqAccess;
 use ::serde::de::Unexpected;
@@ -141,9 +140,7 @@ impl<'de> ::serde::Deserializer<'de> for &mut JsoncParser<'de> {
     let token_range = Range::new(self.scanner.token_start(), self.scanner.token_end());
     let text = self.text;
     let result = match token {
-      Some(Token::String(s)) => {
-        visitor.visit_enum(<Cow<'de, str> as IntoDeserializer<Self::Error>>::into_deserializer(s))
-      }
+      Some(Token::String(s)) => visitor.visit_enum(UnitEnumAccess(s)),
       Some(Token::OpenBrace) => {
         self.enter_container()?;
         let result = deserialize_enum_object(self, visitor);
@@ -634,17 +631,13 @@ impl<'de, 'b> MapAccess<'de> for ScannerMapAccess<'de, 'b> {
 
 struct MapKeyDeserializer<'de>(Cow<'de, str>);
 
-macro_rules! deserialize_int_key {
-  ($method:ident, $visit:ident, $ty:ty, $signed:expr) => {
-    fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-      let s = self.0.as_ref();
-      if is_valid_json_int(s, $signed)
-        && let Ok(v) = s.parse::<$ty>()
-      {
-        return visitor.$visit(v);
+macro_rules! forward_int_key {
+  ($($method:ident => $helper:ident),* $(,)?) => {
+    $(
+      fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        $helper(self.0.as_ref(), visitor)
       }
-      Err(::serde::de::Error::invalid_type(Unexpected::Str(&self.0), &visitor))
-    }
+    )*
   };
 }
 
@@ -652,13 +645,13 @@ macro_rules! deserialize_float_key {
   ($method:ident, $visit:ident, $ty:ty) => {
     fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
       let s = self.0.as_ref();
-      if is_valid_json_float(s)
-        && let Ok(v) = s.parse::<$ty>()
-        && v.is_finite()
-      {
-        return visitor.$visit(v);
+      if !is_valid_json_float(s) {
+        return Err(::serde::de::Error::invalid_type(Unexpected::Str(s), &visitor));
       }
-      Err(::serde::de::Error::invalid_type(Unexpected::Str(&self.0), &visitor))
+      match s.parse::<$ty>() {
+        Ok(v) if v.is_finite() => visitor.$visit(v),
+        _ => Err(number_out_of_range_error()),
+      }
     }
   };
 }
@@ -681,18 +674,31 @@ impl<'de> ::serde::Deserializer<'de> for MapKeyDeserializer<'de> {
     }
   }
 
-  deserialize_int_key!(deserialize_i8, visit_i8, i8, true);
-  deserialize_int_key!(deserialize_i16, visit_i16, i16, true);
-  deserialize_int_key!(deserialize_i32, visit_i32, i32, true);
-  deserialize_int_key!(deserialize_i64, visit_i64, i64, true);
-  deserialize_int_key!(deserialize_i128, visit_i128, i128, true);
-  deserialize_int_key!(deserialize_u8, visit_u8, u8, false);
-  deserialize_int_key!(deserialize_u16, visit_u16, u16, false);
-  deserialize_int_key!(deserialize_u32, visit_u32, u32, false);
-  deserialize_int_key!(deserialize_u64, visit_u64, u64, false);
-  deserialize_int_key!(deserialize_u128, visit_u128, u128, false);
+  forward_int_key! {
+    deserialize_i8 => deserialize_int_key,
+    deserialize_i16 => deserialize_int_key,
+    deserialize_i32 => deserialize_int_key,
+    deserialize_i64 => deserialize_int_key,
+    deserialize_i128 => deserialize_i128_key,
+    deserialize_u8 => deserialize_int_key,
+    deserialize_u16 => deserialize_int_key,
+    deserialize_u32 => deserialize_int_key,
+    deserialize_u64 => deserialize_int_key,
+    deserialize_u128 => deserialize_u128_key,
+  }
   deserialize_float_key!(deserialize_f32, visit_f32, f32);
   deserialize_float_key!(deserialize_f64, visit_f64, f64);
+
+  fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    match self.0 {
+      Cow::Borrowed(s) => visitor.visit_borrowed_bytes(s.as_bytes()),
+      Cow::Owned(s) => visitor.visit_byte_buf(s.into_bytes()),
+    }
+  }
+
+  fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    self.deserialize_bytes(visitor)
+  }
 
   fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
     // map keys cannot be null; match serde_json by always visiting Some
@@ -713,22 +719,69 @@ impl<'de> ::serde::Deserializer<'de> for MapKeyDeserializer<'de> {
     _variants: &'static [&'static str],
     visitor: V,
   ) -> Result<V::Value, Self::Error> {
-    visitor.visit_enum(<Cow<'de, str> as IntoDeserializer<Self::Error>>::into_deserializer(
-      self.0,
-    ))
+    visitor.visit_enum(UnitEnumAccess(self.0))
   }
 
   forward_to_deserialize_any! {
-    char str string bytes byte_buf unit unit_struct
+    char str string unit unit_struct
     seq tuple tuple_struct map struct identifier ignored_any
   }
 }
 
-fn is_valid_json_int(s: &str, signed: bool) -> bool {
+fn deserialize_int_key<'de, V: Visitor<'de>>(s: &str, visitor: V) -> Result<V::Value, ParseError> {
+  if !is_valid_json_int(s) {
+    return Err(::serde::de::Error::invalid_type(Unexpected::Str(s), &visitor));
+  }
+  if s.starts_with('-') {
+    match s.parse::<i64>() {
+      Ok(v) => visitor.visit_i64(v),
+      Err(_) => Err(number_out_of_range_error()),
+    }
+  } else {
+    match s.parse::<u64>() {
+      Ok(v) => visitor.visit_u64(v),
+      Err(_) => Err(number_out_of_range_error()),
+    }
+  }
+}
+
+fn deserialize_i128_key<'de, V: Visitor<'de>>(s: &str, visitor: V) -> Result<V::Value, ParseError> {
+  if !is_valid_json_int(s) {
+    return Err(::serde::de::Error::invalid_type(Unexpected::Str(s), &visitor));
+  }
+  if let Ok(v) = s.parse::<i128>() {
+    return visitor.visit_i128(v);
+  }
+  if !s.starts_with('-')
+    && let Ok(v) = s.parse::<u128>()
+  {
+    return visitor.visit_u128(v);
+  }
+  Err(number_out_of_range_error())
+}
+
+fn deserialize_u128_key<'de, V: Visitor<'de>>(s: &str, visitor: V) -> Result<V::Value, ParseError> {
+  if !is_valid_json_int(s) {
+    return Err(::serde::de::Error::invalid_type(Unexpected::Str(s), &visitor));
+  }
+  if s.starts_with('-') {
+    match s.parse::<i128>() {
+      Ok(v) => visit_signed_int(v, visitor),
+      Err(_) => Err(number_out_of_range_error()),
+    }
+  } else {
+    match s.parse::<u128>() {
+      Ok(v) => visitor.visit_u128(v),
+      Err(_) => Err(number_out_of_range_error()),
+    }
+  }
+}
+
+fn is_valid_json_int(s: &str) -> bool {
   if s == "0" {
     return true;
   }
-  let digits = if signed { s.strip_prefix('-').unwrap_or(s) } else { s };
+  let digits = s.strip_prefix('-').unwrap_or(s);
   matches!(digits.as_bytes().first(), Some(b'1'..=b'9')) && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -770,6 +823,106 @@ fn is_valid_json_float(s: &str) -> bool {
 }
 
 // enum handling
+
+struct UnitEnumAccess<'de>(Cow<'de, str>);
+
+impl<'de> EnumAccess<'de> for UnitEnumAccess<'de> {
+  type Error = ParseError;
+  type Variant = UnitOnlyVariantAccess;
+
+  fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error> {
+    seed
+      .deserialize(UnitVariantStrDeserializer(self.0))
+      .map(|v| (v, UnitOnlyVariantAccess))
+  }
+}
+
+/// Deserializes a string-form or map-key enum variant tag without coercing strings to primitives.
+struct UnitVariantStrDeserializer<'de>(Cow<'de, str>);
+
+impl<'de> ::serde::Deserializer<'de> for UnitVariantStrDeserializer<'de> {
+  type Error = ParseError;
+
+  fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    match self.0 {
+      Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
+      Cow::Owned(s) => visitor.visit_string(s),
+    }
+  }
+
+  fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    match self.0 {
+      Cow::Borrowed(s) => visitor.visit_borrowed_bytes(s.as_bytes()),
+      Cow::Owned(s) => visitor.visit_byte_buf(s.into_bytes()),
+    }
+  }
+
+  fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    self.deserialize_bytes(visitor)
+  }
+
+  fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    visitor.visit_some(self)
+  }
+
+  fn deserialize_newtype_struct<V: Visitor<'de>>(
+    self,
+    _name: &'static str,
+    visitor: V,
+  ) -> Result<V::Value, Self::Error> {
+    visitor.visit_newtype_struct(self)
+  }
+
+  fn deserialize_enum<V: Visitor<'de>>(
+    self,
+    _name: &'static str,
+    _variants: &'static [&'static str],
+    visitor: V,
+  ) -> Result<V::Value, Self::Error> {
+    visitor.visit_enum(UnitEnumAccess(self.0))
+  }
+
+  forward_to_deserialize_any! {
+    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64
+    char str string unit unit_struct
+    seq tuple tuple_struct map struct identifier ignored_any
+  }
+}
+
+struct UnitOnlyVariantAccess;
+
+impl<'de> VariantAccess<'de> for UnitOnlyVariantAccess {
+  type Error = ParseError;
+
+  fn unit_variant(self) -> Result<(), Self::Error> {
+    Ok(())
+  }
+
+  fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, _seed: T) -> Result<T::Value, Self::Error> {
+    Err(::serde::de::Error::invalid_type(
+      Unexpected::UnitVariant,
+      &"newtype variant",
+    ))
+  }
+
+  fn tuple_variant<V: Visitor<'de>>(self, _len: usize, _visitor: V) -> Result<V::Value, Self::Error> {
+    Err(::serde::de::Error::invalid_type(
+      Unexpected::UnitVariant,
+      &"tuple variant",
+    ))
+  }
+
+  fn struct_variant<V: Visitor<'de>>(
+    self,
+    _fields: &'static [&'static str],
+    _visitor: V,
+  ) -> Result<V::Value, Self::Error> {
+    Err(::serde::de::Error::invalid_type(
+      Unexpected::UnitVariant,
+      &"struct variant",
+    ))
+  }
+}
 
 fn deserialize_enum_object<'de, V: Visitor<'de>>(
   parser: &mut JsoncParser<'de>,
@@ -824,9 +977,7 @@ impl<'de, 'b> EnumAccess<'de> for ObjectEnumAccess<'de, 'b> {
   fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error> {
     let text = self.parser.text;
     let variant = seed
-      .deserialize(<Cow<'de, str> as IntoDeserializer<Self::Error>>::into_deserializer(
-        self.variant,
-      ))
+      .deserialize(MapKeyDeserializer(self.variant))
       .map_err(|e| e.with_position(self.variant_range, text))?;
     Ok((
       variant,
@@ -900,6 +1051,7 @@ fn unexpected_or_expected_error(parser: &JsoncParser, token: Option<Token>, expe
 #[cfg(test)]
 mod tests {
   use std::collections::HashMap;
+  use std::num::Saturating;
   use std::str::FromStr;
 
   use pretty_assertions::assert_eq;
@@ -5033,6 +5185,756 @@ mod tests {
         ]
       );
     }
+  }
+
+  #[test]
+  fn it_should_dispatch_wide_integer_and_bytes_map_keys() {
+    let options = ParseOptions::default();
+
+    // saturating narrow and 128-bit integer keys receive wide integer values
+    let sat_u8: HashMap<Saturating<u8>, u32> = parse_to_serde_value(r#"{ "300": 1, "-5": 2 }"#, &options).unwrap();
+    assert_eq!(sat_u8, HashMap::from([(Saturating(255), 1), (Saturating(0), 2)]));
+    let sj_sat_u8: HashMap<Saturating<u8>, u32> = serde_json::from_str(r#"{ "300": 1, "-5": 2 }"#).unwrap();
+    assert_eq!(sat_u8, sj_sat_u8);
+
+    let sat_i8: HashMap<Saturating<i8>, u32> =
+      parse_to_serde_value(r#"{ "-200": 1, "200": 2, "18446744073709551615": 3 }"#, &options).unwrap();
+    assert_eq!(
+      sat_i8,
+      HashMap::from([(Saturating(i8::MIN), 1), (Saturating(i8::MAX), 3)])
+    );
+    let sj_sat_i8: HashMap<Saturating<i8>, u32> =
+      serde_json::from_str(r#"{ "-200": 1, "200": 2, "18446744073709551615": 3 }"#).unwrap();
+    assert_eq!(sat_i8, sj_sat_i8);
+
+    // custom visit_i128-only and visit_u128-only key visitors receive direct 128-bit calls
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct I128OnlyKey(i128);
+
+    impl<'de> ::serde::Deserialize<'de> for I128OnlyKey {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+          type Value = I128OnlyKey;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an i128")
+          }
+          fn visit_i128<E: ::serde::de::Error>(self, v: i128) -> Result<Self::Value, E> {
+            Ok(I128OnlyKey(v))
+          }
+        }
+        deserializer.deserialize_i128(V)
+      }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct U128OnlyKey(u128);
+
+    impl<'de> ::serde::Deserialize<'de> for U128OnlyKey {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+          type Value = U128OnlyKey;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a u128")
+          }
+          fn visit_u128<E: ::serde::de::Error>(self, v: u128) -> Result<Self::Value, E> {
+            Ok(U128OnlyKey(v))
+          }
+        }
+        deserializer.deserialize_u128(V)
+      }
+    }
+
+    let i128_only: HashMap<I128OnlyKey, u32> = parse_to_serde_value(
+      r#"{ "0": 1, "42": 2, "-5": 3, "170141183460469231731687303715884105727": 4, "-170141183460469231731687303715884105728": 5 }"#,
+      &options,
+    )
+    .unwrap();
+    assert_eq!(
+      i128_only,
+      HashMap::from([
+        (I128OnlyKey(0), 1),
+        (I128OnlyKey(42), 2),
+        (I128OnlyKey(-5), 3),
+        (I128OnlyKey(i128::MAX), 4),
+        (I128OnlyKey(i128::MIN), 5),
+      ])
+    );
+
+    let u128_only: HashMap<U128OnlyKey, u32> = parse_to_serde_value(
+      r#"{ "0": 1, "42": 2, "340282366920938463463374607431768211455": 3 }"#,
+      &options,
+    )
+    .unwrap();
+    assert_eq!(
+      u128_only,
+      HashMap::from([(U128OnlyKey(0), 1), (U128OnlyKey(42), 2), (U128OnlyKey(u128::MAX), 3),])
+    );
+
+    let sat_u128: HashMap<Saturating<u128>, u32> =
+      parse_to_serde_value(r#"{ "-5": 1, "340282366920938463463374607431768211455": 2 }"#, &options).unwrap();
+    assert_eq!(
+      sat_u128,
+      HashMap::from([(Saturating(0), 1), (Saturating(u128::MAX), 2)])
+    );
+
+    let sat_u128_min: HashMap<Saturating<u128>, u32> =
+      parse_to_serde_value(r#"{ "-170141183460469231731687303715884105728": 3 }"#, &options).unwrap();
+    assert_eq!(sat_u128_min, HashMap::from([(Saturating(0), 3)]));
+
+    let sat_i128: HashMap<Saturating<i128>, u32> = parse_to_serde_value(
+      r#"{ "340282366920938463463374607431768211455": 1, "-170141183460469231731687303715884105728": 2 }"#,
+      &options,
+    )
+    .unwrap();
+    assert_eq!(
+      sat_i128,
+      HashMap::from([(Saturating(i128::MAX), 1), (Saturating(i128::MIN), 2)])
+    );
+
+    // wide-int visitor calling deserialize_u8 receives full i64/u64 values
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct ViaU8(i128);
+
+    impl<'de> ::serde::Deserialize<'de> for ViaU8 {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct WideVisitor;
+        impl Visitor<'_> for WideVisitor {
+          type Value = ViaU8;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an integer")
+          }
+          fn visit_i64<E: ::serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(ViaU8(i128::from(v)))
+          }
+          fn visit_u64<E: ::serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(ViaU8(i128::from(v)))
+          }
+        }
+        deserializer.deserialize_u8(WideVisitor)
+      }
+    }
+
+    let wide_map: HashMap<ViaU8, u32> = parse_to_serde_value(
+      r#"{ "300": 1, "-5": 2, "18446744073709551615": 3, "-9223372036854775808": 4 }"#,
+      &options,
+    )
+    .unwrap();
+    assert_eq!(
+      wide_map,
+      HashMap::from([
+        (ViaU8(300), 1),
+        (ViaU8(-5), 2),
+        (ViaU8(i128::from(u64::MAX)), 3),
+        (ViaU8(i128::from(i64::MIN)), 4),
+      ])
+    );
+
+    // bytes-only visitor using deserialize_bytes and deserialize_byte_buf
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct BytesOnlyKey<'a>(Cow<'a, [u8]>);
+
+    struct BytesOnlyVisitor;
+    impl<'de> Visitor<'de> for BytesOnlyVisitor {
+      type Value = BytesOnlyKey<'de>;
+      fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("bytes")
+      }
+      fn visit_borrowed_bytes<E: ::serde::de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+        Ok(BytesOnlyKey(Cow::Borrowed(v)))
+      }
+      fn visit_byte_buf<E: ::serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+        Ok(BytesOnlyKey(Cow::Owned(v)))
+      }
+    }
+
+    impl<'de> ::serde::Deserialize<'de> for BytesOnlyKey<'de> {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_bytes(BytesOnlyVisitor)
+      }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct ByteBufOnlyKey<'a>(Cow<'a, [u8]>);
+
+    impl<'de> ::serde::Deserialize<'de> for ByteBufOnlyKey<'de> {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+          .deserialize_byte_buf(BytesOnlyVisitor)
+          .map(|k| ByteBufOnlyKey(k.0))
+      }
+    }
+
+    let text = r#"{ "clean": 1, "esc\naped": 2, loose: 3 }"#;
+    let mut parser = JsoncParser::new(text, &options);
+    let bytes_map = <HashMap<BytesOnlyKey<'_>, u32> as ::serde::Deserialize>::deserialize(&mut parser).unwrap();
+    let entries: Vec<(bool, &[u8], u32)> = [
+      (b"clean".as_slice(), 1),
+      (b"esc\naped".as_slice(), 2),
+      (b"loose".as_slice(), 3),
+    ]
+    .into_iter()
+    .map(|(k, expected_v)| {
+      let (key, &v) = bytes_map.get_key_value(&BytesOnlyKey(Cow::Borrowed(k))).unwrap();
+      assert_eq!(v, expected_v);
+      (matches!(key.0, Cow::Borrowed(_)), key.0.as_ref(), v)
+    })
+    .collect();
+    assert_eq!(
+      entries,
+      vec![
+        (true, b"clean".as_slice(), 1),
+        (false, b"esc\naped".as_slice(), 2),
+        (true, b"loose".as_slice(), 3),
+      ]
+    );
+
+    let mut parser = JsoncParser::new(text, &options);
+    let byte_buf_map = <HashMap<ByteBufOnlyKey<'_>, u32> as ::serde::Deserialize>::deserialize(&mut parser).unwrap();
+    assert!(matches!(
+      byte_buf_map
+        .get_key_value(&ByteBufOnlyKey(Cow::Borrowed(b"clean")))
+        .unwrap()
+        .0
+        .0,
+      Cow::Borrowed(_)
+    ));
+    assert!(matches!(
+      byte_buf_map
+        .get_key_value(&ByteBufOnlyKey(Cow::Borrowed(b"esc\naped")))
+        .unwrap()
+        .0
+        .0,
+      Cow::Owned(_)
+    ));
+
+    // borrowed &[u8] keys work zero-copy for clean/loose keys and fail at key range for escaped keys
+    let text = r#"{ "clean": 1, loose: 2 }"#;
+    let mut parser = JsoncParser::new(text, &options);
+    let slice_map = <HashMap<&[u8], u32> as ::serde::Deserialize>::deserialize(&mut parser).unwrap();
+    assert_eq!(
+      slice_map,
+      HashMap::from([(b"clean".as_slice(), 1), (b"loose".as_slice(), 2)])
+    );
+
+    let text = "{\n  \"a\\nb\": 1\n}";
+    let mut parser = JsoncParser::new(text, &options);
+    let err = <HashMap<&[u8], u32> as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 10));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+
+    // CString map keys exercise visit_borrowed_bytes -> visit_bytes fallback and interior NUL error positions
+    let cstring_map: HashMap<std::ffi::CString, u32> =
+      parse_to_serde_value(r#"{ "clean": 1, "esc\naped": 2, loose: 3 }"#, &options).unwrap();
+    assert_eq!(
+      cstring_map,
+      HashMap::from([
+        (std::ffi::CString::new("clean").unwrap(), 1),
+        (std::ffi::CString::new("esc\naped").unwrap(), 2),
+        (std::ffi::CString::new("loose").unwrap(), 3),
+      ])
+    );
+    let err =
+      parse_to_serde_value::<HashMap<std::ffi::CString, u32>>("{\n  \"a\\u0000b\": 1\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 14));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+  }
+
+  #[test]
+  fn it_should_report_out_of_range_and_invalid_value_for_numeric_map_keys() {
+    let options = ParseOptions::default();
+
+    // out-of-range narrow integer keys report invalid value instead of invalid type
+    let err = parse_to_serde_value::<HashMap<u8, u32>>("{\n  \"256\": 1\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 9));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+    assert!(err.to_string().contains("invalid value"), "got: {err}");
+    assert!(err.to_string().contains("256"), "got: {err}");
+
+    let err = parse_to_serde_value::<HashMap<u8, u32>>("{\n  \"-1\": 1\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 8));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+    assert!(err.to_string().contains("invalid value"), "got: {err}");
+    assert!(err.to_string().contains("-1"), "got: {err}");
+
+    let err = parse_to_serde_value::<HashMap<u128, u32>>("{\n  \"-1\": 1\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 8));
+    assert!(err.to_string().contains("invalid value"), "got: {err}");
+
+    let err =
+      parse_to_serde_value::<HashMap<i128, u32>>("{\n  \"170141183460469231731687303715884105728\": 1\n}", &options)
+        .unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 45));
+    assert!(err.to_string().contains("invalid value"), "got: {err}");
+
+    let err = parse_to_serde_value::<HashMap<i8, u32>>("{\n  \"128\": 1\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 9));
+    assert!(err.to_string().contains("invalid value"), "got: {err}");
+
+    let err = parse_to_serde_value::<HashMap<i64, u32>>("{\n  \"9223372036854775808\": 1\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 25));
+    assert!(err.to_string().contains("invalid value"), "got: {err}");
+
+    // non-JSON integer formats (hex, float) report invalid type for 64-bit and 128-bit integer keys
+    for bad in ["\"0x10\"", "\"1.0\""] {
+      let text = format!("{{\n  {bad}: 1\n}}");
+      let err = parse_to_serde_value::<HashMap<u64, u32>>(&text, &options).unwrap_err();
+      assert_eq!(err.range(), Range::new(4, 4 + bad.len()), "u64 key: {bad}");
+      assert!(err.to_string().contains("invalid type"), "u64 key {bad}: {err}");
+
+      let err = parse_to_serde_value::<HashMap<i128, u32>>(&text, &options).unwrap_err();
+      assert_eq!(err.range(), Range::new(4, 4 + bad.len()), "i128 key: {bad}");
+      assert!(err.to_string().contains("invalid type"), "i128 key {bad}: {err}");
+
+      let err = parse_to_serde_value::<HashMap<u128, u32>>(&text, &options).unwrap_err();
+      assert_eq!(err.range(), Range::new(4, 4 + bad.len()), "u128 key: {bad}");
+      assert!(err.to_string().contains("invalid type"), "u128 key {bad}: {err}");
+    }
+
+    // integer keys overflowing i64/u64 or i128/u128 report Number is out of range
+    let text = "{\n  \"99999999999999999999999\": 1\n}";
+    let err = parse_to_serde_value::<HashMap<u64, u32>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 29));
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 3");
+
+    let err = parse_to_serde_value::<HashMap<u8, u32>>(text, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 29));
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 3");
+
+    let err =
+      parse_to_serde_value::<HashMap<i64, u32>>("{\n  \"-99999999999999999999999\": 1\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 30));
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 3");
+
+    let huge_pos = "{\n  \"9999999999999999999999999999999999999999\": 1\n}";
+    let err = parse_to_serde_value::<HashMap<u128, u32>>(huge_pos, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 46));
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 3");
+
+    let err = parse_to_serde_value::<HashMap<i128, u32>>(huge_pos, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 46));
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 3");
+
+    let huge_neg = "{\n  \"-9999999999999999999999999999999999999999\": 1\n}";
+    let err = parse_to_serde_value::<HashMap<i128, u32>>(huge_neg, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 47));
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 3");
+
+    let err = parse_to_serde_value::<HashMap<u128, u32>>(huge_neg, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 47));
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 3");
+
+    // float map key overflow reports Number is out of range; non-float strings report invalid type
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct F32Key(u32);
+    impl<'de> ::serde::Deserialize<'de> for F32Key {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct F32Visitor;
+        impl Visitor<'_> for F32Visitor {
+          type Value = F32Key;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an f32")
+          }
+          fn visit_f32<E: ::serde::de::Error>(self, v: f32) -> Result<Self::Value, E> {
+            Ok(F32Key(v.to_bits()))
+          }
+        }
+        deserializer.deserialize_f32(F32Visitor)
+      }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct F64Key(u64);
+    impl<'de> ::serde::Deserialize<'de> for F64Key {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct F64Visitor;
+        impl Visitor<'_> for F64Visitor {
+          type Value = F64Key;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an f64")
+          }
+          fn visit_f64<E: ::serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(F64Key(v.to_bits()))
+          }
+        }
+        deserializer.deserialize_f64(F64Visitor)
+      }
+    }
+
+    let err = parse_to_serde_value::<HashMap<F32Key, u32>>("{\n  \"1e40\": 1\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 10));
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 3");
+
+    let err = parse_to_serde_value::<HashMap<F32Key, u32>>("{\n  \"-1e40\": 1\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 11));
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 3");
+
+    let err = parse_to_serde_value::<HashMap<F64Key, u32>>("{\n  \"1e400\": 1\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 11));
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 3");
+
+    let err = parse_to_serde_value::<HashMap<F64Key, u32>>("{\n  \"-1e400\": 1\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 12));
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 3");
+
+    let err = parse_to_serde_value::<HashMap<F64Key, u32>>("{\n  \"NaN\": 1\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 9));
+    assert!(err.to_string().contains("invalid type"), "got: {err}");
+  }
+
+  #[test]
+  fn it_should_borrow_enum_variants_and_support_typed_variant_tags() {
+    let options = ParseOptions::default();
+
+    // zero-copy Cow<'de, str> variant identifier for inspecting borrowed vs owned
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct ZeroCopyStr<'a>(Cow<'a, str>);
+
+    impl<'de> ::serde::Deserialize<'de> for ZeroCopyStr<'de> {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ZeroCopyVisitor;
+        impl<'de> Visitor<'de> for ZeroCopyVisitor {
+          type Value = ZeroCopyStr<'de>;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a string")
+          }
+          fn visit_borrowed_str<E: ::serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(ZeroCopyStr(Cow::Borrowed(v)))
+          }
+          fn visit_string<E: ::serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(ZeroCopyStr(Cow::Owned(v)))
+          }
+          fn visit_str<E: ::serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(ZeroCopyStr(Cow::Owned(v.to_string())))
+          }
+        }
+        deserializer.deserialize_str(ZeroCopyVisitor)
+      }
+    }
+
+    // custom enum borrowing &'de str from data.variant() (unit variant)
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct BorrowedUnitEnum<'a>(&'a str);
+
+    impl<'de> ::serde::Deserialize<'de> for BorrowedUnitEnum<'de> {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EnumVisitor;
+        impl<'de> Visitor<'de> for EnumVisitor {
+          type Value = BorrowedUnitEnum<'de>;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a unit enum")
+          }
+          fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (tag, variant): (&'de str, _) = data.variant()?;
+            variant.unit_variant()?;
+            Ok(BorrowedUnitEnum(tag))
+          }
+        }
+        deserializer.deserialize_enum("BorrowedUnitEnum", &[], EnumVisitor)
+      }
+    }
+
+    // custom enum distinguishing borrowed vs owned Cow<'de, str> variant tag (unit or newtype)
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct ZeroCopyUnitEnum<'a>(Cow<'a, str>);
+
+    impl<'de> ::serde::Deserialize<'de> for ZeroCopyUnitEnum<'de> {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EnumVisitor;
+        impl<'de> Visitor<'de> for EnumVisitor {
+          type Value = ZeroCopyUnitEnum<'de>;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a unit enum")
+          }
+          fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (tag, variant): (ZeroCopyStr<'de>, _) = data.variant()?;
+            variant.unit_variant()?;
+            Ok(ZeroCopyUnitEnum(tag.0))
+          }
+        }
+        deserializer.deserialize_enum("ZeroCopyUnitEnum", &[], EnumVisitor)
+      }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct BorrowedNewtypeEnum<'a>(&'a str, u32);
+
+    impl<'de> ::serde::Deserialize<'de> for BorrowedNewtypeEnum<'de> {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EnumVisitor;
+        impl<'de> Visitor<'de> for EnumVisitor {
+          type Value = BorrowedNewtypeEnum<'de>;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a newtype enum")
+          }
+          fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (tag, variant): (&'de str, _) = data.variant()?;
+            let value = variant.newtype_variant()?;
+            Ok(BorrowedNewtypeEnum(tag, value))
+          }
+        }
+        deserializer.deserialize_enum("BorrowedNewtypeEnum", &[], EnumVisitor)
+      }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct ZeroCopyNewtypeEnum<'a>(Cow<'a, str>, u32);
+
+    impl<'de> ::serde::Deserialize<'de> for ZeroCopyNewtypeEnum<'de> {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EnumVisitor;
+        impl<'de> Visitor<'de> for EnumVisitor {
+          type Value = ZeroCopyNewtypeEnum<'de>;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a newtype enum")
+          }
+          fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (tag, variant): (ZeroCopyStr<'de>, _) = data.variant()?;
+            let value = variant.newtype_variant()?;
+            Ok(ZeroCopyNewtypeEnum(tag.0, value))
+          }
+        }
+        deserializer.deserialize_enum("ZeroCopyNewtypeEnum", &[], EnumVisitor)
+      }
+    }
+
+    // string-form enum: borrowed for clean strings, owned for escaped strings
+    let text = r#""Alpha""#;
+    let mut parser = JsoncParser::new(text, &options);
+    assert_eq!(
+      <BorrowedUnitEnum<'_> as ::serde::Deserialize>::deserialize(&mut parser).unwrap(),
+      BorrowedUnitEnum("Alpha")
+    );
+
+    let mut parser = JsoncParser::new(text, &options);
+    let clean = <ZeroCopyUnitEnum<'_> as ::serde::Deserialize>::deserialize(&mut parser).unwrap();
+    assert!(matches!(clean.0, Cow::Borrowed("Alpha")));
+
+    let text = r#""Al\npha""#;
+    let mut parser = JsoncParser::new(text, &options);
+    let escaped = <ZeroCopyUnitEnum<'_> as ::serde::Deserialize>::deserialize(&mut parser).unwrap();
+    assert!(matches!(escaped.0, Cow::Owned(ref s) if s == "Al\npha"));
+
+    let text = "  \"Al\\npha\"";
+    let mut parser = JsoncParser::new(text, &options);
+    let err = <BorrowedUnitEnum<'_> as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
+    assert_eq!(err.range(), Range::new(2, 11));
+
+    // object-form enum: borrowed for clean and loose keys, owned for escaped keys
+    let text = r#"{ "Alpha": 42 }"#;
+    let mut parser = JsoncParser::new(text, &options);
+    assert_eq!(
+      <BorrowedNewtypeEnum<'_> as ::serde::Deserialize>::deserialize(&mut parser).unwrap(),
+      BorrowedNewtypeEnum("Alpha", 42)
+    );
+
+    let text = r#"{ Alpha: 42 }"#;
+    let mut parser = JsoncParser::new(text, &options);
+    let loose = <ZeroCopyNewtypeEnum<'_> as ::serde::Deserialize>::deserialize(&mut parser).unwrap();
+    assert!(matches!(loose.0, Cow::Borrowed("Alpha")));
+    assert_eq!(loose.1, 42);
+
+    let text = r#"{ "Al\npha": 42 }"#;
+    let mut parser = JsoncParser::new(text, &options);
+    let escaped = <ZeroCopyNewtypeEnum<'_> as ::serde::Deserialize>::deserialize(&mut parser).unwrap();
+    assert!(matches!(escaped.0, Cow::Owned(ref s) if s == "Al\npha"));
+    assert_eq!(escaped.1, 42);
+
+    let text = "{\n  \"Al\\npha\": 42\n}";
+    let mut parser = JsoncParser::new(text, &options);
+    let err = <BorrowedNewtypeEnum<'_> as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 13));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+
+    // map-key enum: borrowed for clean/loose keys, owned for escaped keys
+    let text = r#"{ "Alpha": 1, Beta: 2 }"#;
+    let mut parser = JsoncParser::new(text, &options);
+    let borrowed_map = <HashMap<BorrowedUnitEnum<'_>, u32> as ::serde::Deserialize>::deserialize(&mut parser).unwrap();
+    assert_eq!(
+      borrowed_map,
+      HashMap::from([(BorrowedUnitEnum("Alpha"), 1), (BorrowedUnitEnum("Beta"), 2)])
+    );
+
+    let text = r#"{ "Alpha": 1, "Be\nta": 2, Gamma: 3 }"#;
+    let mut parser = JsoncParser::new(text, &options);
+    let cow_map = <HashMap<ZeroCopyUnitEnum<'_>, u32> as ::serde::Deserialize>::deserialize(&mut parser).unwrap();
+    assert!(matches!(
+      cow_map
+        .get_key_value(&ZeroCopyUnitEnum(Cow::Borrowed("Alpha")))
+        .unwrap()
+        .0
+        .0,
+      Cow::Borrowed(_)
+    ));
+    assert!(matches!(
+      cow_map
+        .get_key_value(&ZeroCopyUnitEnum(Cow::Borrowed("Be\nta")))
+        .unwrap()
+        .0
+        .0,
+      Cow::Owned(_)
+    ));
+    assert!(matches!(
+      cow_map
+        .get_key_value(&ZeroCopyUnitEnum(Cow::Borrowed("Gamma")))
+        .unwrap()
+        .0
+        .0,
+      Cow::Borrowed(_)
+    ));
+
+    let text = "{\n  \"Al\\npha\": 1\n}";
+    let mut parser = JsoncParser::new(text, &options);
+    let err = <HashMap<BorrowedUnitEnum<'_>, u32> as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 13));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+
+    // string-form enum rejects non-unit variants with unit-variant type mismatch
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    enum NonUnitVariants {
+      Newtype(u32),
+      Tuple(u32, u32),
+      Struct { x: u32 },
+    }
+    for (input, expected) in [
+      ("\"Newtype\"", "newtype variant"),
+      ("\"Tuple\"", "tuple variant"),
+      ("\"Struct\"", "struct variant"),
+    ] {
+      let err = parse_to_serde_value::<NonUnitVariants>(input, &options).unwrap_err();
+      assert_eq!(err.range(), Range::new(0, input.len()));
+      assert!(err.to_string().contains("invalid type: unit variant"), "got: {err}");
+      assert!(err.to_string().contains(expected), "got: {err}");
+    }
+
+    // typed variant tags in object-form enums (u32, newtype, Option<String>)
+    #[derive(Debug, PartialEq)]
+    struct TypedEnum<K>(K, String);
+
+    impl<'de, K: ::serde::Deserialize<'de>> ::serde::Deserialize<'de> for TypedEnum<K> {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TypedVisitor<K>(std::marker::PhantomData<K>);
+        impl<'de, K: ::serde::Deserialize<'de>> Visitor<'de> for TypedVisitor<K> {
+          type Value = TypedEnum<K>;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a typed enum")
+          }
+          fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (tag, variant): (K, _) = data.variant()?;
+            let value = variant.newtype_variant()?;
+            Ok(TypedEnum(tag, value))
+          }
+        }
+        deserializer.deserialize_enum("TypedEnum", &[], TypedVisitor(std::marker::PhantomData))
+      }
+    }
+
+    assert_eq!(
+      parse_to_serde_value::<TypedEnum<u32>>(r#"{ "1": "a" }"#, &options).unwrap(),
+      TypedEnum(1, "a".to_string())
+    );
+    assert_eq!(
+      parse_to_serde_value::<TypedEnum<u32>>(r#"{ 2: "b" }"#, &options).unwrap(),
+      TypedEnum(2, "b".to_string())
+    );
+
+    let err = parse_to_serde_value::<TypedEnum<u32>>("{\n  \"bad\": \"a\"\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 9));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    struct VariantId(u32);
+    assert_eq!(
+      parse_to_serde_value::<TypedEnum<VariantId>>(r#"{ "7": "a" }"#, &options).unwrap(),
+      TypedEnum(VariantId(7), "a".to_string())
+    );
+
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    struct VariantName(String);
+    assert_eq!(
+      parse_to_serde_value::<TypedEnum<VariantName>>(r#"{ "tag": "a" }"#, &options).unwrap(),
+      TypedEnum(VariantName("tag".to_string()), "a".to_string())
+    );
+
+    assert_eq!(
+      parse_to_serde_value::<TypedEnum<Option<String>>>(r#"{ "tag": "a" }"#, &options).unwrap(),
+      TypedEnum(Some("tag".to_string()), "a".to_string())
+    );
+    assert_eq!(
+      parse_to_serde_value::<TypedEnum<Option<String>>>(r#"{ "null": "b" }"#, &options).unwrap(),
+      TypedEnum(Some("null".to_string()), "b".to_string())
+    );
+
+    // renamed numeric and boolean unit variants deserialize via identifier
+    #[derive(::serde::Deserialize, Debug, PartialEq, Eq, Hash)]
+    #[serde(crate = "::serde")]
+    enum RenamedUnit {
+      #[serde(rename = "1")]
+      One,
+      #[serde(rename = "true")]
+      True,
+    }
+    assert_eq!(
+      parse_to_serde_value::<RenamedUnit>(r#""1""#, &options).unwrap(),
+      RenamedUnit::One
+    );
+    assert_eq!(
+      parse_to_serde_value::<RenamedUnit>(r#""true""#, &options).unwrap(),
+      RenamedUnit::True
+    );
+    assert_eq!(
+      parse_to_serde_value::<HashMap<RenamedUnit, u32>>(r#"{ "1": 10, "true": 20 }"#, &options).unwrap(),
+      HashMap::from([(RenamedUnit::One, 10), (RenamedUnit::True, 20)])
+    );
+
+    // string-form and map-key enums do not coerce strings into primitive tags (matching serde_json)
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct TypedUnitEnum<K>(K);
+
+    impl<'de, K: ::serde::Deserialize<'de>> ::serde::Deserialize<'de> for TypedUnitEnum<K> {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TypedUnitVisitor<K>(std::marker::PhantomData<K>);
+        impl<'de, K: ::serde::Deserialize<'de>> Visitor<'de> for TypedUnitVisitor<K> {
+          type Value = TypedUnitEnum<K>;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a typed unit enum")
+          }
+          fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (tag, variant): (K, _) = data.variant()?;
+            variant.unit_variant()?;
+            Ok(TypedUnitEnum(tag))
+          }
+        }
+        deserializer.deserialize_enum("TypedUnitEnum", &[], TypedUnitVisitor(std::marker::PhantomData))
+      }
+    }
+
+    let err = parse_to_serde_value::<TypedUnitEnum<u32>>(r#""1""#, &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(0, 3));
+    assert!(err.to_string().contains("invalid type: string \"1\""), "got: {err}");
+    assert!(serde_json::from_str::<TypedUnitEnum<u32>>(r#""1""#).is_err());
+
+    let err = parse_to_serde_value::<HashMap<TypedUnitEnum<u32>, u32>>("{\n  \"1\": 10\n}", &options).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 7));
+    assert!(err.to_string().contains("invalid type: string \"1\""), "got: {err}");
+    assert!(serde_json::from_str::<HashMap<TypedUnitEnum<u32>, u32>>(r#"{ "1": 10 }"#).is_err());
+
+    assert_eq!(
+      parse_to_serde_value::<TypedUnitEnum<Option<String>>>(r#""null""#, &options).unwrap(),
+      TypedUnitEnum(Some("null".to_string()))
+    );
   }
 
   #[track_caller]
