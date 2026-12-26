@@ -223,8 +223,12 @@ impl<'a> Scanner<'a> {
     let allow_extended_escapes = self.allow_extended_string_escapes;
     crate::string::parse_string_with_char_provider(self, allow_extended_escapes)
       .map(Token::String)
-      // todo(dsherret): don't convert the error kind to a string here
-      .map_err(|err| self.create_error_for_start(err.byte_index, ParseErrorKind::String(err.kind)))
+      .map_err(|err| {
+        self.create_error_for_range(
+          Range::new(err.byte_index, err.end_byte_index),
+          ParseErrorKind::String(err.kind),
+        )
+      })
   }
 
   fn parse_number(&mut self) -> Result<Token<'a>, ParseError> {
@@ -712,6 +716,183 @@ mod tests {
       "Invalid escape on line 1 column 3",
       &no_extended_string_escapes(),
     );
+  }
+
+  #[test]
+  fn it_reports_exact_ranges_for_string_escape_errors() {
+    let cases = [
+      (
+        r#""\uD834""#,
+        ParseStringErrorKind::InvalidUnicodeEscapeSequence("D834 (unpaired high surrogate)".to_string()),
+        Range::new(1, 7),
+        "Invalid unicode escape sequence. 'D834 (unpaired high surrogate)' is not a valid UTF8 character on line 1 column 2",
+      ),
+      (
+        r#""\uD834😀""#,
+        ParseStringErrorKind::InvalidUnicodeEscapeSequence("D834 (unpaired high surrogate)".to_string()),
+        Range::new(1, 7),
+        "Invalid unicode escape sequence. 'D834 (unpaired high surrogate)' is not a valid UTF8 character on line 1 column 2",
+      ),
+      (
+        r#""\uD834\n""#,
+        ParseStringErrorKind::InvalidUnicodeEscapeSequence("D834 (unpaired high surrogate)".to_string()),
+        Range::new(1, 7),
+        "Invalid unicode escape sequence. 'D834 (unpaired high surrogate)' is not a valid UTF8 character on line 1 column 2",
+      ),
+      (
+        r#""\uD834\x41""#,
+        ParseStringErrorKind::InvalidUnicodeEscapeSequence("D834 (unpaired high surrogate)".to_string()),
+        Range::new(1, 7),
+        "Invalid unicode escape sequence. 'D834 (unpaired high surrogate)' is not a valid UTF8 character on line 1 column 2",
+      ),
+      (
+        r#""\uDC00""#,
+        ParseStringErrorKind::InvalidUnicodeEscapeSequence("DC00 (unpaired low surrogate)".to_string()),
+        Range::new(1, 7),
+        "Invalid unicode escape sequence. 'DC00 (unpaired low surrogate)' is not a valid UTF8 character on line 1 column 2",
+      ),
+      (
+        r#""\uD834\u0041""#,
+        ParseStringErrorKind::InvalidUnicodeEscapeSequence(
+          "D834 (high surrogate not followed by low surrogate)".to_string(),
+        ),
+        Range::new(1, 13),
+        "Invalid unicode escape sequence. 'D834 (high surrogate not followed by low surrogate)' is not a valid UTF8 character on line 1 column 2",
+      ),
+      (
+        r#""\uD834\u12""#,
+        ParseStringErrorKind::ExpectedFourHexDigits,
+        Range::new(7, 11),
+        "Expected four hex digits on line 1 column 8",
+      ),
+      (
+        r#""\uD834\u""#,
+        ParseStringErrorKind::ExpectedFourHexDigits,
+        Range::new(7, 9),
+        "Expected four hex digits on line 1 column 8",
+      ),
+      (
+        r#""\u12""#,
+        ParseStringErrorKind::ExpectedFourHexDigits,
+        Range::new(1, 5),
+        "Expected four hex digits on line 1 column 2",
+      ),
+      (
+        r#""\u12😀""#,
+        ParseStringErrorKind::ExpectedFourHexDigits,
+        Range::new(1, 5),
+        "Expected four hex digits on line 1 column 2",
+      ),
+      (
+        r#""\u""#,
+        ParseStringErrorKind::ExpectedFourHexDigits,
+        Range::new(1, 3),
+        "Expected four hex digits on line 1 column 2",
+      ),
+      (
+        r#""\x4""#,
+        ParseStringErrorKind::ExpectedTwoHexDigits,
+        Range::new(1, 4),
+        "Expected two hex digits on line 1 column 2",
+      ),
+      (
+        r#""\x4😀""#,
+        ParseStringErrorKind::ExpectedTwoHexDigits,
+        Range::new(1, 4),
+        "Expected two hex digits on line 1 column 2",
+      ),
+      (
+        r#""\x""#,
+        ParseStringErrorKind::ExpectedTwoHexDigits,
+        Range::new(1, 3),
+        "Expected two hex digits on line 1 column 2",
+      ),
+      (
+        r#""\01""#,
+        ParseStringErrorKind::InvalidEscape,
+        Range::new(1, 4),
+        "Invalid escape on line 1 column 2",
+      ),
+      (
+        r#""\09""#,
+        ParseStringErrorKind::InvalidEscape,
+        Range::new(1, 4),
+        "Invalid escape on line 1 column 2",
+      ),
+      (
+        r#""\1""#,
+        ParseStringErrorKind::InvalidEscape,
+        Range::new(1, 3),
+        "Invalid escape on line 1 column 2",
+      ),
+      (
+        r#""a\nbcé"#,
+        ParseStringErrorKind::UnterminatedStringLiteral,
+        Range::new(0, 8),
+        "Unterminated string literal on line 1 column 1",
+      ),
+      (
+        r#""a\nbc\"#,
+        ParseStringErrorKind::UnterminatedStringLiteral,
+        Range::new(0, 7),
+        "Unterminated string literal on line 1 column 1",
+      ),
+    ];
+
+    for (input, expected_kind, expected_range, expected_msg) in cases {
+      let mut scanner = Scanner::new(input, &Default::default());
+      let err = scanner.scan().unwrap_err();
+      let ParseErrorKind::String(kind) = err.kind() else {
+        panic!("expected string error for input={input:?}, got {err:?}");
+      };
+      assert_eq!(kind, &expected_kind, "input={input:?}");
+      assert_eq!(err.range(), expected_range, "input={input:?}");
+      assert_eq!(err.to_string(), expected_msg, "input={input:?}");
+    }
+
+    for (input, expected_kind, expected_range, expected_msg) in [
+      (
+        r#""t\'est""#,
+        ParseStringErrorKind::InvalidEscapeInDoubleQuoteString,
+        Range::new(2, 4),
+        "Invalid escape in double quote string on line 1 column 3",
+      ),
+      (
+        r#"'t\"est'"#,
+        ParseStringErrorKind::InvalidEscapeInSingleQuoteString,
+        Range::new(2, 4),
+        "Invalid escape in single quote string on line 1 column 3",
+      ),
+      (
+        r#""\z""#,
+        ParseStringErrorKind::InvalidEscape,
+        Range::new(1, 3),
+        "Invalid escape on line 1 column 2",
+      ),
+      (
+        r#""\😀""#,
+        ParseStringErrorKind::InvalidEscape,
+        Range::new(1, 6),
+        "Invalid escape on line 1 column 2",
+      ),
+      (
+        r#""\01""#,
+        ParseStringErrorKind::InvalidEscape,
+        Range::new(1, 3),
+        "Invalid escape on line 1 column 2",
+      ),
+    ] {
+      let mut scanner = Scanner::new(input, &no_extended_string_escapes());
+      let err = scanner.scan().unwrap_err();
+      let ParseErrorKind::String(kind) = err.kind() else {
+        panic!("expected string error for input={input:?}, got {err:?}");
+      };
+      assert_eq!(kind, &expected_kind, "input={input:?}");
+      assert_eq!(err.range(), expected_range, "input={input:?}");
+      assert_eq!(err.to_string(), expected_msg, "input={input:?}");
+    }
+
+    assert_has_tokens(r#""\uD834\uDD1E""#, vec![Token::String(Cow::Borrowed("𝄞"))]);
   }
 
   #[test]

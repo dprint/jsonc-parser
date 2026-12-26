@@ -3,6 +3,7 @@ use std::borrow::Cow;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseStringError {
   pub byte_index: usize,
+  pub end_byte_index: usize,
   pub kind: ParseStringErrorKind,
 }
 
@@ -114,6 +115,7 @@ pub fn parse_string(text: &str) -> Result<Cow<'_, str>, ParseStringError> {
   if provider.byte_index() != text.len() {
     return Err(ParseStringError {
       byte_index: provider.byte_index(),
+      end_byte_index: text.len(),
       kind: ParseStringErrorKind::UnterminatedStringLiteral,
     });
   }
@@ -131,6 +133,7 @@ pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
     _ => {
       return Err(ParseStringError {
         byte_index: token_start,
+        end_byte_index: chars.text().len(),
         kind: ParseStringErrorKind::UnterminatedStringLiteral,
       });
     }
@@ -160,12 +163,14 @@ pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
             if !is_double_quote {
               return Err(ParseStringError {
                 byte_index: escape_start,
+                end_byte_index: chars.byte_index() + current_char.len_utf8(),
                 kind: ParseStringErrorKind::InvalidEscapeInSingleQuoteString,
               });
             }
           } else if current_char == '\'' && is_double_quote {
             return Err(ParseStringError {
               byte_index: escape_start,
+              end_byte_index: chars.byte_index() + current_char.len_utf8(),
               kind: ParseStringErrorKind::InvalidEscapeInDoubleQuoteString,
             });
           }
@@ -177,10 +182,7 @@ pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
           let text = text.as_mut().unwrap();
           text.push_str(previous_text);
           if current_char == 'u' {
-            let hex_char = parse_hex_char(chars).map_err(|kind| ParseStringError {
-              byte_index: escape_start,
-              kind,
-            })?;
+            let hex_char = parse_hex_char(chars, escape_start)?;
             text.push(hex_char);
             last_start_byte_index = chars.byte_index() + chars.current_char().map(|c| c.len_utf8()).unwrap_or(0);
           } else {
@@ -198,6 +200,7 @@ pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
         _ => {
           return Err(ParseStringError {
             byte_index: escape_start,
+            end_byte_index: chars.byte_index() + current_char.len_utf8(),
             kind: ParseStringErrorKind::InvalidEscape,
           });
         }
@@ -209,8 +212,10 @@ pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
     } else if current_char == '\\' {
       last_was_backslash = true;
     } else if current_char < ' ' {
+      let byte_index = chars.byte_index();
       return Err(ParseStringError {
-        byte_index: chars.byte_index(),
+        byte_index,
+        end_byte_index: byte_index + current_char.len_utf8(),
         kind: ParseStringErrorKind::UnexpectedControlCharacter,
       });
     } else {
@@ -245,6 +250,7 @@ pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
   } else {
     Err(ParseStringError {
       byte_index: token_start,
+      end_byte_index: chars.text().len(),
       kind: ParseStringErrorKind::UnterminatedStringLiteral,
     })
   }
@@ -256,8 +262,9 @@ fn parse_extended_escape<'a, T: CharProvider<'a>>(
   current_char: char,
   escape_start: usize,
 ) -> Result<Option<Option<char>>, ParseStringError> {
-  let invalid_escape = || ParseStringError {
+  let invalid_escape = |end_byte_index| ParseStringError {
     byte_index: escape_start,
+    end_byte_index,
     kind: ParseStringErrorKind::InvalidEscape,
   };
   let decoded = match current_char {
@@ -266,18 +273,23 @@ fn parse_extended_escape<'a, T: CharProvider<'a>>(
       // `\0` must not be followed by a digit, which would make it an octal escape
       let next_index = chars.byte_index() + 1;
       if chars.text()[next_index..].starts_with(|c: char| c.is_ascii_digit()) {
-        return Err(invalid_escape());
+        return Err(invalid_escape(next_index + 1));
       }
       Some('\0')
     }
     'x' => {
       let mut value = 0;
+      let mut end_byte_index = chars.byte_index() + 1;
       for _ in 0..2 {
         match chars.move_next_char().and_then(|c| c.to_digit(16)) {
-          Some(digit) => value = value * 16 + digit,
+          Some(digit) => {
+            value = value * 16 + digit;
+            end_byte_index = chars.byte_index() + 1;
+          }
           None => {
             return Err(ParseStringError {
               byte_index: escape_start,
+              end_byte_index,
               kind: ParseStringErrorKind::ExpectedTwoHexDigits,
             });
           }
@@ -293,7 +305,7 @@ fn parse_extended_escape<'a, T: CharProvider<'a>>(
       }
       None
     }
-    '1'..='9' => return Err(invalid_escape()),
+    '1'..='9' => return Err(invalid_escape(chars.byte_index() + 1)),
     '\\' | '/' | 'b' | 'f' | 'u' | 'r' | 'n' | 't' => return Ok(None),
     _ => Some(current_char),
   };
@@ -302,54 +314,84 @@ fn parse_extended_escape<'a, T: CharProvider<'a>>(
 
 fn read_four_hex_digits<'a, T: CharProvider<'a>>(
   chars: &mut T,
+  escape_start: usize,
   buf: &mut [u8; 4],
-) -> Result<u32, ParseStringErrorKind> {
+) -> Result<u32, ParseStringError> {
+  let mut end_byte_index = chars.byte_index() + 1;
   for slot in buf.iter_mut() {
     match chars.move_next_char() {
-      Some(c) if c.is_ascii_hexdigit() => *slot = c as u8,
-      _ => return Err(ParseStringErrorKind::ExpectedFourHexDigits),
+      Some(c) if c.is_ascii_hexdigit() => {
+        *slot = c as u8;
+        end_byte_index = chars.byte_index() + 1;
+      }
+      _ => {
+        return Err(ParseStringError {
+          byte_index: escape_start,
+          end_byte_index,
+          kind: ParseStringErrorKind::ExpectedFourHexDigits,
+        });
+      }
     }
   }
   // safety: buf contains only ASCII hex digits
   let hex_str = std::str::from_utf8(buf).unwrap();
-  u32::from_str_radix(hex_str, 16).map_err(|_| ParseStringErrorKind::InvalidUnicodeEscapeSequence(hex_str.to_string()))
+  u32::from_str_radix(hex_str, 16).map_err(|_| ParseStringError {
+    byte_index: escape_start,
+    end_byte_index,
+    kind: ParseStringErrorKind::InvalidUnicodeEscapeSequence(hex_str.to_string()),
+  })
 }
 
 fn hex_buf_to_str(buf: &[u8; 4]) -> String {
   std::str::from_utf8(buf).unwrap().to_string()
 }
 
-fn parse_hex_char<'a, T: CharProvider<'a>>(chars: &mut T) -> Result<char, ParseStringErrorKind> {
+fn parse_hex_char<'a, T: CharProvider<'a>>(chars: &mut T, escape_start: usize) -> Result<char, ParseStringError> {
   let mut buf1 = [0u8; 4];
-  let hex_value = read_four_hex_digits(chars, &mut buf1)?;
+  let hex_value = read_four_hex_digits(chars, escape_start, &mut buf1)?;
+  let first_escape_end = chars.byte_index() + 1;
 
   // check if this is a high surrogate (0xD800-0xDBFF)
   let hex_char = if (0xD800..=0xDBFF).contains(&hex_value) {
     // high surrogate - must be followed by low surrogate (\uXXXX)
     if chars.move_next_char() != Some('\\') {
-      return Err(ParseStringErrorKind::InvalidUnicodeEscapeSequence(format!(
-        "{} (unpaired high surrogate)",
-        hex_buf_to_str(&buf1)
-      )));
+      return Err(ParseStringError {
+        byte_index: escape_start,
+        end_byte_index: first_escape_end,
+        kind: ParseStringErrorKind::InvalidUnicodeEscapeSequence(format!(
+          "{} (unpaired high surrogate)",
+          hex_buf_to_str(&buf1)
+        )),
+      });
     }
 
+    let second_escape_start = chars.byte_index();
     if chars.move_next_char() != Some('u') {
-      return Err(ParseStringErrorKind::InvalidUnicodeEscapeSequence(format!(
-        "{} (unpaired high surrogate)",
-        hex_buf_to_str(&buf1)
-      )));
+      return Err(ParseStringError {
+        byte_index: escape_start,
+        end_byte_index: first_escape_end,
+        kind: ParseStringErrorKind::InvalidUnicodeEscapeSequence(format!(
+          "{} (unpaired high surrogate)",
+          hex_buf_to_str(&buf1)
+        )),
+      });
     }
 
     // parse the second \uXXXX
     let mut buf2 = [0u8; 4];
-    let hex_value2 = read_four_hex_digits(chars, &mut buf2)?;
+    let hex_value2 = read_four_hex_digits(chars, second_escape_start, &mut buf2)?;
+    let second_escape_end = chars.byte_index() + 1;
 
     // verify it's a low surrogate (0xDC00-0xDFFF)
     if !(0xDC00..=0xDFFF).contains(&hex_value2) {
-      return Err(ParseStringErrorKind::InvalidUnicodeEscapeSequence(format!(
-        "{} (high surrogate not followed by low surrogate)",
-        hex_buf_to_str(&buf1)
-      )));
+      return Err(ParseStringError {
+        byte_index: escape_start,
+        end_byte_index: second_escape_end,
+        kind: ParseStringErrorKind::InvalidUnicodeEscapeSequence(format!(
+          "{} (high surrogate not followed by low surrogate)",
+          hex_buf_to_str(&buf1)
+        )),
+      });
     }
 
     // combine surrogate pair using RFC 8259 formula
@@ -358,27 +400,37 @@ fn parse_hex_char<'a, T: CharProvider<'a>>(chars: &mut T) -> Result<char, ParseS
     match std::char::from_u32(code_point) {
       Some(c) => c,
       None => {
-        return Err(ParseStringErrorKind::InvalidUnicodeEscapeSequence(format!(
-          "{}\\u{} (invalid surrogate pair)",
-          hex_buf_to_str(&buf1),
-          hex_buf_to_str(&buf2)
-        )));
+        return Err(ParseStringError {
+          byte_index: escape_start,
+          end_byte_index: second_escape_end,
+          kind: ParseStringErrorKind::InvalidUnicodeEscapeSequence(format!(
+            "{}\\u{} (invalid surrogate pair)",
+            hex_buf_to_str(&buf1),
+            hex_buf_to_str(&buf2)
+          )),
+        });
       }
     }
   } else if (0xDC00..=0xDFFF).contains(&hex_value) {
     // low surrogate without high surrogate
-    return Err(ParseStringErrorKind::InvalidUnicodeEscapeSequence(format!(
-      "{} (unpaired low surrogate)",
-      hex_buf_to_str(&buf1)
-    )));
+    return Err(ParseStringError {
+      byte_index: escape_start,
+      end_byte_index: first_escape_end,
+      kind: ParseStringErrorKind::InvalidUnicodeEscapeSequence(format!(
+        "{} (unpaired low surrogate)",
+        hex_buf_to_str(&buf1)
+      )),
+    });
   } else {
     // normal unicode escape
     match std::char::from_u32(hex_value) {
       Some(hex_char) => hex_char,
       None => {
-        return Err(ParseStringErrorKind::InvalidUnicodeEscapeSequence(hex_buf_to_str(
-          &buf1,
-        )));
+        return Err(ParseStringError {
+          byte_index: escape_start,
+          end_byte_index: first_escape_end,
+          kind: ParseStringErrorKind::InvalidUnicodeEscapeSequence(hex_buf_to_str(&buf1)),
+        });
       }
     }
   };
@@ -410,6 +462,7 @@ mod tests {
         parse_string_with_char_provider(&mut scanner, true),
         Err(ParseStringError {
           byte_index: 0,
+          end_byte_index: input.len(),
           kind: ParseStringErrorKind::UnterminatedStringLiteral,
         }),
         "input={input:?}",
@@ -453,6 +506,7 @@ mod tests {
         parse_string(input),
         Err(ParseStringError {
           byte_index: expected_byte_index,
+          end_byte_index: input.len(),
           kind: ParseStringErrorKind::UnterminatedStringLiteral,
         }),
         "input={input:?}",
@@ -471,6 +525,7 @@ mod tests {
       (r#""café € 😀""#, "café € 😀"),
       ("'café € 😀'", "café € 😀"),
       (r#""a\nb\tc\"d\\e\u0041\uD83D\uDE00""#, "a\nb\tc\"d\\eA😀"),
+      (r#""\uD834\uDD1E""#, "𝄞"),
       (r#"'it\'s \"ok\" \x41\v\0'"#, "it's \"ok\" A\u{0B}\0"),
       ("'line\\\ncontinued'", "linecontinued"),
       ("'line\\\r\ncontinued'", "linecontinued"),
@@ -478,6 +533,117 @@ mod tests {
     ] {
       assert_eq!(parse_string(input).unwrap(), expected, "input={input:?}");
     }
+  }
+
+  #[test]
+  fn parse_string_with_char_provider_reports_exact_escape_error_ranges() {
+    let cases = [
+      (
+        r#""\uD834""#,
+        true,
+        1,
+        7,
+        ParseStringErrorKind::InvalidUnicodeEscapeSequence("D834 (unpaired high surrogate)".to_string()),
+      ),
+      (
+        r#""\uD834😀""#,
+        true,
+        1,
+        7,
+        ParseStringErrorKind::InvalidUnicodeEscapeSequence("D834 (unpaired high surrogate)".to_string()),
+      ),
+      (
+        r#""\uD834\n""#,
+        true,
+        1,
+        7,
+        ParseStringErrorKind::InvalidUnicodeEscapeSequence("D834 (unpaired high surrogate)".to_string()),
+      ),
+      (
+        r#""\uD834\x41""#,
+        true,
+        1,
+        7,
+        ParseStringErrorKind::InvalidUnicodeEscapeSequence("D834 (unpaired high surrogate)".to_string()),
+      ),
+      (
+        r#""\uDC00""#,
+        true,
+        1,
+        7,
+        ParseStringErrorKind::InvalidUnicodeEscapeSequence("DC00 (unpaired low surrogate)".to_string()),
+      ),
+      (
+        r#""\uD834\u0041""#,
+        true,
+        1,
+        13,
+        ParseStringErrorKind::InvalidUnicodeEscapeSequence(
+          "D834 (high surrogate not followed by low surrogate)".to_string(),
+        ),
+      ),
+      (
+        r#""\uD834\u12""#,
+        true,
+        7,
+        11,
+        ParseStringErrorKind::ExpectedFourHexDigits,
+      ),
+      (r#""\uD834\u""#, true, 7, 9, ParseStringErrorKind::ExpectedFourHexDigits),
+      (
+        r#""\uD834\u12😀""#,
+        true,
+        7,
+        11,
+        ParseStringErrorKind::ExpectedFourHexDigits,
+      ),
+      (r#""\u12""#, true, 1, 5, ParseStringErrorKind::ExpectedFourHexDigits),
+      (r#""\u12😀""#, true, 1, 5, ParseStringErrorKind::ExpectedFourHexDigits),
+      (r#""\u""#, true, 1, 3, ParseStringErrorKind::ExpectedFourHexDigits),
+      (r#""\u12"#, true, 1, 5, ParseStringErrorKind::ExpectedFourHexDigits),
+      (r#""\u"#, true, 1, 3, ParseStringErrorKind::ExpectedFourHexDigits),
+      (r#""\x4""#, true, 1, 4, ParseStringErrorKind::ExpectedTwoHexDigits),
+      (r#""\x4😀""#, true, 1, 4, ParseStringErrorKind::ExpectedTwoHexDigits),
+      (r#""\x""#, true, 1, 3, ParseStringErrorKind::ExpectedTwoHexDigits),
+      (r#""\x4"#, true, 1, 4, ParseStringErrorKind::ExpectedTwoHexDigits),
+      (r#""\x"#, true, 1, 3, ParseStringErrorKind::ExpectedTwoHexDigits),
+      (r#""\01""#, true, 1, 4, ParseStringErrorKind::InvalidEscape),
+      (r#""\09""#, true, 1, 4, ParseStringErrorKind::InvalidEscape),
+      (r#""\1""#, true, 1, 3, ParseStringErrorKind::InvalidEscape),
+      (
+        r#""t\'est""#,
+        false,
+        2,
+        4,
+        ParseStringErrorKind::InvalidEscapeInDoubleQuoteString,
+      ),
+      (
+        r#"'t\"est'"#,
+        false,
+        2,
+        4,
+        ParseStringErrorKind::InvalidEscapeInSingleQuoteString,
+      ),
+      (r#""\z""#, false, 1, 3, ParseStringErrorKind::InvalidEscape),
+      (r#""\😀""#, false, 1, 6, ParseStringErrorKind::InvalidEscape),
+      (r#""\01""#, false, 1, 3, ParseStringErrorKind::InvalidEscape),
+    ];
+
+    for (input, allow_extended_escapes, byte_index, end_byte_index, kind) in cases {
+      let mut scanner = Scanner::new(input, &Default::default());
+      assert_eq!(
+        parse_string_with_char_provider(&mut scanner, allow_extended_escapes),
+        Err(ParseStringError {
+          byte_index,
+          end_byte_index,
+          kind,
+        }),
+        "input={input:?}, allow_extended_escapes={allow_extended_escapes}",
+      );
+    }
+
+    let mut scanner = Scanner::new(r#""\uD834\uDD1E""#, &Default::default());
+    assert_eq!(parse_string_with_char_provider(&mut scanner, true).unwrap(), "𝄞");
   }
 
   #[test]
@@ -500,6 +666,7 @@ mod tests {
           parse_string_with_char_provider(&mut scanner, allow_extended_escapes),
           Err(ParseStringError {
             byte_index: expected_byte_index,
+            end_byte_index: expected_byte_index + 1,
             kind: ParseStringErrorKind::UnexpectedControlCharacter,
           }),
           "input={input:?}, allow_extended_escapes={allow_extended_escapes}",
@@ -519,6 +686,7 @@ mod tests {
             parse_string_with_char_provider(&mut scanner, allow_extended_escapes),
             Err(ParseStringError {
               byte_index: expected_byte_index,
+              end_byte_index: expected_byte_index + 1,
               kind: ParseStringErrorKind::UnexpectedControlCharacter,
             }),
             "byte=0x{byte:02x}, input={input:?}, allow_extended_escapes={allow_extended_escapes}",
@@ -533,6 +701,7 @@ mod tests {
         parse_string_with_char_provider(&mut scanner, true),
         Err(ParseStringError {
           byte_index: expected_byte_index,
+          end_byte_index: expected_byte_index + 1,
           kind: ParseStringErrorKind::UnexpectedControlCharacter,
         }),
         "input={input:?}",
@@ -591,6 +760,7 @@ mod tests {
         parse_string(input),
         Err(ParseStringError {
           byte_index: expected_byte_index,
+          end_byte_index: expected_byte_index + 1,
           kind: ParseStringErrorKind::UnexpectedControlCharacter,
         }),
         "input={input:?}",
