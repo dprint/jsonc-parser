@@ -5761,4 +5761,57 @@ value3: true
       assert_eq!(obj.to_serde_value(), Some(serde_json::json!({})), "raw={raw:?}");
     }
   }
+
+  #[test]
+  fn comments_after_unquoted_property_names_round_trip() {
+    for (text, key) in [
+      ("{ foo/*comment*/: 1 }", "foo"),
+      ("{ foo//comment\n: 1 }", "foo"),
+      ("{ foo//comment\r\n: 1 }", "foo"),
+      ("{ foo//comment\r: 1 }", "foo"),
+      ("{ café/*comment*/: 1 }", "café"),
+      ("{ foo/*a*//*b*/: 1 }", "foo"),
+    ] {
+      let root = build_cst(text);
+      assert_eq!(root.to_string(), text);
+      let obj = root.object_value().unwrap();
+      assert!(obj.get(key).is_some(), "missing key {key} for {text}");
+      #[cfg(feature = "serde_json")]
+      assert_eq!(root.to_serde_value().unwrap(), serde_json::json!({ key: 1 }));
+    }
+
+    // mutations preserve comments written directly after unquoted property names
+    {
+      let root = build_cst("{ foo/*comment*/: 1 }");
+      root.object_value().unwrap().get("foo").unwrap().set_value(json!(2));
+      assert_eq!(root.to_string(), "{ foo/*comment*/: 2 }");
+    }
+    {
+      let root = build_cst("{\n  b//comment\n  : 2,\n  a/*c*/: 1\n}");
+      root
+        .object_value()
+        .unwrap()
+        .sort_properties()
+        .by_key(|p| p.decoded_name());
+      assert_eq!(root.to_string(), "{\n  a/*c*/: 1,\n  b//comment\n  : 2\n}");
+      root.object_value().unwrap().get("b").unwrap().remove();
+      assert_eq!(root.to_string(), "{\n  a/*c*/: 1\n}");
+    }
+
+    for (text, expected_range) in [
+      ("[foo]", crate::common::Range::new(1, 4)),
+      (r#"{"a": foo}"#, crate::common::Range::new(6, 9)),
+      (r#"{"a": foo, "b": 1}"#, crate::common::Range::new(6, 9)),
+    ] {
+      let err = CstRootNode::parse(text, &Default::default()).unwrap_err();
+      assert!(
+        matches!(err.kind(), crate::errors::ParseErrorKind::UnexpectedWord),
+        "input: {text}"
+      );
+      assert_eq!(err.range(), expected_range, "input: {text}");
+    }
+
+    let err = CstRootNode::parse("{ foo/bar: 1 }", &Default::default()).unwrap_err();
+    assert!(matches!(err.kind(), crate::errors::ParseErrorKind::UnexpectedToken));
+  }
 }

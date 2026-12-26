@@ -1003,4 +1003,107 @@ mod tests {
     let empty = parse_to_ast("\u{FEFF}", &Default::default(), &Default::default()).unwrap();
     assert!(empty.value.is_none());
   }
+
+  #[test]
+  fn it_should_parse_loose_property_name_followed_by_comment() {
+    use crate::common::Ranged;
+
+    let text = "{ foo/*comment*/: 1, bar//comment\n: 2, café/*c*/: 3 }";
+    let result = parse_to_ast(
+      text,
+      &CollectOptions {
+        comments: CommentCollectionStrategy::Separate,
+        tokens: true,
+      },
+      &Default::default(),
+    )
+    .unwrap();
+    let value = result.value.unwrap();
+    let obj = value.as_object().unwrap();
+    let props: Vec<_> = obj
+      .properties
+      .iter()
+      .map(|p| (p.name.as_str(), p.name.range(), p.value.as_number_lit().unwrap().value))
+      .collect();
+    assert_eq!(
+      props,
+      vec![
+        ("foo", Range::new(2, 5), "1"),
+        ("bar", Range::new(21, 24), "2"),
+        ("café", Range::new(39, 44), "3"),
+      ]
+    );
+    let comments = result.comments.unwrap();
+    assert_eq!(comments.get(&5).unwrap()[0].range(), Range::new(5, 16));
+    assert_eq!(comments.get(&16).unwrap()[0].range(), Range::new(5, 16));
+    assert_eq!(comments.get(&24).unwrap()[0].range(), Range::new(24, 33));
+    assert_eq!(comments.get(&44).unwrap()[0].range(), Range::new(44, 49));
+
+    let no_comments = ParseOptions {
+      allow_comments: false,
+      ..Default::default()
+    };
+    for collect_options in [
+      CollectOptions::default(),
+      CollectOptions {
+        comments: CommentCollectionStrategy::Separate,
+        tokens: false,
+      },
+      CollectOptions {
+        comments: CommentCollectionStrategy::AsTokens,
+        tokens: false,
+      },
+      CollectOptions {
+        comments: CommentCollectionStrategy::AsTokens,
+        tokens: true,
+      },
+    ] {
+      let err = parse_to_ast("{ foo/*comment*/: 1 }", &collect_options, &no_comments)
+        .err()
+        .unwrap();
+      assert!(matches!(err.kind(), ParseErrorKind::CommentsNotAllowed));
+      assert_eq!(err.range(), Range::new(5, 16));
+
+      let err = parse_to_ast("{ foo//comment\r\n: 1 }", &collect_options, &no_comments)
+        .err()
+        .unwrap();
+      assert!(matches!(err.kind(), ParseErrorKind::CommentsNotAllowed));
+      assert_eq!(err.range(), Range::new(5, 14));
+    }
+
+    assert_has_error("{ foo/bar: 1 }", "Unexpected token on line 1 column 3");
+    assert_has_error("{ a&b: 1 }", "Unexpected token on line 1 column 3");
+  }
+
+  #[test]
+  fn it_should_report_unexpected_word_before_structural_punctuation() {
+    for (text, expected_range, expected_msg) in [
+      ("[foo]", Range::new(1, 4), "Unexpected word on line 1 column 2"),
+      (r#"{"a": foo}"#, Range::new(6, 9), "Unexpected word on line 1 column 7"),
+      (
+        r#"{"a": foo, "b": 1}"#,
+        Range::new(6, 9),
+        "Unexpected word on line 1 column 7",
+      ),
+      ("[café]", Range::new(1, 6), "Unexpected word on line 1 column 2"),
+    ] {
+      let err = parse_to_ast(text, &Default::default(), &Default::default())
+        .err()
+        .unwrap();
+      assert!(matches!(err.kind(), ParseErrorKind::UnexpectedWord), "input: {text}");
+      assert_eq!(err.range(), expected_range, "input: {text}");
+      assert_eq!(err.to_string(), expected_msg, "input: {text}");
+    }
+
+    assert_has_strict_error("[1 a]", "Unexpected word on line 1 column 4");
+    assert_has_strict_error(r#"{"a": NaN}"#, "Unexpected word on line 1 column 7");
+    assert_has_error(
+      "{ foo{} }",
+      "Expected colon after the string or word in object property on line 1 column 6",
+    );
+    assert_has_error(
+      "{ foo[] }",
+      "Expected colon after the string or word in object property on line 1 column 6",
+    );
+  }
 }

@@ -729,4 +729,81 @@ mod tests {
     assert_eq!(obj.get_number("a").unwrap(), "1");
     assert_eq!(obj.get_number("b").unwrap(), "2");
   }
+
+  #[test]
+  fn it_should_parse_loose_property_name_followed_by_comment() {
+    let value = parse_to_value(
+      "{ foo/*comment*/: 1, bar//comment\n: 2, café/*comment*/: 3 }",
+      &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let obj = match &value {
+      JsonValue::Object(o) => o,
+      _ => panic!("Expected object"),
+    };
+    assert_eq!(obj.get_number("foo").unwrap(), "1");
+    assert_eq!(obj.get_number("bar").unwrap(), "2");
+    assert_eq!(obj.get_number("café").unwrap(), "3");
+
+    let err = parse_to_value(
+      "{ foo/*comment*/: 1 }",
+      &ParseOptions {
+        allow_comments: false,
+        ..Default::default()
+      },
+    )
+    .unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::CommentsNotAllowed));
+    assert_eq!(err.range(), crate::common::Range::new(5, 16));
+
+    assert_has_error("{ foo/bar: 1 }", "Unexpected token on line 1 column 3");
+    assert_has_error("{ a&b: 1 }", "Unexpected token on line 1 column 3");
+  }
+
+  #[test]
+  fn it_should_report_unexpected_word_before_structural_punctuation() {
+    for (text, expected_range, expected_msg) in [
+      (
+        "[foo]",
+        crate::common::Range::new(1, 4),
+        "Unexpected word on line 1 column 2",
+      ),
+      (
+        r#"{"a": foo}"#,
+        crate::common::Range::new(6, 9),
+        "Unexpected word on line 1 column 7",
+      ),
+      (
+        r#"{"a": foo, "b": 1}"#,
+        crate::common::Range::new(6, 9),
+        "Unexpected word on line 1 column 7",
+      ),
+      (
+        "[café]",
+        crate::common::Range::new(1, 6),
+        "Unexpected word on line 1 column 2",
+      ),
+    ] {
+      let err = parse_to_value(text, &Default::default()).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::UnexpectedWord), "input: {text}");
+      assert_eq!(err.range(), expected_range, "input: {text}");
+      assert_eq!(err.to_string(), expected_msg, "input: {text}");
+    }
+
+    assert_has_strict_error("[1 a]", "Unexpected word on line 1 column 4");
+    assert_has_strict_error(r#"{"a": NaN}"#, "Unexpected word on line 1 column 7");
+    assert_has_error(
+      "{ foo{} }",
+      "Expected colon after the string or word in object property on line 1 column 6",
+    );
+    assert_has_error(
+      "{ foo[] }",
+      "Expected colon after the string or word in object property on line 1 column 6",
+    );
+    assert_has_error(
+      "{foo}",
+      "Expected colon after the string or word in object property on line 1 column 5",
+    );
+  }
 }
