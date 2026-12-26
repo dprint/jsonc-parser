@@ -1646,24 +1646,7 @@ impl CstObject {
   /// non-array property value.
   pub fn array_value_or_set(&self, name: &str) -> CstArray {
     match self.get(name) {
-      Some(prop) => match prop.value() {
-        Some(CstNode::Container(CstContainerNode::Array(node))) => node,
-        Some(node) => {
-          let mut index = node.child_index();
-          node.remove_raw();
-          let container: CstContainerNode = prop.clone().into();
-          let array = CstArray::new_with_tokens();
-          container.raw_insert_child(Some(&mut index), array.clone().into());
-          array
-        }
-        _ => {
-          let mut index = prop.children().len();
-          let container: CstContainerNode = prop.clone().into();
-          let array = CstArray::new_with_tokens();
-          container.raw_insert_child(Some(&mut index), array.clone().into());
-          array
-        }
-      },
+      Some(prop) => prop.array_value_or_set(),
       None => {
         self.append(name, CstInputValue::Array(Vec::new()));
         self.array_value(name).unwrap()
@@ -1706,24 +1689,7 @@ impl CstObject {
   /// non-object property value.
   pub fn object_value_or_set(&self, name: &str) -> CstObject {
     match self.get(name) {
-      Some(prop) => match prop.value() {
-        Some(CstNode::Container(CstContainerNode::Object(node))) => node,
-        Some(node) => {
-          let mut index = node.child_index();
-          node.remove_raw();
-          let container: CstContainerNode = prop.clone().into();
-          let object = CstObject::new_with_tokens();
-          container.raw_insert_child(Some(&mut index), object.clone().into());
-          object
-        }
-        _ => {
-          let mut index = prop.children().len();
-          let container: CstContainerNode = prop.clone().into();
-          let object = CstObject::new_with_tokens();
-          container.raw_insert_child(Some(&mut index), object.clone().into());
-          object
-        }
-      },
+      Some(prop) => prop.object_value_or_set(),
       None => {
         self.append(name, CstInputValue::Object(Vec::new()));
         self.object_value(name).unwrap()
@@ -1904,6 +1870,7 @@ impl CstObjectProp {
       match child {
         CstNode::Leaf(CstLeafNode::StringLit(node)) => return Some(ObjectPropName::String(node.clone())),
         CstNode::Leaf(CstLeafNode::WordLit(node)) => return Some(ObjectPropName::Word(node.clone())),
+        CstNode::Leaf(CstLeafNode::Token(token)) if token.value() == ':' => return None,
         _ => {
           // someone may have manipulated this object such that this is no longer there
         }
@@ -2005,9 +1972,10 @@ impl CstObjectProp {
   pub fn object_value_or_set(&self) -> CstObject {
     match self.value() {
       Some(CstNode::Container(CstContainerNode::Object(node))) => node,
-      _ => {
-        self.set_value(CstInputValue::Object(Vec::new()));
-        self.object_value().unwrap()
+      existing => {
+        let object = CstObject::new_with_tokens();
+        self.replace_value_node(existing, object.clone().into());
+        object
       }
     }
   }
@@ -2017,13 +1985,14 @@ impl CstObjectProp {
     self.value()?.as_array()
   }
 
-  /// Gets the value if it's an object or sets the value as an object.
+  /// Gets the value if it's an array or sets the value as an array.
   pub fn array_value_or_set(&self) -> CstArray {
     match self.value() {
       Some(CstNode::Container(CstContainerNode::Array(node))) => node,
-      _ => {
-        self.set_value(CstInputValue::Array(Vec::new()));
-        self.array_value().unwrap()
+      existing => {
+        let array = CstArray::new_with_tokens();
+        self.replace_value_node(existing, array.clone().into());
+        array
       }
     }
   }
@@ -2064,6 +2033,20 @@ impl CstObjectProp {
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
     self.value()?.to_serde_value()
+  }
+
+  fn replace_value_node(&self, existing: Option<CstNode>, replacement: CstNode) {
+    let container: CstContainerNode = self.clone().into();
+    match existing {
+      Some(node) => {
+        let mut index = node.child_index();
+        node.remove_raw();
+        container.raw_insert_child(Some(&mut index), replacement);
+      }
+      None => {
+        container.raw_append_child(replacement);
+      }
+    }
   }
 }
 
@@ -2253,14 +2236,16 @@ impl CstArray {
   }
 
   /// Converts a CST array to a `serde_json::Value`.
+  ///
+  /// Returns `None` if any element cannot be converted to a value.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    let elements: Vec<serde_json::Value> = self
+    self
       .elements()
       .into_iter()
-      .filter_map(|element| element.to_serde_value())
-      .collect();
-    Some(serde_json::Value::Array(elements))
+      .map(|element| element.to_serde_value())
+      .collect::<Option<Vec<_>>>()
+      .map(serde_json::Value::Array)
   }
 }
 
@@ -3284,8 +3269,15 @@ fn remove_comma_separated(node: CstNode) {
         break;
       }
     }
-  } else if is_in_array_or_obj && let Some(previous_comma) = node.previous_siblings().find(|n| n.is_comma()) {
-    previous_comma.remove();
+  } else if is_in_array_or_obj {
+    for previous in node.previous_siblings() {
+      if previous.is_comma() {
+        previous.remove();
+        break;
+      } else if !previous.is_trivia() {
+        break;
+      }
+    }
   }
 
   // remove up to the newline
@@ -3322,16 +3314,13 @@ fn remove_comma_separated(node: CstNode) {
       }
       CstContainerNode::Object(_) | CstContainerNode::Array(_) => {
         let children = parent.children();
-        if has_surrounding_tokens(&parent, &children)
+        if children.len() > 2
+          && has_surrounding_tokens(&parent, &children)
           && children[1..children.len() - 1]
             .iter()
             .all(|c| c.is_whitespace() || c.is_newline())
         {
-          for c in children {
-            if c.is_whitespace() || c.is_newline() {
-              c.remove();
-            }
-          }
+          parent.raw_set_children(vec![children[0].clone(), children[children.len() - 1].clone()]);
         }
       }
       CstContainerNode::ObjectProp(_) => {}
@@ -3668,50 +3657,47 @@ fn ensure_multiline(container: &CstContainerNode) {
     .map(|r| r.newline_kind())
     .unwrap_or(CstNewlineKind::LineFeed);
 
+  let mut new_children = Vec::with_capacity(children.len() * 2 + 2);
+  let mut iter = children.into_iter();
+  let (Some(open), Some(close)) = (iter.next(), iter.next_back()) else {
+    return;
+  };
+  new_children.push(open);
+
   // insert a newline at the start of every part
-  let children_len = children.len();
-  let mut children = children.into_iter().skip(1).peekable().take(children_len - 2);
-  let mut index = 1;
-  while let Some(child) = children.next() {
+  while let Some(child) = iter.next() {
     if child.is_whitespace() {
-      child.remove();
       continue;
-    } else {
-      // insert a newline
-      container.raw_insert_child(Some(&mut index), CstNewline::new(newline_kind).into());
-      container.raw_insert_child(
-        Some(&mut index),
-        CstWhitespace::new(child_indents.current_indent.clone()).into(),
-      );
+    }
 
-      // current node
-      index += 1;
+    new_children.push(CstNewline::new(newline_kind).into());
+    new_children.push(CstWhitespace::new(child_indents.current_indent.clone()).into());
+    new_children.push(child);
 
-      // consume the next tokens until the next comma
-      let mut trailing_whitespace = Vec::new();
-      for next_child in children.by_ref() {
-        if next_child.is_whitespace() {
-          trailing_whitespace.push(next_child);
-        } else {
-          index += 1 + trailing_whitespace.len();
-          trailing_whitespace.clear();
-          if next_child.token_char() == Some(',') {
-            break;
-          }
+    // consume the next tokens until the next comma
+    let mut trailing_whitespace = Vec::new();
+    for next_child in iter.by_ref() {
+      if next_child.is_whitespace() {
+        trailing_whitespace.push(next_child);
+      } else {
+        new_children.append(&mut trailing_whitespace);
+        let is_comma = next_child.token_char() == Some(',');
+        new_children.push(next_child);
+        if is_comma {
+          break;
         }
-      }
-
-      for trailing_whitespace in trailing_whitespace {
-        trailing_whitespace.remove();
       }
     }
   }
 
   // insert the last newline
-  container.raw_insert_child(Some(&mut index), CstNewline::new(newline_kind).into());
+  new_children.push(CstNewline::new(newline_kind).into());
   if !indents.current_indent.is_empty() {
-    container.raw_insert_child(Some(&mut index), CstWhitespace::new(indents.current_indent).into());
+    new_children.push(CstWhitespace::new(indents.current_indent).into());
   }
+  new_children.push(close);
+
+  container.raw_set_children(new_children);
 }
 
 /// Whether an object or array starts and ends with its opening and closing delimiter tokens.
@@ -6054,6 +6040,271 @@ value3: true
       arr.children().last().unwrap().as_token().unwrap().remove();
       arr.sort_elements().by_key(|el| el.to_string());
       assert_eq!(cst.to_string(), "[2, 1,");
+    }
+  }
+
+  #[test]
+  fn object_prop_name_stops_at_colon() {
+    // string value after colon is not returned as the property name when the key is removed
+    {
+      let cst = build_cst(r#"{"a": "hello"}"#);
+      let obj = cst.object_value().unwrap();
+      let prop = obj.get("a").unwrap();
+      prop.name().unwrap().as_string_lit().unwrap().remove();
+      assert!(prop.name().is_none());
+      assert_eq!(prop.decoded_name(), None);
+      assert!(prop.value().is_none());
+      assert!(obj.get("hello").is_none());
+    }
+    // unquoted word key removed before string value
+    {
+      let cst = build_cst(r#"{a: "hello"}"#);
+      let obj = cst.object_value().unwrap();
+      let prop = obj.get("a").unwrap();
+      prop.name().unwrap().as_word_lit().unwrap().remove();
+      assert!(prop.name().is_none());
+      assert_eq!(prop.decoded_name(), None);
+      assert!(prop.value().is_none());
+    }
+    // word literal after colon is not returned as the property name when the key is removed
+    {
+      let cst = build_cst(r#"{"a": 1}"#);
+      let obj = cst.object_value().unwrap();
+      let prop = obj.get("a").unwrap();
+      prop.value().unwrap().remove();
+      let prop_container: super::CstContainerNode = prop.clone().into();
+      prop_container.raw_append_child(super::CstWordLit::new("word".to_string()).into());
+      prop.name().unwrap().as_string_lit().unwrap().remove();
+      assert!(prop.name().is_none());
+      assert_eq!(prop.decoded_name(), None);
+      assert!(obj.get("word").is_none());
+    }
+  }
+
+  #[test]
+  fn object_prop_value_or_set_after_removing_colon_or_name() {
+    // removing the colon token does not panic in object_value_or_set or array_value_or_set
+    {
+      let cst = build_cst(r#"{"a": 1}"#);
+      let prop = cst.object_value().unwrap().get("a").unwrap();
+      prop
+        .children()
+        .into_iter()
+        .find(|c| c.token_char() == Some(':'))
+        .unwrap()
+        .remove();
+      let nested = prop.object_value_or_set();
+      assert!(nested.parent().and_then(|p| p.as_object_prop()).is_some());
+      assert!(nested.root_node().is_some());
+      nested.append("x", json!(2));
+      assert_eq!(nested.get("x").unwrap().to_string(), r#""x": 2"#);
+      assert_eq!(cst.to_string(), "{\"a\" 1{\n    \"x\": 2\n  }}");
+    }
+    {
+      let cst = build_cst(r#"{"a": 1}"#);
+      let prop = cst.object_value().unwrap().get("a").unwrap();
+      prop
+        .children()
+        .into_iter()
+        .find(|c| c.token_char() == Some(':'))
+        .unwrap()
+        .remove();
+      let nested = prop.array_value_or_set();
+      assert!(nested.parent().and_then(|p| p.as_object_prop()).is_some());
+      assert!(nested.root_node().is_some());
+      nested.append(json!(2));
+      assert_eq!(nested.to_string(), "[2]");
+      assert_eq!(cst.to_string(), r#"{"a" 1[2]}"#);
+    }
+    // removing the property name does not panic in object_value_or_set or array_value_or_set
+    {
+      let cst = build_cst(r#"{"a": "hello"}"#);
+      let prop = cst.object_value().unwrap().get("a").unwrap();
+      prop.name().unwrap().as_string_lit().unwrap().remove();
+      let nested = prop.object_value_or_set();
+      assert!(nested.parent().and_then(|p| p.as_object_prop()).is_some());
+      assert!(nested.root_node().is_some());
+      nested.append("x", json!(2));
+      assert_eq!(nested.get("x").unwrap().to_string(), r#""x": 2"#);
+      assert_eq!(cst.to_string(), "{: \"hello\"{\n    \"x\": 2\n  }}");
+    }
+    {
+      let cst = build_cst(r#"{"a": "hello"}"#);
+      let prop = cst.object_value().unwrap().get("a").unwrap();
+      prop.name().unwrap().as_string_lit().unwrap().remove();
+      let nested = prop.array_value_or_set();
+      assert!(nested.parent().and_then(|p| p.as_object_prop()).is_some());
+      assert!(nested.root_node().is_some());
+      nested.append(json!(2));
+      assert_eq!(nested.to_string(), "[2]");
+      assert_eq!(cst.to_string(), r#"{: "hello"[2]}"#);
+    }
+    // replacing a primitive preserves surrounding trivia and detaches the old value
+    {
+      let cst = build_cst(r#"{"a": /* c */ 1}"#);
+      let prop = cst.object_value().unwrap().get("a").unwrap();
+      let old = prop.value().unwrap();
+      let nested = prop.object_value_or_set();
+      assert!(old.parent().is_none());
+      assert!(nested.parent().and_then(|p| p.as_object_prop()).is_some());
+      assert_eq!(cst.to_string(), r#"{"a": /* c */ {}}"#);
+    }
+    // setting a container when an existing value was removed attaches cleanly
+    {
+      let cst = build_cst(r#"{"a": 1}"#);
+      let prop = cst.object_value().unwrap().get("a").unwrap();
+      prop.value().unwrap().remove();
+      let nested = prop.object_value_or_set();
+      assert!(nested.parent().and_then(|p| p.as_object_prop()).is_some());
+      assert!(prop.object_value().is_some());
+      assert_eq!(cst.to_string(), r#"{"a":{}}"#);
+    }
+    {
+      let cst = build_cst(r#"{"a": 1}"#);
+      let prop = cst.object_value().unwrap().get("a").unwrap();
+      prop.value().unwrap().remove();
+      let nested = prop.array_value_or_set();
+      assert!(nested.parent().and_then(|p| p.as_object_prop()).is_some());
+      assert!(prop.array_value().is_some());
+      assert_eq!(cst.to_string(), r#"{"a":[]}"#);
+    }
+  }
+
+  #[test]
+  fn remove_comma_separated_with_missing_commas() {
+    // missing comma before the removed element leaves earlier commas intact
+    {
+      let cst = build_cst("[1, 2 3]");
+      let arr = cst.array_value().unwrap();
+      arr.elements().into_iter().nth(2).unwrap().remove();
+      assert_eq!(cst.to_string(), "[1, 2]");
+    }
+    {
+      let cst = build_cst(r#"{"a": 1, "b": 2 "c": 3}"#);
+      let obj = cst.object_value().unwrap();
+      obj.get("c").unwrap().remove();
+      assert_eq!(cst.to_string(), r#"{"a": 1, "b": 2}"#);
+    }
+    {
+      let cst = build_cst("[1, /* c */\n 2 /* d */\n 3]");
+      let arr = cst.array_value().unwrap();
+      arr.elements().into_iter().nth(2).unwrap().remove();
+      assert_eq!(cst.to_string(), "[1, /* c */\n 2 /* d */\n]");
+    }
+    // directly preceding commas are removed, including across trivia
+    {
+      let cst = build_cst("[1, 2]");
+      let arr = cst.array_value().unwrap();
+      arr.elements().into_iter().nth(1).unwrap().remove();
+      assert_eq!(cst.to_string(), "[1]");
+    }
+    {
+      let cst = build_cst("[1, /* c */ 2]");
+      let arr = cst.array_value().unwrap();
+      arr.elements().into_iter().nth(1).unwrap().remove();
+      assert_eq!(cst.to_string(), "[1]");
+    }
+    {
+      let cst = build_cst("[1, /* c */\n 2]");
+      let arr = cst.array_value().unwrap();
+      arr.elements().into_iter().nth(1).unwrap().remove();
+      assert_eq!(cst.to_string(), "[1 /* c */\n]");
+    }
+    // clearing many whitespace and newline children when emptying a container
+    {
+      let input = format!("[{}1{}]", "\n  ".repeat(200), "\n  ".repeat(200));
+      let cst = build_cst(&input);
+      let arr = cst.array_value().unwrap();
+      let dropped = arr.children()[1].clone();
+      arr.elements().into_iter().next().unwrap().remove();
+      assert_eq!(cst.to_string(), "[]");
+      assert_eq!(arr.children().len(), 2);
+      assert!(dropped.parent().is_none());
+      assert_eq!(arr.children()[1].child_index(), 1);
+    }
+  }
+
+  #[cfg(feature = "serde_json")]
+  #[test]
+  fn array_to_serde_value_returns_none_for_unconvertible_element() {
+    let cst = build_cst(r#"[1, "ok", 3]"#);
+    let arr = cst.array_value().unwrap();
+    let str_lit = arr.elements()[1].as_string_lit().unwrap();
+    str_lit.set_raw_value("\"unterminated".to_string());
+    assert_eq!(arr.to_serde_value(), None);
+    assert_eq!(cst.to_serde_value(), None);
+
+    str_lit.set_raw_value(r#""fixed""#.to_string());
+    assert_eq!(arr.to_serde_value(), Some(serde_json::json!([1, "fixed", 3])));
+
+    // nested array propagates None
+    let nested_cst = build_cst(r#"[[1, "ok"], 2]"#);
+    let inner_arr = nested_cst.array_value().unwrap().elements()[0].as_array().unwrap();
+    inner_arr.elements()[1]
+      .as_string_lit()
+      .unwrap()
+      .set_raw_value("'bad".to_string());
+    assert_eq!(nested_cst.to_serde_value(), None);
+  }
+
+  #[test]
+  fn ensure_multiline_large_and_edge_cases() {
+    // large minified object
+    {
+      let props: Vec<String> = (0..500).map(|i| format!("\"p{i}\":{i}")).collect();
+      let input = format!("{{{}}}", props.join(","));
+      let cst = build_cst(&input);
+      let obj = cst.object_value().unwrap();
+      obj.ensure_multiline();
+      let expected_body: Vec<String> = (0..500)
+        .map(|i| {
+          if i < 499 {
+            format!("  \"p{i}\":{i},")
+          } else {
+            format!("  \"p{i}\":{i}")
+          }
+        })
+        .collect();
+      assert_eq!(cst.to_string(), format!("{{\n{}\n}}", expected_body.join("\n")));
+      assert_eq!(obj.properties().len(), 500);
+      assert_eq!(
+        obj
+          .get("p499")
+          .unwrap()
+          .previous_property()
+          .unwrap()
+          .decoded_name()
+          .as_deref(),
+        Some("p498")
+      );
+    }
+    // edge cases: trailing comma, missing commas, comments, whitespace before comma, already multiline
+    for (input, expected) in [
+      ("{}", "{\n}"),
+      ("{   }", "{\n}"),
+      ("[  /* c */  ]", "[\n  /* c */\n]"),
+      ("[ 1, 2, ]", "[\n  1,\n  2,\n]"),
+      ("[ 1 2 3 ]", "[\n  1 2 3\n]"),
+      ("[ 1 /* a */ , 2 /* b */ ]", "[\n  1 /* a */ ,\n  2 /* b */\n]"),
+      ("[\n1, 2]", "[\n1, 2]"),
+    ] {
+      let cst = build_cst(input);
+      match cst.value().unwrap() {
+        super::CstNode::Container(super::CstContainerNode::Object(obj)) => obj.ensure_multiline(),
+        super::CstNode::Container(super::CstContainerNode::Array(arr)) => arr.ensure_multiline(),
+        _ => unreachable!(),
+      }
+      assert_eq!(cst.to_string(), expected, "input={input:?}");
+    }
+    // dropped whitespace children are detached from their parent
+    {
+      let cst = build_cst("[ 1, 2 ]");
+      let arr = cst.array_value().unwrap();
+      let dropped = arr.children()[1].clone();
+      assert!(dropped.is_whitespace());
+      arr.ensure_multiline();
+      assert_eq!(cst.to_string(), "[\n  1,\n  2\n]");
+      assert!(dropped.parent().is_none());
     }
   }
 }
