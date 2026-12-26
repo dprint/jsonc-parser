@@ -364,7 +364,11 @@ impl CstNode {
   pub fn leading_comments_same_line(&self) -> impl Iterator<Item = CstComment> {
     self
       .previous_siblings()
-      .take_while(|n| n.is_whitespace() || n.is_comment())
+      .take_while(|n| match n {
+        CstNode::Leaf(CstLeafNode::Whitespace(_)) => true,
+        CstNode::Leaf(CstLeafNode::Comment(comment)) => !comment_has_newline(comment),
+        _ => false,
+      })
       .filter_map(|n| match n {
         CstNode::Leaf(CstLeafNode::Comment(comment)) => Some(comment.clone()),
         _ => None,
@@ -375,24 +379,47 @@ impl CstNode {
   ///
   /// Only returns owned trailing comments on the same line and not if owned by the next node.
   pub fn trailing_comments_same_line(&self) -> impl Iterator<Item = CstComment> {
-    // ensure the trailing comments are owned
-    for sibling in self.next_siblings() {
-      if sibling.is_newline() {
-        break;
-      } else if !sibling.is_comment() && !sibling.is_whitespace() {
-        return Box::new(std::iter::empty()) as Box<dyn Iterator<Item = CstComment>>;
+    let mut comments = Vec::new();
+    let mut siblings = self.next_siblings();
+    while let Some(sibling) = siblings.next() {
+      match sibling {
+        CstNode::Leaf(CstLeafNode::Whitespace(_)) => {}
+        CstNode::Leaf(CstLeafNode::Newline(_)) => break,
+        CstNode::Leaf(CstLeafNode::Comment(comment)) => {
+          if comment_has_newline(&comment) {
+            // earlier single-line comments precede the embedded newline, while this comment is
+            // owned only if nothing non-trivia shares its closing line
+            let mut has_following_non_trivia = false;
+            for rest in siblings {
+              match rest {
+                CstNode::Leaf(CstLeafNode::Whitespace(_)) => {}
+                CstNode::Leaf(CstLeafNode::Newline(_)) => break,
+                CstNode::Leaf(CstLeafNode::Comment(next_comment)) => {
+                  if comment_has_newline(&next_comment) {
+                    break;
+                  }
+                }
+                _ => {
+                  has_following_non_trivia = true;
+                  break;
+                }
+              }
+            }
+            if !has_following_non_trivia {
+              comments.push(comment);
+            }
+            break;
+          }
+          comments.push(comment);
+        }
+        _ => {
+          comments.clear();
+          break;
+        }
       }
     }
 
-    Box::new(
-      self
-        .next_siblings()
-        .take_while(|n| n.is_whitespace() || n.is_comment())
-        .filter_map(|n| match n {
-          CstNode::Leaf(CstLeafNode::Comment(comment)) => Some(comment.clone()),
-          _ => None,
-        }),
-    )
+    comments.into_iter()
   }
 
   /// If this node is a newline.
@@ -2462,15 +2489,36 @@ impl CstComment {
   /// Removes the node from the JSON.
   pub fn remove(self) {
     if self.is_line_comment() {
+      let is_in_root = matches!(self.parent(), Some(CstContainerNode::Root(_)));
+      let mut found_prev_newline = false;
+      let mut had_prev_non_whitespace = false;
+
       for node in self.previous_siblings() {
-        if node.is_whitespace() {
-          node.remove_raw();
+        if let CstNode::Leaf(CstLeafNode::Whitespace(ws)) = &node {
+          if is_in_root && ws.child_index() == 0 && ws.value().starts_with('\u{FEFF}') {
+            if ws.value().len() > '\u{FEFF}'.len_utf8() {
+              ws.set_value("\u{FEFF}".to_string());
+            }
+          } else {
+            node.remove_raw();
+          }
         } else {
           if node.is_newline() {
+            found_prev_newline = true;
             node.remove_raw();
+          } else {
+            had_prev_non_whitespace = true;
           }
           break;
         }
+      }
+
+      if !found_prev_newline
+        && !had_prev_non_whitespace
+        && let Some(next) = self.next_sibling()
+        && next.is_newline()
+      {
+        next.remove_raw();
       }
     }
 
@@ -3329,46 +3377,82 @@ fn is_line_comment(node: &CstNode) -> bool {
   matches!(node, CstNode::Leaf(CstLeafNode::Comment(comment)) if comment.is_line_comment())
 }
 
+fn comment_has_newline(comment: &CstComment) -> bool {
+  comment.0.borrow().value.contains(['\n', '\r'])
+}
+
 fn remove_comma_separated(node: CstNode) {
-  fn check_next_node_same_line(trailing_comma: &CstToken) -> bool {
-    for sibling in trailing_comma.next_siblings() {
-      match sibling {
-        CstNode::Container(_) => return true,
-        CstNode::Leaf(n) => match n {
-          CstLeafNode::BooleanLit(_)
-          | CstLeafNode::NullKeyword(_)
-          | CstLeafNode::NumberLit(_)
-          | CstLeafNode::StringLit(_)
-          | CstLeafNode::WordLit(_)
-          | CstLeafNode::Token(_) => return true,
-          CstLeafNode::Whitespace(_) | CstLeafNode::Comment(_) => {
-            // keep going
-          }
-          CstLeafNode::Newline(_) => return false,
-        },
+  fn first_non_trivia_same_line(start: &CstNode) -> Option<CstNode> {
+    for sibling in start.next_siblings() {
+      if sibling.is_newline() {
+        return None;
+      } else if !sibling.is_trivia() {
+        return Some(sibling);
       }
     }
 
-    true
+    None
   }
 
   let parent = node.parent();
   let trailing_comma = node.trailing_comma();
-  let is_in_array_or_obj = parent
+  let closing_token = parent
     .as_ref()
-    .map(|p| matches!(p, CstContainerNode::Array(_) | CstContainerNode::Object(_)))
-    .unwrap_or(false);
-  let remove_up_to_next_line = trailing_comma
+    .and_then(container_delimiter_tokens)
+    .map(|(_, close)| close);
+  let is_in_array_or_obj = closing_token.is_some();
+  let has_next_element = is_in_array_or_obj
+    && node
+      .next_siblings()
+      .find(|n| !n.is_trivia() && !n.is_comma())
+      .is_some_and(|n| n.token_char() != closing_token);
+  let comma_on_same_line = trailing_comma.is_none()
+    || !node
+      .next_siblings()
+      .take_while(|n| !n.is_comma())
+      .any(|n| n.is_newline());
+  let after_node = trailing_comma
     .as_ref()
-    .map(|c| !check_next_node_same_line(c))
-    .unwrap_or(true);
+    .map(|c| CstNode::from(c.clone()))
+    .unwrap_or_else(|| node.clone());
+  let next_same_line = first_non_trivia_same_line(&after_node);
+  let next_same_line_is_close =
+    is_in_array_or_obj && next_same_line.as_ref().is_some_and(|n| n.token_char() == closing_token);
+  let next_same_line_is_element = next_same_line.is_some() && !next_same_line_is_close;
 
+  let mut prev_trivia = Vec::new();
+  let mut prev_boundary = None;
   for previous in node.previous_siblings() {
-    if previous.is_trivia() && !previous.is_newline() {
-      previous.remove_raw();
+    if previous.is_trivia()
+      && !previous.is_newline()
+      && !matches!(&previous, CstNode::Leaf(CstLeafNode::Comment(c)) if comment_has_newline(c))
+    {
+      prev_trivia.push(previous);
     } else {
+      prev_boundary = Some(previous);
       break;
     }
+  }
+  let starts_own_line = match &prev_boundary {
+    Some(boundary) => boundary.is_newline(),
+    None => matches!(parent, Some(CstContainerNode::Root(_))),
+  };
+  let preserve_leading_indent = starts_own_line && comma_on_same_line && next_same_line_is_element;
+
+  let keep_separator_before_node = is_in_array_or_obj
+    && !preserve_leading_indent
+    && prev_boundary.as_ref().is_some_and(|n| !n.is_trivia() && !n.is_token())
+    && after_node
+      .next_sibling()
+      .is_some_and(|n| !n.is_trivia() && !n.is_token());
+
+  if preserve_leading_indent || keep_separator_before_node {
+    while prev_trivia.last().is_some_and(|n| n.is_whitespace()) {
+      prev_trivia.pop();
+    }
+  }
+  for previous in prev_trivia {
+    previous.remove_raw();
   }
 
   let mut found_newline = false;
@@ -3386,7 +3470,7 @@ fn remove_comma_separated(node: CstNode) {
         break;
       }
     }
-  } else if is_in_array_or_obj {
+  } else if is_in_array_or_obj && !has_next_element {
     for previous in node.previous_siblings() {
       if previous.is_comma() {
         previous.remove();
@@ -3397,20 +3481,23 @@ fn remove_comma_separated(node: CstNode) {
     }
   }
 
-  // remove up to the newline
-  if remove_up_to_next_line && !found_newline {
+  if preserve_leading_indent {
+    while let Some(next) = node.next_sibling()
+      && next.is_whitespace()
+    {
+      next.remove_raw();
+    }
+  } else if !found_newline && !next_same_line_is_element {
+    // remove owned trailing trivia on the line, and the newline only when the node started its own line
     let mut next_siblings = node.next_siblings().peekable();
     while let Some(sibling) = next_siblings.next() {
       if sibling.is_trivia() {
         if sibling.is_newline() {
-          sibling.remove_raw();
+          if starts_own_line {
+            sibling.remove_raw();
+          }
           break;
-        } else if sibling.is_whitespace()
-          && next_siblings
-            .peek()
-            .map(|n| !n.is_whitespace() && !n.is_newline() && !n.is_comment())
-            .unwrap_or(false)
-        {
+        } else if sibling.is_whitespace() && next_siblings.peek().is_some_and(|n| !n.is_trivia()) {
           break;
         }
         sibling.remove_raw();
@@ -3418,6 +3505,16 @@ fn remove_comma_separated(node: CstNode) {
         break;
       }
     }
+  }
+
+  // prevent adjacent comma-less elements or properties from fusing into one token
+  if is_in_array_or_obj
+    && node.previous_sibling().is_some_and(|n| !n.is_trivia() && !n.is_token())
+    && node.next_sibling().is_some_and(|n| !n.is_trivia() && !n.is_token())
+    && let Some(parent) = &parent
+  {
+    let mut index = node.child_index();
+    parent.raw_insert_child(Some(&mut index), CstWhitespace::new(" ".to_string()).into());
   }
 
   node.remove_raw();
@@ -3561,6 +3658,18 @@ fn insert_or_append_to_container(
     false
   }
 
+  fn trailing_owned_comment_end(anchor: &CstNode) -> usize {
+    let mut current = anchor.clone();
+    while let Some(last) = current.trailing_comments_same_line().last() {
+      let multiline = comment_has_newline(&last);
+      current = last.into();
+      if !multiline {
+        break;
+      }
+    }
+    current.child_index() + 1
+  }
+
   trim_inner_start_and_end_blanklines(container);
 
   let children = container.children();
@@ -3592,12 +3701,7 @@ fn insert_or_append_to_container(
     }
 
     let trailing_comma: CstNode = previous_node.trailing_comma().unwrap().into();
-    insert_index = trailing_comma
-      .trailing_comments_same_line()
-      .last()
-      .map(|t| t.child_index())
-      .unwrap_or_else(|| trailing_comma.child_index())
-      + 1;
+    insert_index = trailing_owned_comment_end(&trailing_comma);
     if force_multiline {
       container.raw_insert_children(
         Some(&mut insert_index),
@@ -3637,12 +3741,7 @@ fn insert_or_append_to_container(
           .unwrap_or(children.len())
       }
     } else if delimiters.is_some_and(|(open, _)| children.first().and_then(|c| c.token_char()) == Some(open)) {
-      children[0]
-        .trailing_comments_same_line()
-        .last()
-        .map(|t| t.child_index())
-        .unwrap_or_else(|| children[0].child_index())
-        + 1
+      trailing_owned_comment_end(&children[0])
     } else {
       0
     };
@@ -7129,6 +7228,178 @@ value3: true
   }
 
   #[test]
+  fn remove_comma_separated_non_last_missing_commas() {
+    for (input, index, expected, expected_len) in [
+      ("[1, [2]3]", 1, "[1,3]", 2),
+      (r#"[true, "x"false]"#, 1, "[true,false]", 2),
+      ("[1, 2 3]", 1, "[1, 3]", 2),
+      ("[1 [2]3]", 1, "[1 3]", 2),
+      (r#"[true "x"false]"#, 1, "[true false]", 2),
+      ("[1[2]3]", 1, "[1 3]", 2),
+      (r#"[true"x"false]"#, 1, "[true false]", 2),
+      ("[1 /* c */ [2]3]", 1, "[1 3]", 2),
+      ("[1/* c */[2]3]", 1, "[1 3]", 2),
+      ("[1 2,3]", 1, "[1 3]", 2),
+      ("[1 2 3]", 1, "[1 3]", 2),
+      ("[\n  1,\n  2\n  3\n]", 1, "[\n  1,\n  3\n]", 2),
+      ("[\n  1\n  2\n  3\n]", 1, "[\n  1\n  3\n]", 2),
+      ("[1, 2 /* a */ 3]", 1, "[1, /* a */ 3]", 2),
+    ] {
+      let cst = build_cst(input);
+      cst.array_value().unwrap().elements()[index].clone().remove();
+      let output = cst.to_string();
+      assert_eq!(output, expected, "input={input:?}");
+      let reparsed = build_cst(&output);
+      assert_eq!(
+        reparsed.array_value().unwrap().elements().len(),
+        expected_len,
+        "output={output:?}"
+      );
+    }
+
+    for (input, prop, expected) in [
+      (r#"{"a": true, "b": "x"c: 2}"#, "b", r#"{"a": true,c: 2}"#),
+      (r#"{"a": true"b": "x"c: 2}"#, "b", r#"{"a": true c: 2}"#),
+    ] {
+      let cst = build_cst(input);
+      cst.object_value().unwrap().get(prop).unwrap().remove();
+      let output = cst.to_string();
+      assert_eq!(output, expected, "input={input:?}");
+      let reparsed = build_cst(&output);
+      let obj = reparsed.object_value().unwrap();
+      assert_eq!(obj.properties().len(), 2, "output={output:?}");
+      assert!(obj.get("a").is_some());
+      assert!(obj.get("c").is_some());
+    }
+  }
+
+  #[test]
+  fn remove_comma_separated_shared_line_preserves_newlines_and_indent() {
+    // removing a property sharing a line with a preceding sibling or opening brace preserves the line break
+    for (input, prop, expected) in [
+      (
+        "{\n  \"a\": 1, \"b\": 2,\n  \"c\": 3\n}",
+        "b",
+        "{\n  \"a\": 1,\n  \"c\": 3\n}",
+      ),
+      ("{ \"a\": 1,\n  \"b\": 2\n}", "a", "{\n  \"b\": 2\n}"),
+      (
+        "{\n  \"a\": 1, \"b\": 2, // about b\n  \"c\": 3\n}",
+        "b",
+        "{\n  \"a\": 1,\n  \"c\": 3\n}",
+      ),
+      ("{\n  \"a\": 1, \"b\": 2 // about b\n}", "b", "{\n  \"a\": 1\n}"),
+      ("{\n  \"a\": 1\n}", "a", "{}"),
+      (
+        "{\n    \"a\": 1, \"b\": 2,\n    \"c\": 3\n}",
+        "a",
+        "{\n    \"b\": 2,\n    \"c\": 3\n}",
+      ),
+    ] {
+      let cst = build_cst(input);
+      cst.object_value().unwrap().get(prop).unwrap().remove();
+      assert_eq!(cst.to_string(), expected, "input={input:?}");
+    }
+
+    // nested object property sharing a line with a preceding property
+    {
+      let cst = build_cst("{\n  \"nested\": {\n    \"a\": 1, \"b\": 2\n  }\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .object_value("nested")
+        .unwrap()
+        .get("b")
+        .unwrap()
+        .remove();
+      assert_eq!(cst.to_string(), "{\n  \"nested\": {\n    \"a\": 1\n  }\n}");
+    }
+
+    // array elements sharing a line preserve newlines and leading line indentation
+    for (input, index, expected) in [
+      ("[\n  1, 2,\n  // about 3\n  3\n]", 1, "[\n  1,\n  // about 3\n  3\n]"),
+      ("[1,\n  2\n]", 0, "[\n  2\n]"),
+      ("[\n  1, 2, /* c */\n]", 1, "[\n  1,\n]"),
+      ("[ 1, 2 /* test */ ]", 1, "[ 1 ]"),
+      ("[\n    1, 2,\n    3\n]", 0, "[\n    2,\n    3\n]"),
+      ("[\n    /* c */ 1, 2,\n    3\n]", 0, "[\n    2,\n    3\n]"),
+      ("[\n    1, /* c */ 2,\n    3\n]", 0, "[\n    /* c */ 2,\n    3\n]"),
+      ("[\n1, 2,\n3\n]", 0, "[\n2,\n3\n]"),
+      ("[\n    1 2\n    3\n]", 0, "[\n    2\n    3\n]"),
+      ("[\n    [1]2,\n    3\n]", 0, "[\n    2,\n    3\n]"),
+    ] {
+      let cst = build_cst(input);
+      cst.array_value().unwrap().elements()[index].clone().remove();
+      assert_eq!(cst.to_string(), expected, "input={input:?}");
+    }
+  }
+
+  #[test]
+  fn remove_line_comment_first_line_and_bom() {
+    for (input, expected) in [
+      ("// header\n{\n  \"a\": 1\n}", "{\n  \"a\": 1\n}"),
+      ("  // header\n{\n  \"a\": 1\n}", "{\n  \"a\": 1\n}"),
+      ("// header\r\n{}", "{}"),
+      ("// header\r{}", "{}"),
+      ("\u{FEFF}// header\n{}", "\u{FEFF}{}"),
+      ("\u{FEFF}  // header\n{}", "\u{FEFF}{}"),
+      ("\u{FEFF}// header\r\n{}", "\u{FEFF}{}"),
+      ("\u{FEFF}// header", "\u{FEFF}"),
+      ("{} // trailing\n", "{}\n"),
+      ("\u{FEFF}\n// header\n{}", "\u{FEFF}\n{}"),
+      ("// header\n\n{}", "\n{}"),
+    ] {
+      let cst = build_cst(input);
+      cst
+        .children()
+        .into_iter()
+        .filter_map(|c| c.as_comment())
+        .next()
+        .unwrap()
+        .remove();
+      assert_eq!(cst.to_string(), expected, "input={input:?}");
+    }
+
+    // removing a line comment after a block comment on a BOM-prefixed first line keeps both BOM and newline
+    {
+      let cst = build_cst("\u{FEFF}/* block */ // line\n{}");
+      cst
+        .children()
+        .into_iter()
+        .filter_map(|c| c.as_comment())
+        .nth(1)
+        .unwrap()
+        .remove();
+      assert_eq!(cst.to_string(), "\u{FEFF}/* block */\n{}");
+    }
+
+    // removing sequential line comments after a BOM preserves the BOM
+    {
+      let cst = build_cst("\u{FEFF}// c1\n// c2\n{}");
+      let comments: Vec<_> = cst.children().into_iter().filter_map(|c| c.as_comment()).collect();
+      comments[0].clone().remove();
+      assert_eq!(cst.to_string(), "\u{FEFF}// c2\n{}");
+      comments[1].clone().remove();
+      assert_eq!(cst.to_string(), "\u{FEFF}{}");
+    }
+
+    // line comment on the opening brace line keeps the newline
+    {
+      let cst = build_cst("{ // comment\n  \"a\": 1\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .children()
+        .into_iter()
+        .filter_map(|c| c.as_comment())
+        .next()
+        .unwrap()
+        .remove();
+      assert_eq!(cst.to_string(), "{\n  \"a\": 1\n}");
+    }
+  }
+
+  #[test]
   fn insert_at_zero_preserves_opening_line_comments() {
     // object with line or block comment on opening brace line
     {
@@ -7330,6 +7601,156 @@ value3: true
         .unwrap()
         .replace_with(json!({ "y": 3 }));
       assert_eq!(cst.to_string(), "[\n  {\n    \"y\": 3,\n  },\n]");
+    }
+  }
+
+  #[test]
+  fn same_line_comments_with_multiline_block_comments() {
+    // leading_comments_same_line stops at multiline block comments
+    for (input, expected) in [
+      ("{\n  /* prev */ /* a\nb */ \"x\": 1\n}", vec![]),
+      ("{\n  /* prev */ /* a\nb */ /* c */ \"x\": 1\n}", vec!["/* c */"]),
+      ("{\n  /* a\rb */ \"x\": 1\n}", vec![]),
+      ("{\n  /* c1 */ /* c2 */ \"x\": 1\n}", vec!["/* c2 */", "/* c1 */"]),
+    ] {
+      let cst = build_cst(input);
+      let prop: super::CstNode = cst.object_value().unwrap().get("x").unwrap().into();
+      let comments: Vec<String> = prop.leading_comments_same_line().map(|c| c.raw_value()).collect();
+      assert_eq!(comments, expected, "input={input:?}");
+    }
+
+    // trailing_comments_same_line handles multiline block comments and closing-line ownership
+    for (input, expected) in [
+      ("{\n  \"a\": 1, /* line1\n  line2 */\n}", vec!["/* line1\n  line2 */"]),
+      (
+        "{\n  \"a\": 1, /* about a */ /*\n  about b */ \"b\": 2\n}",
+        vec!["/* about a */"],
+      ),
+      (
+        "{\n  \"a\": 1, /* line1\n  line2 */ /* line2_c */\n}",
+        vec!["/* line1\n  line2 */"],
+      ),
+      ("{\n  \"a\": 1, /* single */ \"b\": 2\n}", vec![]),
+      ("{\n  \"a\": 1, /* line1\n  line2 */ \"b\": 2\n}", vec![]),
+      ("{\n  \"a\": 1, /* line1\r  line2 */\r}", vec!["/* line1\r  line2 */"]),
+      (
+        "{\n  \"a\": 1, /* line1\n  line2 */ /* line2\n  line3 */ \"b\": 2\n}",
+        vec!["/* line1\n  line2 */"],
+      ),
+      (
+        "{\n  \"a\": 1, /* a1 */ /* line1\n  line2 */ /* line2_c */ \"b\": 2\n}",
+        vec!["/* a1 */"],
+      ),
+    ] {
+      let cst = build_cst(input);
+      let comma: super::CstNode = cst
+        .object_value()
+        .unwrap()
+        .get("a")
+        .unwrap()
+        .trailing_comma()
+        .unwrap()
+        .into();
+      let comments: Vec<String> = comma.trailing_comments_same_line().map(|c| c.raw_value()).collect();
+      assert_eq!(comments, expected, "input={input:?}");
+    }
+
+    // appending after a property with an owned multiline trailing comment keeps it attached
+    {
+      let cst = build_cst("{\n  \"a\": 1, /* line1\n  line2 */\n}");
+      cst.object_value().unwrap().append("b", json!(2));
+      assert_eq!(cst.to_string(), "{\n  \"a\": 1, /* line1\n  line2 */\n  \"b\": 2,\n}");
+    }
+
+    // inserting between a single-line trailing comment and a multiline leading comment preserves ownership
+    {
+      let cst = build_cst("{\n  \"a\": 1, /* about a */ /*\n  about b */ \"b\": 2\n}");
+      cst.object_value().unwrap().insert(1, "mid", json!(3));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1, /* about a */\n  \"mid\": 3,\n  /*\n  about b */ \"b\": 2\n}"
+      );
+    }
+
+    // owned multiline trailing comments followed by closing-line comments stay attached on append/insert
+    {
+      let cst = build_cst("{\n  \"a\": 1, /* line1\n  line2 */ // about a\n}");
+      cst.object_value().unwrap().append("b", json!(2));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1, /* line1\n  line2 */ // about a\n  \"b\": 2,\n}"
+      );
+    }
+    {
+      let cst = build_cst("{\n  \"a\": 1, /* line1\n  line2 */ /* line2_c */\n}");
+      cst.object_value().unwrap().append("b", json!(2));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1, /* line1\n  line2 */ /* line2_c */\n  \"b\": 2,\n}"
+      );
+    }
+    {
+      let cst = build_cst("{\n  \"a\": 1, /* line1\n  line2 */ // about a\n  \"b\": 2\n}");
+      cst.object_value().unwrap().insert(1, "mid", json!(3));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1, /* line1\n  line2 */ // about a\n  \"mid\": 3,\n  \"b\": 2\n}"
+      );
+    }
+    {
+      let cst = build_cst("{ /* line1\n  line2 */ // header\n  \"a\": 1\n}");
+      cst.object_value().unwrap().insert(0, "z", json!(0));
+      assert_eq!(
+        cst.to_string(),
+        "{ /* line1\n  line2 */ // header\n  \"z\": 0,\n  \"a\": 1\n}"
+      );
+    }
+    {
+      let cst = build_cst("{\n  \"a\": 1, /* line1\n  line2 */ /* line2b\n  line3 */\n}");
+      cst.object_value().unwrap().append("b", json!(2));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1, /* line1\n  line2 */ /* line2b\n  line3 */\n  \"b\": 2,\n}"
+      );
+    }
+    {
+      let cst = build_cst("{\n  \"a\": 1, /* line1\n  line2 */ /* line2\n  line3 */ \"b\": 2\n}");
+      cst.object_value().unwrap().insert(1, "mid", json!(3));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1, /* line1\n  line2 */\n  \"mid\": 3,\n  /* line2\n  line3 */ \"b\": 2\n}"
+      );
+    }
+
+    // removing an element after a multiline block comment does not delete the preceding sibling's owned comment
+    {
+      let cst = build_cst("{\n  \"a\": 1, /* about a */ /*\n  about b */ \"b\": 2\n}");
+      cst.object_value().unwrap().get("b").unwrap().remove();
+      assert_eq!(cst.to_string(), "{\n  \"a\": 1 /* about a */ /*\n  about b */\n}");
+    }
+    {
+      let cst = build_cst("{\n  \"a\": 1, /* line1\n  line2 */ /* line2\n  line3 */ \"b\": 2\n}");
+      cst.object_value().unwrap().get("b").unwrap().remove();
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1 /* line1\n  line2 */ /* line2\n  line3 */\n}"
+      );
+    }
+
+    // removing a line-1 root value before a trailing comment removes the value's trailing newline
+    {
+      let cst = build_cst("{}\n// footer\n");
+      cst.value().unwrap().remove();
+      assert_eq!(cst.to_string(), "// footer\n");
+    }
+
+    // removing a non-last missing-comma element when the closing delimiter is missing keeps the comma
+    {
+      let cst = build_cst("[1, 2 3]");
+      let arr = cst.array_value().unwrap();
+      arr.children().last().unwrap().as_token().unwrap().remove();
+      arr.elements()[1].clone().remove();
+      assert_eq!(cst.to_string(), "[1, 3");
     }
   }
 }
