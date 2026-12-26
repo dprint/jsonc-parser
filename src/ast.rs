@@ -57,6 +57,9 @@ impl<'a> Value<'a> {
   }
 }
 
+/// Converts an AST [`Value`] into a `serde_json::Value`.
+///
+/// Requires the `serde_json` feature.
 #[cfg(feature = "serde_json")]
 impl<'a> From<Value<'a>> for serde_json::Value {
   fn from(value: Value<'a>) -> Self {

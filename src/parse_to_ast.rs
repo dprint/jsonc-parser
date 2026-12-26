@@ -92,15 +92,16 @@ impl Default for ParseOptions {
 pub struct ParseResult<'a> {
   /// Collection of comments in the text.
   ///
-  /// Provide `comments: true` to the `ParseOptions` for this to have a value.
+  /// Provide `comments: CommentCollectionStrategy::Separate` in [`CollectOptions`] for this to have a value.
   ///
   /// Remarks: The key is the start and end position of the tokens.
   pub comments: Option<CommentMap<'a>>,
   /// The JSON value the text contained.
   pub value: Option<Value<'a>>,
-  /// Collection of tokens (excluding any comments).
+  /// Collection of tokens in the text.
   ///
-  /// Provide `tokens: true` to the `ParseOptions` for this to have a value.
+  /// Provide `tokens: true` in [`CollectOptions`] for this to have a value.
+  /// Comments are also included when `comments: CommentCollectionStrategy::AsTokens` is set.
   pub tokens: Option<Vec<TokenAndRange<'a>>>,
 }
 
