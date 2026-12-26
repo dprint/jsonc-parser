@@ -1,56 +1,9 @@
-#[cfg(not(feature = "preserve_order"))]
 use std::borrow::Borrow;
+use std::fmt;
 use std::hash::Hash;
-
-// the concrete backing map, selected by the enabled cargo features
-#[cfg(all(not(feature = "preserve_order"), not(feature = "fast_hash")))]
-type MapInner<K, V> = std::collections::HashMap<K, V>;
-#[cfg(all(not(feature = "preserve_order"), feature = "fast_hash"))]
-type MapInner<K, V> = std::collections::HashMap<K, V, rustc_hash::FxBuildHasher>;
-#[cfg(all(feature = "preserve_order", not(feature = "fast_hash")))]
-type MapInner<K, V> = indexmap::IndexMap<K, V>;
-#[cfg(all(feature = "preserve_order", feature = "fast_hash"))]
-type MapInner<K, V> = indexmap::IndexMap<K, V, rustc_hash::FxBuildHasher>;
-
-// backend-specific iterator and entry types, re-exported so the return types of
-// `Map`'s methods can be named
-#[cfg(not(feature = "preserve_order"))]
-pub use std::collections::hash_map::Entry;
-#[cfg(not(feature = "preserve_order"))]
-pub use std::collections::hash_map::IntoIter;
-#[cfg(not(feature = "preserve_order"))]
-pub use std::collections::hash_map::IntoKeys;
-#[cfg(not(feature = "preserve_order"))]
-pub use std::collections::hash_map::IntoValues;
-#[cfg(not(feature = "preserve_order"))]
-pub use std::collections::hash_map::Iter;
-#[cfg(not(feature = "preserve_order"))]
-pub use std::collections::hash_map::IterMut;
-#[cfg(not(feature = "preserve_order"))]
-pub use std::collections::hash_map::Keys;
-#[cfg(not(feature = "preserve_order"))]
-pub use std::collections::hash_map::Values;
-#[cfg(not(feature = "preserve_order"))]
-pub use std::collections::hash_map::ValuesMut;
-
-#[cfg(feature = "preserve_order")]
-pub use indexmap::map::Entry;
-#[cfg(feature = "preserve_order")]
-pub use indexmap::map::IntoIter;
-#[cfg(feature = "preserve_order")]
-pub use indexmap::map::IntoKeys;
-#[cfg(feature = "preserve_order")]
-pub use indexmap::map::IntoValues;
-#[cfg(feature = "preserve_order")]
-pub use indexmap::map::Iter;
-#[cfg(feature = "preserve_order")]
-pub use indexmap::map::IterMut;
-#[cfg(feature = "preserve_order")]
-pub use indexmap::map::Keys;
-#[cfg(feature = "preserve_order")]
-pub use indexmap::map::Values;
-#[cfg(feature = "preserve_order")]
-pub use indexmap::map::ValuesMut;
+use std::iter::FusedIterator;
+use std::marker::PhantomData;
+use std::ops::Index;
 
 /// The map used to store the properties of a [`JsonObject`](crate::JsonObject).
 ///
@@ -93,37 +46,37 @@ impl<K, V> Map<K, V> {
 
   /// Iterates over the entries.
   pub fn iter(&self) -> Iter<'_, K, V> {
-    self.0.iter()
+    Iter(self.0.iter())
   }
 
   /// Iterates over the entries with mutable references to the values.
   pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
-    self.0.iter_mut()
+    IterMut(self.0.iter_mut(), PhantomData)
   }
 
   /// Iterates over the keys.
   pub fn keys(&self) -> Keys<'_, K, V> {
-    self.0.keys()
+    Keys(self.0.keys())
   }
 
   /// Iterates over the values.
   pub fn values(&self) -> Values<'_, K, V> {
-    self.0.values()
+    Values(self.0.values())
   }
 
   /// Iterates over mutable references to the values.
   pub fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
-    self.0.values_mut()
+    ValuesMut(self.0.values_mut(), PhantomData)
   }
 
   /// Consumes the map, iterating over its keys.
   pub fn into_keys(self) -> IntoKeys<K, V> {
-    self.0.into_keys()
+    IntoKeys(self.0.into_keys())
   }
 
   /// Consumes the map, iterating over its values.
   pub fn into_values(self) -> IntoValues<K, V> {
-    self.0.into_values()
+    IntoValues(self.0.into_values())
   }
 }
 
@@ -135,7 +88,20 @@ impl<K: Hash + Eq, V> Map<K, V> {
 
   /// Gets the entry for the given key for in-place manipulation.
   pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
-    self.0.entry(key)
+    #[cfg(feature = "preserve_order")]
+    {
+      match self.0.entry(key) {
+        indexmap::map::Entry::Occupied(entry) => Entry::Occupied(OccupiedEntry(entry)),
+        indexmap::map::Entry::Vacant(entry) => Entry::Vacant(VacantEntry(entry)),
+      }
+    }
+    #[cfg(not(feature = "preserve_order"))]
+    {
+      match self.0.entry(key) {
+        std::collections::hash_map::Entry::Occupied(entry) => Entry::Occupied(OccupiedEntry(entry)),
+        std::collections::hash_map::Entry::Vacant(entry) => Entry::Vacant(VacantEntry(entry)),
+      }
+    }
   }
 
   /// Reserves capacity for at least `additional` more entries.
@@ -147,10 +113,7 @@ impl<K: Hash + Eq, V> Map<K, V> {
   pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, f: F) {
     self.0.retain(f);
   }
-}
 
-#[cfg(not(feature = "preserve_order"))]
-impl<K: Hash + Eq, V> Map<K, V> {
   /// Gets a reference to the value for the given key.
   pub fn get<Q>(&self, key: &Q) -> Option<&V>
   where
@@ -188,74 +151,41 @@ impl<K: Hash + Eq, V> Map<K, V> {
   }
 
   /// Removes and returns the value for the given key.
+  ///
+  /// Preserves the order of the remaining entries when the `preserve_order`
+  /// feature is enabled.
   pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
   where
     K: Borrow<Q>,
     Q: Hash + Eq + ?Sized,
   {
-    self.0.remove(key)
+    #[cfg(feature = "preserve_order")]
+    {
+      self.0.shift_remove(key)
+    }
+    #[cfg(not(feature = "preserve_order"))]
+    {
+      self.0.remove(key)
+    }
   }
 
   /// Removes and returns the entry for the given key.
+  ///
+  /// Preserves the order of the remaining entries when the `preserve_order`
+  /// feature is enabled.
   pub fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
   where
     K: Borrow<Q>,
     Q: Hash + Eq + ?Sized,
   {
-    self.0.remove_entry(key)
-  }
-}
-
-#[cfg(feature = "preserve_order")]
-impl<K: Hash + Eq, V> Map<K, V> {
-  /// Gets a reference to the value for the given key.
-  pub fn get<Q>(&self, key: &Q) -> Option<&V>
-  where
-    Q: Hash + indexmap::Equivalent<K> + ?Sized,
-  {
-    self.0.get(key)
-  }
-
-  /// Gets a mutable reference to the value for the given key.
-  pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
-  where
-    Q: Hash + indexmap::Equivalent<K> + ?Sized,
-  {
-    self.0.get_mut(key)
-  }
-
-  /// Gets the key and value for the given key.
-  pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
-  where
-    Q: Hash + indexmap::Equivalent<K> + ?Sized,
-  {
-    self.0.get_key_value(key)
-  }
-
-  /// Gets if the map contains the given key.
-  pub fn contains_key<Q>(&self, key: &Q) -> bool
-  where
-    Q: Hash + indexmap::Equivalent<K> + ?Sized,
-  {
-    self.0.contains_key(key)
-  }
-
-  /// Removes and returns the value for the given key, preserving the order of
-  /// the remaining entries.
-  pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
-  where
-    Q: Hash + indexmap::Equivalent<K> + ?Sized,
-  {
-    self.0.shift_remove(key)
-  }
-
-  /// Removes and returns the entry for the given key, preserving the order of
-  /// the remaining entries.
-  pub fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
-  where
-    Q: Hash + indexmap::Equivalent<K> + ?Sized,
-  {
-    self.0.shift_remove_entry(key)
+    #[cfg(feature = "preserve_order")]
+    {
+      self.0.shift_remove_entry(key)
+    }
+    #[cfg(not(feature = "preserve_order"))]
+    {
+      self.0.remove_entry(key)
+    }
   }
 }
 
@@ -271,8 +201,8 @@ impl<K: Clone, V: Clone> Clone for Map<K, V> {
   }
 }
 
-impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for Map<K, V> {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Map<K, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     self.0.fmt(f)
   }
 }
@@ -297,17 +227,9 @@ impl<K: Hash + Eq, V> Extend<(K, V)> for Map<K, V> {
   }
 }
 
-#[cfg(not(feature = "preserve_order"))]
-impl<K: Hash + Eq + Borrow<Q>, Q: Hash + Eq + ?Sized, V> std::ops::Index<&Q> for Map<K, V> {
+impl<K: Hash + Eq + Borrow<Q>, Q: Hash + Eq + ?Sized, V> Index<&Q> for Map<K, V> {
   type Output = V;
-  fn index(&self, key: &Q) -> &V {
-    &self.0[key]
-  }
-}
 
-#[cfg(feature = "preserve_order")]
-impl<K: Hash + Eq, Q: Hash + indexmap::Equivalent<K> + ?Sized, V> std::ops::Index<&Q> for Map<K, V> {
-  type Output = V;
   fn index(&self, key: &Q) -> &V {
     &self.0[key]
   }
@@ -318,7 +240,7 @@ impl<K, V> IntoIterator for Map<K, V> {
   type IntoIter = IntoIter<K, V>;
 
   fn into_iter(self) -> Self::IntoIter {
-    self.0.into_iter()
+    IntoIter(self.0.into_iter())
   }
 }
 
@@ -327,7 +249,7 @@ impl<'a, K, V> IntoIterator for &'a Map<K, V> {
   type IntoIter = Iter<'a, K, V>;
 
   fn into_iter(self) -> Self::IntoIter {
-    self.0.iter()
+    self.iter()
   }
 }
 
@@ -336,9 +258,386 @@ impl<'a, K, V> IntoIterator for &'a mut Map<K, V> {
   type IntoIter = IterMut<'a, K, V>;
 
   fn into_iter(self) -> Self::IntoIter {
-    self.0.iter_mut()
+    self.iter_mut()
   }
 }
+
+/// A view into a single entry in a [`Map`], which may either be vacant or occupied.
+pub enum Entry<'a, K, V> {
+  /// An occupied entry.
+  Occupied(OccupiedEntry<'a, K, V>),
+  /// A vacant entry.
+  Vacant(VacantEntry<'a, K, V>),
+}
+
+impl<'a, K, V> Entry<'a, K, V> {
+  /// Ensures a value is in the entry by inserting the default if empty, and
+  /// returns a mutable reference to the value in the entry.
+  pub fn or_insert(self, default: V) -> &'a mut V {
+    match self {
+      Entry::Occupied(entry) => entry.into_mut(),
+      Entry::Vacant(entry) => entry.insert(default),
+    }
+  }
+
+  /// Ensures a value is in the entry by inserting the result of the default
+  /// function if empty, and returns a mutable reference to the value in the entry.
+  pub fn or_insert_with<F: FnOnce() -> V>(self, default: F) -> &'a mut V {
+    match self {
+      Entry::Occupied(entry) => entry.into_mut(),
+      Entry::Vacant(entry) => entry.insert(default()),
+    }
+  }
+
+  /// Ensures a value is in the entry by inserting, if empty, the result of the
+  /// default function, which is passed a reference to the entry's key.
+  pub fn or_insert_with_key<F: FnOnce(&K) -> V>(self, default: F) -> &'a mut V {
+    match self {
+      Entry::Occupied(entry) => entry.into_mut(),
+      Entry::Vacant(entry) => {
+        let value = default(entry.key());
+        entry.insert(value)
+      }
+    }
+  }
+
+  /// Returns a reference to this entry's key.
+  pub fn key(&self) -> &K {
+    match self {
+      Entry::Occupied(entry) => entry.key(),
+      Entry::Vacant(entry) => entry.key(),
+    }
+  }
+
+  /// Provides in-place mutable access to an occupied entry before any potential
+  /// inserts into the map.
+  pub fn and_modify<F: FnOnce(&mut V)>(mut self, f: F) -> Self {
+    if let Entry::Occupied(entry) = &mut self {
+      f(entry.get_mut());
+    }
+    self
+  }
+
+  /// Ensures a value is in the entry by inserting the default value if empty,
+  /// and returns a mutable reference to the value in the entry.
+  pub fn or_default(self) -> &'a mut V
+  where
+    V: Default,
+  {
+    match self {
+      Entry::Occupied(entry) => entry.into_mut(),
+      Entry::Vacant(entry) => entry.insert(V::default()),
+    }
+  }
+}
+
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Entry<'_, K, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Entry::Vacant(entry) => f.debug_tuple("Entry").field(entry).finish(),
+      Entry::Occupied(entry) => f.debug_tuple("Entry").field(entry).finish(),
+    }
+  }
+}
+
+/// A view into an occupied entry in a [`Map`].
+pub struct OccupiedEntry<'a, K, V>(OccupiedEntryInner<'a, K, V>);
+
+impl<'a, K, V> OccupiedEntry<'a, K, V> {
+  /// Gets a reference to the key in the entry.
+  pub fn key(&self) -> &K {
+    self.0.key()
+  }
+
+  /// Removes the entry from the map and returns its key and value.
+  ///
+  /// Preserves the order of the remaining entries when the `preserve_order`
+  /// feature is enabled.
+  pub fn remove_entry(self) -> (K, V) {
+    #[cfg(feature = "preserve_order")]
+    {
+      self.0.shift_remove_entry()
+    }
+    #[cfg(not(feature = "preserve_order"))]
+    {
+      self.0.remove_entry()
+    }
+  }
+
+  /// Gets a reference to the value in the entry.
+  pub fn get(&self) -> &V {
+    self.0.get()
+  }
+
+  /// Gets a mutable reference to the value in the entry.
+  pub fn get_mut(&mut self) -> &mut V {
+    self.0.get_mut()
+  }
+
+  /// Converts the entry into a mutable reference to its value.
+  pub fn into_mut(self) -> &'a mut V {
+    self.0.into_mut()
+  }
+
+  /// Sets the value of the entry and returns the entry's old value.
+  pub fn insert(&mut self, value: V) -> V {
+    self.0.insert(value)
+  }
+
+  /// Removes the entry from the map and returns its value.
+  ///
+  /// Preserves the order of the remaining entries when the `preserve_order`
+  /// feature is enabled.
+  pub fn remove(self) -> V {
+    #[cfg(feature = "preserve_order")]
+    {
+      self.0.shift_remove()
+    }
+    #[cfg(not(feature = "preserve_order"))]
+    {
+      self.0.remove()
+    }
+  }
+}
+
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for OccupiedEntry<'_, K, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("OccupiedEntry")
+      .field("key", self.key())
+      .field("value", self.get())
+      .finish()
+  }
+}
+
+/// A view into a vacant entry in a [`Map`].
+pub struct VacantEntry<'a, K, V>(VacantEntryInner<'a, K, V>);
+
+impl<'a, K, V> VacantEntry<'a, K, V> {
+  /// Gets a reference to the key that would be used when inserting a value
+  /// through the `VacantEntry`.
+  pub fn key(&self) -> &K {
+    self.0.key()
+  }
+
+  /// Takes ownership of the key.
+  pub fn into_key(self) -> K {
+    self.0.into_key()
+  }
+
+  /// Sets the value of the entry with the `VacantEntry`'s key, and returns a
+  /// mutable reference to it.
+  pub fn insert(self, value: V) -> &'a mut V {
+    self.0.insert(value)
+  }
+}
+
+impl<K: fmt::Debug, V> fmt::Debug for VacantEntry<'_, K, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("VacantEntry").field(self.key()).finish()
+  }
+}
+
+/// An iterator over the entries of a [`Map`].
+pub struct Iter<'a, K, V>(IterInner<'a, K, V>);
+
+impl<K, V> Clone for Iter<'_, K, V> {
+  fn clone(&self) -> Self {
+    Iter(self.0.clone())
+  }
+}
+
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Iter<'_, K, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.0.fmt(f)
+  }
+}
+
+/// A mutable iterator over the entries of a [`Map`].
+// keep `K` invariant across both backends (`IndexMap` is invariant in `K`)
+pub struct IterMut<'a, K, V>(IterMutInner<'a, K, V>, PhantomData<fn(K) -> K>);
+
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for IterMut<'_, K, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.0.fmt(f)
+  }
+}
+
+/// An owning iterator over the entries of a [`Map`].
+pub struct IntoIter<K, V>(IntoIterInner<K, V>);
+
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for IntoIter<K, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.0.fmt(f)
+  }
+}
+
+/// An iterator over the keys of a [`Map`].
+pub struct Keys<'a, K, V>(KeysInner<'a, K, V>);
+
+impl<K, V> Clone for Keys<'_, K, V> {
+  fn clone(&self) -> Self {
+    Keys(self.0.clone())
+  }
+}
+
+impl<K: fmt::Debug, V> fmt::Debug for Keys<'_, K, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.0.fmt(f)
+  }
+}
+
+/// An iterator over the values of a [`Map`].
+pub struct Values<'a, K, V>(ValuesInner<'a, K, V>);
+
+impl<K, V> Clone for Values<'_, K, V> {
+  fn clone(&self) -> Self {
+    Values(self.0.clone())
+  }
+}
+
+impl<K, V: fmt::Debug> fmt::Debug for Values<'_, K, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.0.fmt(f)
+  }
+}
+
+/// A mutable iterator over the values of a [`Map`].
+// keep `K` invariant across both backends (`IndexMap` is invariant in `K`)
+pub struct ValuesMut<'a, K, V>(ValuesMutInner<'a, K, V>, PhantomData<fn(K) -> K>);
+
+impl<K, V: fmt::Debug> fmt::Debug for ValuesMut<'_, K, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.0.fmt(f)
+  }
+}
+
+/// An owning iterator over the keys of a [`Map`].
+pub struct IntoKeys<K, V>(IntoKeysInner<K, V>);
+
+impl<K: fmt::Debug, V> fmt::Debug for IntoKeys<K, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.0.fmt(f)
+  }
+}
+
+/// An owning iterator over the values of a [`Map`].
+pub struct IntoValues<K, V>(IntoValuesInner<K, V>);
+
+impl<K, V: fmt::Debug> fmt::Debug for IntoValues<K, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.0.fmt(f)
+  }
+}
+
+macro_rules! impl_iter {
+  ($name:ident < $($lt:lifetime,)? K, V >, $item:ty $(, $marker:expr)?) => {
+    impl<$($lt,)? K, V> Iterator for $name<$($lt,)? K, V> {
+      type Item = $item;
+
+      fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+      }
+
+      fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+      }
+
+      fn count(self) -> usize {
+        self.0.count()
+      }
+
+      fn fold<B, F>(self, init: B, f: F) -> B
+      where
+        F: FnMut(B, Self::Item) -> B,
+      {
+        self.0.fold(init, f)
+      }
+    }
+
+    impl<$($lt,)? K, V> ExactSizeIterator for $name<$($lt,)? K, V> {
+      fn len(&self) -> usize {
+        self.0.len()
+      }
+    }
+
+    impl<$($lt,)? K, V> FusedIterator for $name<$($lt,)? K, V> {}
+
+    impl<$($lt,)? K, V> Default for $name<$($lt,)? K, V> {
+      fn default() -> Self {
+        Self(Default::default() $(, $marker)?)
+      }
+    }
+  };
+}
+
+impl_iter!(Iter<'a, K, V>, (&'a K, &'a V));
+impl_iter!(IterMut<'a, K, V>, (&'a K, &'a mut V), PhantomData);
+impl_iter!(IntoIter<K, V>, (K, V));
+impl_iter!(Keys<'a, K, V>, &'a K);
+impl_iter!(Values<'a, K, V>, &'a V);
+impl_iter!(ValuesMut<'a, K, V>, &'a mut V, PhantomData);
+impl_iter!(IntoKeys<K, V>, K);
+impl_iter!(IntoValues<K, V>, V);
+
+// the concrete backing map, selected by the enabled cargo features
+#[cfg(all(not(feature = "preserve_order"), not(feature = "fast_hash")))]
+type MapInner<K, V> = std::collections::HashMap<K, V>;
+#[cfg(all(not(feature = "preserve_order"), feature = "fast_hash"))]
+type MapInner<K, V> = std::collections::HashMap<K, V, rustc_hash::FxBuildHasher>;
+#[cfg(all(feature = "preserve_order", not(feature = "fast_hash")))]
+type MapInner<K, V> = indexmap::IndexMap<K, V>;
+#[cfg(all(feature = "preserve_order", feature = "fast_hash"))]
+type MapInner<K, V> = indexmap::IndexMap<K, V, rustc_hash::FxBuildHasher>;
+
+#[cfg(not(feature = "preserve_order"))]
+type OccupiedEntryInner<'a, K, V> = std::collections::hash_map::OccupiedEntry<'a, K, V>;
+#[cfg(feature = "preserve_order")]
+type OccupiedEntryInner<'a, K, V> = indexmap::map::OccupiedEntry<'a, K, V>;
+
+#[cfg(not(feature = "preserve_order"))]
+type VacantEntryInner<'a, K, V> = std::collections::hash_map::VacantEntry<'a, K, V>;
+#[cfg(feature = "preserve_order")]
+type VacantEntryInner<'a, K, V> = indexmap::map::VacantEntry<'a, K, V>;
+
+#[cfg(not(feature = "preserve_order"))]
+type IterInner<'a, K, V> = std::collections::hash_map::Iter<'a, K, V>;
+#[cfg(feature = "preserve_order")]
+type IterInner<'a, K, V> = indexmap::map::Iter<'a, K, V>;
+
+#[cfg(not(feature = "preserve_order"))]
+type IterMutInner<'a, K, V> = std::collections::hash_map::IterMut<'a, K, V>;
+#[cfg(feature = "preserve_order")]
+type IterMutInner<'a, K, V> = indexmap::map::IterMut<'a, K, V>;
+
+#[cfg(not(feature = "preserve_order"))]
+type IntoIterInner<K, V> = std::collections::hash_map::IntoIter<K, V>;
+#[cfg(feature = "preserve_order")]
+type IntoIterInner<K, V> = indexmap::map::IntoIter<K, V>;
+
+#[cfg(not(feature = "preserve_order"))]
+type KeysInner<'a, K, V> = std::collections::hash_map::Keys<'a, K, V>;
+#[cfg(feature = "preserve_order")]
+type KeysInner<'a, K, V> = indexmap::map::Keys<'a, K, V>;
+
+#[cfg(not(feature = "preserve_order"))]
+type ValuesInner<'a, K, V> = std::collections::hash_map::Values<'a, K, V>;
+#[cfg(feature = "preserve_order")]
+type ValuesInner<'a, K, V> = indexmap::map::Values<'a, K, V>;
+
+#[cfg(not(feature = "preserve_order"))]
+type ValuesMutInner<'a, K, V> = std::collections::hash_map::ValuesMut<'a, K, V>;
+#[cfg(feature = "preserve_order")]
+type ValuesMutInner<'a, K, V> = indexmap::map::ValuesMut<'a, K, V>;
+
+#[cfg(not(feature = "preserve_order"))]
+type IntoKeysInner<K, V> = std::collections::hash_map::IntoKeys<K, V>;
+#[cfg(feature = "preserve_order")]
+type IntoKeysInner<K, V> = indexmap::map::IntoKeys<K, V>;
+
+#[cfg(not(feature = "preserve_order"))]
+type IntoValuesInner<K, V> = std::collections::hash_map::IntoValues<K, V>;
+#[cfg(feature = "preserve_order")]
+type IntoValuesInner<K, V> = indexmap::map::IntoValues<K, V>;
 
 #[cfg(test)]
 mod test {
@@ -388,5 +687,442 @@ mod test {
     let mut other: Map<String, i32> = [("x".to_string(), 1)].into_iter().collect();
     other.extend([("y".to_string(), 2)]);
     assert_eq!(other.len(), 2);
+  }
+
+  #[test]
+  fn borrowed_key_lookups_and_removals() {
+    fn generic_get<'a, K, Q, V>(map: &'a Map<K, V>, key: &Q) -> Option<&'a V>
+    where
+      K: Hash + Eq + Borrow<Q>,
+      Q: Hash + Eq + ?Sized,
+    {
+      map.get(key)
+    }
+
+    fn generic_get_mut<'a, K, Q, V>(map: &'a mut Map<K, V>, key: &Q) -> Option<&'a mut V>
+    where
+      K: Hash + Eq + Borrow<Q>,
+      Q: Hash + Eq + ?Sized,
+    {
+      map.get_mut(key)
+    }
+
+    fn generic_get_key_value<'a, K, Q, V>(map: &'a Map<K, V>, key: &Q) -> Option<(&'a K, &'a V)>
+    where
+      K: Hash + Eq + Borrow<Q>,
+      Q: Hash + Eq + ?Sized,
+    {
+      map.get_key_value(key)
+    }
+
+    fn generic_contains_key<K, Q, V>(map: &Map<K, V>, key: &Q) -> bool
+    where
+      K: Hash + Eq + Borrow<Q>,
+      Q: Hash + Eq + ?Sized,
+    {
+      map.contains_key(key)
+    }
+
+    fn generic_remove<K, Q, V>(map: &mut Map<K, V>, key: &Q) -> Option<V>
+    where
+      K: Hash + Eq + Borrow<Q>,
+      Q: Hash + Eq + ?Sized,
+    {
+      map.remove(key)
+    }
+
+    fn generic_remove_entry<K, Q, V>(map: &mut Map<K, V>, key: &Q) -> Option<(K, V)>
+    where
+      K: Hash + Eq + Borrow<Q>,
+      Q: Hash + Eq + ?Sized,
+    {
+      map.remove_entry(key)
+    }
+
+    fn generic_index<'a, K, Q, V>(map: &'a Map<K, V>, key: &Q) -> &'a V
+    where
+      K: Hash + Eq + Borrow<Q>,
+      Q: Hash + Eq + ?Sized,
+    {
+      &map[key]
+    }
+
+    let mut map: Map<String, i32> = Map::new();
+    map.insert("a".to_string(), 1);
+    map.insert("b".to_string(), 2);
+    map.insert("c".to_string(), 3);
+
+    assert_eq!(map.get("a"), Some(&1));
+    assert_eq!(generic_get(&map, "b"), Some(&2));
+    assert_eq!(map.get("missing"), None);
+    assert_eq!(generic_get_key_value(&map, "a"), Some((&"a".to_string(), &1)));
+    assert_eq!(map.get_key_value("missing"), None);
+    assert!(generic_contains_key(&map, "c"));
+    assert!(!map.contains_key("missing"));
+    assert_eq!(map["a"], 1);
+    assert_eq!(*generic_index(&map, "c"), 3);
+
+    *generic_get_mut(&mut map, "b").unwrap() = 20;
+    assert_eq!(map.get("b"), Some(&20));
+    assert_eq!(map.get_mut("missing"), None);
+
+    assert_eq!(generic_remove(&mut map, "a"), Some(1));
+    assert_eq!(map.remove("a"), None);
+    #[cfg(feature = "preserve_order")]
+    assert_eq!(map.keys().map(String::as_str).collect::<Vec<_>>(), vec!["b", "c"]);
+
+    let mut map2: Map<String, i32> = [("a".to_string(), 1), ("b".to_string(), 2), ("c".to_string(), 3)]
+      .into_iter()
+      .collect();
+    assert_eq!(generic_remove_entry(&mut map2, "a"), Some(("a".to_string(), 1)));
+    assert_eq!(map2.remove_entry("a"), None);
+    #[cfg(feature = "preserve_order")]
+    assert_eq!(map2.keys().map(String::as_str).collect::<Vec<_>>(), vec!["b", "c"]);
+  }
+
+  #[test]
+  fn entry_occupied_api() {
+    let mut map: Map<String, i32> = [("a".to_string(), 1), ("b".to_string(), 2), ("c".to_string(), 3)]
+      .into_iter()
+      .collect();
+
+    {
+      let entry: Entry<'_, String, i32> = map.entry("a".to_string());
+      assert_eq!(entry.key(), "a");
+      assert_eq!(format!("{entry:?}"), r#"Entry(OccupiedEntry { key: "a", value: 1 })"#);
+      let mut occupied: OccupiedEntry<'_, String, i32> = match entry {
+        Entry::Occupied(e) => e,
+        Entry::Vacant(_) => panic!("expected occupied entry"),
+      };
+      assert_eq!(occupied.key(), "a");
+      assert_eq!(occupied.get(), &1);
+      assert_eq!(format!("{occupied:?}"), r#"OccupiedEntry { key: "a", value: 1 }"#);
+
+      *occupied.get_mut() = 10;
+      assert_eq!(occupied.get(), &10);
+      assert_eq!(occupied.insert(100), 10);
+      assert_eq!(occupied.get(), &100);
+
+      let val_ref = occupied.into_mut();
+      *val_ref += 5;
+    }
+    assert_eq!(map.get("a"), Some(&105));
+
+    // must use shift_remove under `preserve_order` so remaining keys stay ["b", "c"], not ["c", "b"]
+    let removed = match map.entry("a".to_string()) {
+      Entry::Occupied(e) => e.remove(),
+      Entry::Vacant(_) => panic!("expected occupied entry"),
+    };
+    assert_eq!(removed, 105);
+    assert_eq!(map.len(), 2);
+    assert!(!map.contains_key("a"));
+    #[cfg(feature = "preserve_order")]
+    assert_eq!(map.keys().map(String::as_str).collect::<Vec<_>>(), vec!["b", "c"]);
+
+    // must use shift_remove_entry under `preserve_order` so remaining keys stay ["b", "c"], not ["c", "b"]
+    let mut map2: Map<String, i32> = [("a".to_string(), 1), ("b".to_string(), 2), ("c".to_string(), 3)]
+      .into_iter()
+      .collect();
+    let removed_entry = match map2.entry("a".to_string()) {
+      Entry::Occupied(e) => e.remove_entry(),
+      Entry::Vacant(_) => panic!("expected occupied entry"),
+    };
+    assert_eq!(removed_entry, ("a".to_string(), 1));
+    assert_eq!(map2.len(), 2);
+    assert!(!map2.contains_key("a"));
+    #[cfg(feature = "preserve_order")]
+    assert_eq!(map2.keys().map(String::as_str).collect::<Vec<_>>(), vec!["b", "c"]);
+  }
+
+  #[test]
+  fn entry_vacant_and_convenience_methods() {
+    let mut map: Map<String, i32> = Map::new();
+
+    {
+      let entry = map.entry("first".to_string());
+      assert_eq!(entry.key(), "first");
+      assert_eq!(format!("{entry:?}"), r#"Entry(VacantEntry("first"))"#);
+      let vacant: VacantEntry<'_, String, i32> = match entry {
+        Entry::Vacant(e) => e,
+        Entry::Occupied(_) => panic!("expected vacant entry"),
+      };
+      assert_eq!(vacant.key(), "first");
+      assert_eq!(format!("{vacant:?}"), r#"VacantEntry("first")"#);
+      assert_eq!(vacant.into_key(), "first");
+    }
+    assert!(map.is_empty());
+
+    {
+      let vacant = match map.entry("first".to_string()) {
+        Entry::Vacant(e) => e,
+        Entry::Occupied(_) => panic!("expected vacant entry"),
+      };
+      let v = vacant.insert(1);
+      *v += 1;
+    }
+    assert_eq!(map.get("first"), Some(&2));
+
+    assert_eq!(*map.entry("first".to_string()).or_insert(99), 2);
+    assert_eq!(*map.entry("second".to_string()).or_insert(20), 20);
+
+    let mut called = false;
+    assert_eq!(
+      *map.entry("first".to_string()).or_insert_with(|| {
+        called = true;
+        99
+      }),
+      2
+    );
+    assert!(!called);
+    assert_eq!(
+      *map.entry("third".to_string()).or_insert_with(|| {
+        called = true;
+        30
+      }),
+      30
+    );
+    assert!(called);
+
+    let mut key_called = false;
+    assert_eq!(
+      *map.entry("first".to_string()).or_insert_with_key(|_| {
+        key_called = true;
+        99
+      }),
+      2
+    );
+    assert!(!key_called);
+    assert_eq!(
+      *map.entry("fourth".to_string()).or_insert_with_key(|k| {
+        key_called = true;
+        k.len() as i32
+      }),
+      6
+    );
+    assert!(key_called);
+
+    let mut modified_vacant = false;
+    assert_eq!(
+      *map.entry("first".to_string()).and_modify(|v| *v += 100).or_insert(0),
+      102
+    );
+    assert_eq!(
+      *map
+        .entry("fifth".to_string())
+        .and_modify(|_| {
+          modified_vacant = true;
+        })
+        .or_insert(50),
+      50
+    );
+    assert!(!modified_vacant);
+
+    assert_eq!(*map.entry("first".to_string()).or_default(), 102);
+    assert_eq!(*map.entry("sixth".to_string()).or_default(), 0);
+
+    // `VacantEntry`'s `Debug` impl only requires `K: Debug`
+    struct NoDebug;
+    let mut no_debug_map: Map<String, NoDebug> = Map::new();
+    if let Entry::Vacant(v) = no_debug_map.entry("k".to_string()) {
+      assert_eq!(format!("{v:?}"), r#"VacantEntry("k")"#);
+    } else {
+      panic!("expected vacant entry");
+    }
+  }
+
+  #[test]
+  fn iterators_api() {
+    let mut map: Map<String, i32> = [("a".to_string(), 1), ("b".to_string(), 2), ("c".to_string(), 3)]
+      .into_iter()
+      .collect();
+
+    let mut iter: Iter<'_, String, i32> = map.iter();
+    assert_eq!(iter.len(), 3);
+    assert_eq!(iter.size_hint(), (3, Some(3)));
+    let iter_clone = iter.clone();
+    assert_eq!(iter_clone.len(), 3);
+    let debug_str = format!("{iter:?}");
+    assert!(debug_str.contains(r#"("a", 1)"#));
+    assert!(debug_str.contains(r#"("b", 2)"#));
+    assert!(debug_str.contains(r#"("c", 3)"#));
+
+    let mut pairs: Vec<(&str, i32)> = Vec::new();
+    let (first_k, first_v) = iter.next().unwrap();
+    pairs.push((first_k.as_str(), *first_v));
+    assert_eq!(iter.len(), 2);
+    assert_eq!(iter.size_hint(), (2, Some(2)));
+    assert_eq!(iter_clone.len(), 3);
+    for (k, v) in iter.by_ref() {
+      pairs.push((k.as_str(), *v));
+    }
+    assert_eq!(iter.len(), 0);
+    assert_eq!(iter.next(), None);
+    assert_eq!(iter.next(), None);
+    #[cfg(feature = "preserve_order")]
+    assert_eq!(pairs, vec![("a", 1), ("b", 2), ("c", 3)]);
+    pairs.sort_unstable();
+    assert_eq!(pairs, vec![("a", 1), ("b", 2), ("c", 3)]);
+    assert_eq!(iter_clone.clone().count(), 3);
+    assert_eq!(iter_clone.fold(0, |acc, (_, v)| acc + *v), 6);
+
+    let mut keys: Keys<'_, String, i32> = map.keys();
+    assert_eq!(keys.len(), 3);
+    let keys_clone = keys.clone();
+    assert!(format!("{keys:?}").contains(r#""a""#));
+    let mut key_vec: Vec<&str> = keys.by_ref().map(String::as_str).collect();
+    assert_eq!(keys.len(), 0);
+    assert_eq!(keys.next(), None);
+    #[cfg(feature = "preserve_order")]
+    assert_eq!(key_vec, vec!["a", "b", "c"]);
+    key_vec.sort_unstable();
+    assert_eq!(key_vec, vec!["a", "b", "c"]);
+    assert_eq!(keys_clone.len(), 3);
+
+    let mut values: Values<'_, String, i32> = map.values();
+    assert_eq!(values.len(), 3);
+    let values_clone = values.clone();
+    assert!(format!("{values:?}").contains('1'));
+    let mut val_vec: Vec<i32> = values.by_ref().copied().collect();
+    assert_eq!(values.len(), 0);
+    assert_eq!(values.next(), None);
+    #[cfg(feature = "preserve_order")]
+    assert_eq!(val_vec, vec![1, 2, 3]);
+    val_vec.sort_unstable();
+    assert_eq!(val_vec, vec![1, 2, 3]);
+    assert_eq!(values_clone.len(), 3);
+
+    {
+      let mut iter_mut: IterMut<'_, String, i32> = map.iter_mut();
+      assert_eq!(iter_mut.len(), 3);
+      assert!(format!("{iter_mut:?}").contains(r#"("a", 1)"#));
+      for (_, v) in &mut iter_mut {
+        *v *= 10;
+      }
+      assert_eq!(iter_mut.len(), 0);
+      assert_eq!(iter_mut.next(), None);
+    }
+    assert_eq!(map["a"], 10);
+
+    {
+      let mut values_mut: ValuesMut<'_, String, i32> = map.values_mut();
+      assert_eq!(values_mut.len(), 3);
+      assert!(format!("{values_mut:?}").contains("10"));
+      for v in &mut values_mut {
+        *v += 1;
+      }
+      assert_eq!(values_mut.len(), 0);
+      assert_eq!(values_mut.next(), None);
+    }
+    assert_eq!(map["a"], 11);
+
+    for (_, v) in &mut map {
+      *v -= 1;
+    }
+    assert_eq!(map["a"], 10);
+
+    {
+      let mut into_keys: IntoKeys<String, i32> = map.clone().into_keys();
+      assert_eq!(into_keys.len(), 3);
+      assert!(format!("{into_keys:?}").contains(r#""a""#));
+      let mut collected: Vec<String> = into_keys.by_ref().collect();
+      assert_eq!(into_keys.len(), 0);
+      assert_eq!(into_keys.next(), None);
+      #[cfg(feature = "preserve_order")]
+      assert_eq!(collected, vec!["a", "b", "c"]);
+      collected.sort_unstable();
+      assert_eq!(collected, vec!["a", "b", "c"]);
+    }
+
+    {
+      let mut into_values: IntoValues<String, i32> = map.clone().into_values();
+      assert_eq!(into_values.len(), 3);
+      assert!(format!("{into_values:?}").contains("10"));
+      let mut collected: Vec<i32> = into_values.by_ref().collect();
+      assert_eq!(into_values.len(), 0);
+      assert_eq!(into_values.next(), None);
+      #[cfg(feature = "preserve_order")]
+      assert_eq!(collected, vec![10, 20, 30]);
+      collected.sort_unstable();
+      assert_eq!(collected, vec![10, 20, 30]);
+    }
+
+    {
+      let mut into_iter: IntoIter<String, i32> = map.into_iter();
+      assert_eq!(into_iter.len(), 3);
+      assert!(format!("{into_iter:?}").contains(r#"("a", 10)"#));
+      let mut collected: Vec<(String, i32)> = into_iter.by_ref().collect();
+      assert_eq!(into_iter.len(), 0);
+      assert_eq!(into_iter.next(), None);
+      #[cfg(feature = "preserve_order")]
+      assert_eq!(
+        collected,
+        vec![("a".to_string(), 10), ("b".to_string(), 20), ("c".to_string(), 30)]
+      );
+      collected.sort_unstable();
+      assert_eq!(
+        collected,
+        vec![("a".to_string(), 10), ("b".to_string(), 20), ("c".to_string(), 30)]
+      );
+    }
+
+    assert_eq!(Iter::<String, i32>::default().len(), 0);
+    assert_eq!(IterMut::<String, i32>::default().len(), 0);
+    assert_eq!(IntoIter::<String, i32>::default().len(), 0);
+    assert_eq!(Keys::<String, i32>::default().len(), 0);
+    assert_eq!(Values::<String, i32>::default().len(), 0);
+    assert_eq!(ValuesMut::<String, i32>::default().len(), 0);
+    assert_eq!(IntoKeys::<String, i32>::default().len(), 0);
+    assert_eq!(IntoValues::<String, i32>::default().len(), 0);
+  }
+
+  #[test]
+  fn iterator_trait_bounds() {
+    fn assert_iter_traits<I: ExactSizeIterator + FusedIterator + Default>() {}
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<Map<String, i32>>();
+    assert_send_sync::<Entry<'_, String, i32>>();
+    assert_send_sync::<OccupiedEntry<'_, String, i32>>();
+    assert_send_sync::<VacantEntry<'_, String, i32>>();
+    assert_send_sync::<Iter<'_, String, i32>>();
+    assert_send_sync::<IterMut<'_, String, i32>>();
+    assert_send_sync::<IntoIter<String, i32>>();
+    assert_send_sync::<Keys<'_, String, i32>>();
+    assert_send_sync::<Values<'_, String, i32>>();
+    assert_send_sync::<ValuesMut<'_, String, i32>>();
+    assert_send_sync::<IntoKeys<String, i32>>();
+    assert_send_sync::<IntoValues<String, i32>>();
+
+    #[derive(Hash, Eq, PartialEq)]
+    struct NonCloneNonDebug(i32);
+
+    assert_iter_traits::<Iter<'_, NonCloneNonDebug, NonCloneNonDebug>>();
+    assert_iter_traits::<IterMut<'_, NonCloneNonDebug, NonCloneNonDebug>>();
+    assert_iter_traits::<IntoIter<NonCloneNonDebug, NonCloneNonDebug>>();
+    assert_iter_traits::<Keys<'_, NonCloneNonDebug, NonCloneNonDebug>>();
+    assert_iter_traits::<Values<'_, NonCloneNonDebug, NonCloneNonDebug>>();
+    assert_iter_traits::<ValuesMut<'_, NonCloneNonDebug, NonCloneNonDebug>>();
+    assert_iter_traits::<IntoKeys<NonCloneNonDebug, NonCloneNonDebug>>();
+    assert_iter_traits::<IntoValues<NonCloneNonDebug, NonCloneNonDebug>>();
+
+    // `Iter`, `Keys`, and `Values` implement `Clone` without requiring `K: Clone` or `V: Clone`
+    let mut map: Map<NonCloneNonDebug, NonCloneNonDebug> = Map::new();
+    map.insert(NonCloneNonDebug(1), NonCloneNonDebug(2));
+    assert_eq!(map.iter().clone().len(), 1);
+    assert_eq!(map.keys().clone().len(), 1);
+    assert_eq!(map.values().clone().len(), 1);
+
+    // `Keys` and `IntoKeys` `Debug` impls only require `K: Debug`
+    let mut key_debug_map: Map<String, NonCloneNonDebug> = Map::new();
+    key_debug_map.insert("k".to_string(), NonCloneNonDebug(1));
+    assert_eq!(format!("{:?}", key_debug_map.keys()), r#"["k"]"#);
+    assert_eq!(format!("{:?}", key_debug_map.into_keys()), r#"["k"]"#);
+
+    // `Values`, `ValuesMut`, and `IntoValues` `Debug` impls only require `V: Debug`
+    let mut val_debug_map: Map<NonCloneNonDebug, i32> = Map::new();
+    val_debug_map.insert(NonCloneNonDebug(1), 42);
+    assert_eq!(format!("{:?}", val_debug_map.values()), "[42]");
+    assert_eq!(format!("{:?}", val_debug_map.values_mut()), "[42]");
+    assert_eq!(format!("{:?}", val_debug_map.into_values()), "[42]");
   }
 }
