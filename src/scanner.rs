@@ -131,7 +131,10 @@ impl<'a> Scanner<'a> {
           self.current_token = Some(token.clone());
           Ok(Some(token))
         }
-        Err(err) => Err(err),
+        Err(err) => {
+          self.current_token = None;
+          Err(err)
+        }
       }
     } else {
       self.current_token = None;
@@ -235,19 +238,16 @@ impl<'a> Scanner<'a> {
     let start_byte_index = self.byte_index;
 
     // handle unary plus and unary minus
-    let is_negative = match self.bytes.get(self.byte_index) {
+    let (is_negative, has_unary_plus) = match self.bytes.get(self.byte_index) {
       Some(b'+') => {
-        if !self.allow_unary_plus_numbers {
-          return Err(self.create_error_for_current_token(ParseErrorKind::UnaryPlusNumbersNotAllowed));
-        }
         self.byte_index += 1;
-        false
+        (false, true)
       }
       Some(b'-') => {
         self.byte_index += 1;
-        true
+        (true, false)
       }
-      _ => false,
+      _ => (false, false),
     };
 
     let mut has_bare_decimal_point = false;
@@ -265,12 +265,17 @@ impl<'a> Scanner<'a> {
             self.byte_index += 1;
           }
 
+          let has_hex_digits = self.byte_index > hex_digits_start;
+          if has_hex_digits && has_unary_plus && !self.allow_unary_plus_numbers {
+            return Err(self.create_error_for_current_token(ParseErrorKind::UnaryPlusNumbersNotAllowed));
+          }
+
           if !self.allow_hexadecimal_numbers {
             return Err(self.create_error_for_current_token(ParseErrorKind::HexadecimalNumbersNotAllowed));
           }
 
           // must have at least one hex digit
-          if self.byte_index == hex_digits_start {
+          if !has_hex_digits {
             return Err(self.create_error_for_current_char(ParseErrorKind::ExpectedDigit));
           }
 
@@ -300,6 +305,9 @@ impl<'a> Scanner<'a> {
             ParseErrorKind::ExpectedDigit
           };
           return Err(self.create_error_for_current_char(err_kind));
+        }
+        if has_unary_plus && !self.allow_unary_plus_numbers {
+          return Err(self.create_error_for_current_token(ParseErrorKind::UnaryPlusNumbersNotAllowed));
         }
         if !self.allow_non_finite_numbers {
           return Err(self.create_error_for_current_token(ParseErrorKind::NonFiniteNumbersNotAllowed));
@@ -357,6 +365,10 @@ impl<'a> Scanner<'a> {
       while matches!(self.bytes.get(self.byte_index), Some(b'0'..=b'9')) {
         self.byte_index += 1;
       }
+    }
+
+    if has_unary_plus && !self.allow_unary_plus_numbers {
+      return Err(self.create_error_for_current_token(ParseErrorKind::UnaryPlusNumbersNotAllowed));
     }
 
     if has_bare_decimal_point && !self.allow_bare_decimal_point_numbers {
@@ -592,10 +604,11 @@ fn is_ascii_whitespace(b: u8) -> bool {
   matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
 }
 
-/// Unicode whitespace, plus U+FEFF (the byte order mark), which JSON5 and ECMAScript count as
-/// whitespace even though Unicode doesn't.
+/// Unicode whitespace (excluding U+0085 NEL, which is not valid whitespace in JSON, JSON5, or
+/// ECMAScript), plus U+FEFF (the byte order mark), which JSON5 and ECMAScript count as whitespace
+/// even though Unicode doesn't.
 fn is_whitespace(c: char) -> bool {
-  c.is_whitespace() || c == '\u{FEFF}'
+  (c.is_whitespace() && c != '\u{0085}') || c == '\u{FEFF}'
 }
 
 #[cfg(test)]
@@ -1201,6 +1214,82 @@ mod tests {
     assert!(matches!(err.kind(), ParseErrorKind::UnexpectedToken));
   }
 
+  #[test]
+  fn it_rejects_nel_as_whitespace() {
+    let default_options = ScannerOptions::default();
+
+    for (input, message, range) in [
+      ("\u{0085}", "Unexpected token on line 1 column 1", Range::new(0, 2)),
+      ("\u{0085}1", "Unexpected token on line 1 column 1", Range::new(0, 2)),
+      ("[\u{0085}1]", "Unexpected token on line 1 column 2", Range::new(1, 3)),
+      ("[1\u{0085}]", "Unexpected token on line 1 column 3", Range::new(2, 4)),
+      (
+        "{ \u{0085}\"a\": 1 }",
+        "Unexpected token on line 1 column 3",
+        Range::new(2, 4),
+      ),
+      (
+        "foo\u{0085}bar",
+        "Unexpected token on line 1 column 1",
+        Range::new(0, 3),
+      ),
+      (
+        "{a\u{0085}: 1}",
+        "Unexpected token on line 1 column 2",
+        Range::new(1, 2),
+      ),
+      ("café\u{0085}", "Unexpected token on line 1 column 1", Range::new(0, 5)),
+      ("true\u{0085}", "Unexpected token on line 1 column 5", Range::new(4, 6)),
+    ] {
+      let err = assert_has_error_with_range(input, message, range, &default_options);
+      assert!(
+        matches!(err.kind(), ParseErrorKind::UnexpectedToken),
+        "input: {input:?}"
+      );
+    }
+
+    // keep NEL intact inside strings and comments
+    assert_has_tokens(
+      "\"\u{0085}\", //\u{0085}line\n/*\u{0085}*/1",
+      vec![
+        Token::String(Cow::Borrowed("\u{0085}")),
+        Token::Comma,
+        Token::CommentLine("\u{0085}line"),
+        Token::CommentBlock("\u{0085}"),
+        Token::Number("1"),
+      ],
+    );
+  }
+
+  #[test]
+  fn it_clears_current_token_on_scan_error() {
+    let default_options = ScannerOptions::default();
+    let no_unary_plus = ScannerOptions {
+      allow_unary_plus_numbers: false,
+      ..Default::default()
+    };
+    let no_single_quotes = ScannerOptions {
+      allow_single_quoted_strings: false,
+      ..Default::default()
+    };
+
+    for (input, options) in [
+      ("[ @", &default_options),
+      ("[ \u{0085}", &default_options),
+      ("[ +a", &no_unary_plus),
+      ("[ \"unterminated", &default_options),
+      ("[ /*unterminated", &default_options),
+      ("[ +42", &no_unary_plus),
+      ("[ 'a'", &no_single_quotes),
+    ] {
+      let mut scanner = Scanner::new(input, options);
+      assert_eq!(scanner.scan().unwrap(), Some(Token::OpenBracket), "input: {input:?}");
+      assert_eq!(scanner.token(), Some(Token::OpenBracket), "input: {input:?}");
+      assert!(scanner.scan().is_err(), "input: {input:?}");
+      assert_eq!(scanner.token(), None, "input: {input:?}");
+    }
+  }
+
   fn no_extended_string_escapes() -> ScannerOptions {
     ScannerOptions {
       allow_extended_string_escapes: false,
@@ -1550,6 +1639,205 @@ mod tests {
       &default_options,
     );
     assert!(matches!(err.kind(), ParseErrorKind::ExpectedDigit));
+  }
+
+  #[test]
+  fn it_errors_with_full_range_for_disallowed_unary_plus_numbers() {
+    let no_unary_plus = ScannerOptions {
+      allow_unary_plus_numbers: false,
+      ..Default::default()
+    };
+    let strict_options = ScannerOptions {
+      allow_single_quoted_strings: false,
+      allow_hexadecimal_numbers: false,
+      allow_unary_plus_numbers: false,
+      allow_bare_decimal_point_numbers: false,
+      allow_non_finite_numbers: false,
+      allow_extended_string_escapes: false,
+    };
+
+    for options in [&no_unary_plus, &strict_options] {
+      for (input, message, range) in [
+        (
+          "+0",
+          "Unary plus on numbers is not allowed on line 1 column 1",
+          Range::new(0, 2),
+        ),
+        (
+          "+42",
+          "Unary plus on numbers is not allowed on line 1 column 1",
+          Range::new(0, 3),
+        ),
+        (
+          "+0.5",
+          "Unary plus on numbers is not allowed on line 1 column 1",
+          Range::new(0, 4),
+        ),
+        (
+          "+1e10",
+          "Unary plus on numbers is not allowed on line 1 column 1",
+          Range::new(0, 5),
+        ),
+        (
+          "+1e+10",
+          "Unary plus on numbers is not allowed on line 1 column 1",
+          Range::new(0, 6),
+        ),
+        (
+          "+0xFF",
+          "Unary plus on numbers is not allowed on line 1 column 1",
+          Range::new(0, 5),
+        ),
+        (
+          "+0X1F",
+          "Unary plus on numbers is not allowed on line 1 column 1",
+          Range::new(0, 5),
+        ),
+        (
+          "+.5",
+          "Unary plus on numbers is not allowed on line 1 column 1",
+          Range::new(0, 3),
+        ),
+        (
+          "+5.",
+          "Unary plus on numbers is not allowed on line 1 column 1",
+          Range::new(0, 3),
+        ),
+        (
+          "+5.e3",
+          "Unary plus on numbers is not allowed on line 1 column 1",
+          Range::new(0, 5),
+        ),
+        (
+          "+Infinity",
+          "Unary plus on numbers is not allowed on line 1 column 1",
+          Range::new(0, 9),
+        ),
+        (
+          "+NaN",
+          "Unary plus on numbers is not allowed on line 1 column 1",
+          Range::new(0, 4),
+        ),
+        (
+          r#"{ "key": +42 }"#,
+          "Unary plus on numbers is not allowed on line 1 column 10",
+          Range::new(9, 12),
+        ),
+        (
+          "[+0.5]",
+          "Unary plus on numbers is not allowed on line 1 column 2",
+          Range::new(1, 5),
+        ),
+      ] {
+        let err = assert_has_error_with_range(input, message, range, options);
+        assert!(
+          matches!(err.kind(), ParseErrorKind::UnaryPlusNumbersNotAllowed),
+          "input: {input:?}"
+        );
+      }
+
+      for (input, message, range) in [
+        ("+", "Expected digit on line 1 column 2", Range::new(1, 1)),
+        ("+a", "Expected digit on line 1 column 2", Range::new(1, 2)),
+        ("+.", "Expected digit on line 1 column 2", Range::new(1, 2)),
+        ("+Inf", "Expected digit on line 1 column 2", Range::new(1, 2)),
+        ("+ 1", "Expected digit on line 1 column 2", Range::new(1, 2)),
+        ("++1", "Expected digit on line 1 column 2", Range::new(1, 2)),
+        ("+-1", "Expected digit on line 1 column 2", Range::new(1, 2)),
+        ("+NaN_", "Expected digit on line 1 column 2", Range::new(1, 2)),
+        ("+Infinityx", "Expected digit on line 1 column 2", Range::new(1, 2)),
+        ("+1e+", "Expected digit on line 1 column 5", Range::new(4, 4)),
+      ] {
+        let err = assert_has_error_with_range(input, message, range, options);
+        assert!(matches!(err.kind(), ParseErrorKind::ExpectedDigit), "input: {input:?}");
+      }
+
+      for (input, message, range) in [
+        (
+          "+1e",
+          "Expected plus, minus, or digit in number literal on line 1 column 4",
+          Range::new(3, 3),
+        ),
+        (
+          "+1ea",
+          "Expected plus, minus, or digit in number literal on line 1 column 4",
+          Range::new(3, 4),
+        ),
+        (
+          "+0.5e",
+          "Expected plus, minus, or digit in number literal on line 1 column 6",
+          Range::new(5, 5),
+        ),
+      ] {
+        let err = assert_has_error_with_range(input, message, range, options);
+        assert!(
+          matches!(err.kind(), ParseErrorKind::ExpectedPlusMinusOrDigitInNumberLiteral),
+          "input: {input:?}"
+        );
+      }
+    }
+
+    // when hexadecimal / bare decimal numbers are allowed, incomplete `+0x`, `+5.e`, and `+.5e` report syntax errors
+    for (input, message, range) in [
+      ("+0x", "Expected digit on line 1 column 4", Range::new(3, 3)),
+      ("+0xG", "Expected digit on line 1 column 4", Range::new(3, 4)),
+      ("+5.e+", "Expected digit on line 1 column 6", Range::new(5, 5)),
+      ("+.5e+", "Expected digit on line 1 column 6", Range::new(5, 5)),
+    ] {
+      let err = assert_has_error_with_range(input, message, range, &no_unary_plus);
+      assert!(matches!(err.kind(), ParseErrorKind::ExpectedDigit), "input: {input:?}");
+    }
+    for (input, range) in [("+5.e", Range::new(4, 4)), ("+.5e", Range::new(4, 4))] {
+      let err = assert_has_error_with_range(
+        input,
+        "Expected plus, minus, or digit in number literal on line 1 column 5",
+        range,
+        &no_unary_plus,
+      );
+      assert!(
+        matches!(err.kind(), ParseErrorKind::ExpectedPlusMinusOrDigitInNumberLiteral),
+        "input: {input:?}"
+      );
+    }
+
+    // when unary plus is disallowed alongside hex or bare decimal, incomplete prefixes report those errors
+    let err = assert_has_error_with_range(
+      "+0x",
+      "Hexadecimal numbers are not allowed on line 1 column 1",
+      Range::new(0, 3),
+      &strict_options,
+    );
+    assert!(matches!(err.kind(), ParseErrorKind::HexadecimalNumbersNotAllowed));
+    for input in ["+5.e", "+5.e+", "+.5e", "+.5e+"] {
+      let err = assert_has_error_with_range(
+        input,
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 1",
+        Range::new(0, 3),
+        &strict_options,
+      );
+      assert!(
+        matches!(err.kind(), ParseErrorKind::BareDecimalPointNumbersNotAllowed),
+        "input: {input:?}"
+      );
+    }
+
+    // when unary plus is allowed and non-finite numbers are disallowed, report NonFiniteNumbersNotAllowed
+    let no_non_finite = ScannerOptions {
+      allow_non_finite_numbers: false,
+      ..Default::default()
+    };
+    for (input, range) in [("+Infinity", Range::new(0, 9)), ("+NaN", Range::new(0, 4))] {
+      let err = assert_has_error_with_range(
+        input,
+        "Infinity and NaN are not allowed on line 1 column 1",
+        range,
+        &no_non_finite,
+      );
+      assert!(
+        matches!(err.kind(), ParseErrorKind::NonFiniteNumbersNotAllowed),
+        "input: {input:?}"
+      );
+    }
   }
 
   #[test]
