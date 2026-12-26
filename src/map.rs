@@ -4,6 +4,7 @@ use std::hash::Hash;
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
 use std::ops::Index;
+use std::panic::UnwindSafe;
 
 /// The map used to store the properties of a [`JsonObject`](crate::JsonObject).
 ///
@@ -44,6 +45,14 @@ impl<K, V> Map<K, V> {
     self.0.clear();
   }
 
+  /// Retains only the entries for which the predicate returns `true`.
+  ///
+  /// Preserves the order of the remaining entries when the `preserve_order`
+  /// feature is enabled.
+  pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, f: F) {
+    self.0.retain(f);
+  }
+
   /// Iterates over the entries.
   pub fn iter(&self) -> Iter<'_, K, V> {
     Iter(self.0.iter())
@@ -71,12 +80,12 @@ impl<K, V> Map<K, V> {
 
   /// Consumes the map, iterating over its keys.
   pub fn into_keys(self) -> IntoKeys<K, V> {
-    IntoKeys(self.0.into_keys())
+    IntoKeys(self.0.into_keys(), PhantomData)
   }
 
   /// Consumes the map, iterating over its values.
   pub fn into_values(self) -> IntoValues<K, V> {
-    IntoValues(self.0.into_values())
+    IntoValues(self.0.into_values(), PhantomData)
   }
 }
 
@@ -107,11 +116,6 @@ impl<K: Hash + Eq, V> Map<K, V> {
   /// Reserves capacity for at least `additional` more entries.
   pub fn reserve(&mut self, additional: usize) {
     self.0.reserve(additional);
-  }
-
-  /// Retains only the entries for which the predicate returns `true`.
-  pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, f: F) {
-    self.0.retain(f);
   }
 
   /// Gets a reference to the value for the given key.
@@ -199,11 +203,16 @@ impl<K: Clone, V: Clone> Clone for Map<K, V> {
   fn clone(&self) -> Self {
     Map(self.0.clone())
   }
+
+  fn clone_from(&mut self, source: &Self) {
+    self.0.clone_from(&source.0);
+  }
 }
 
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Map<K, V> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    self.0.fmt(f)
+    // format directly so `indexmap`'s `test_debug` feature cannot change the output
+    f.debug_map().entries(self.iter()).finish()
   }
 }
 
@@ -215,6 +224,12 @@ impl<K: Hash + Eq, V: PartialEq> PartialEq for Map<K, V> {
 
 impl<K: Hash + Eq, V: Eq> Eq for Map<K, V> {}
 
+impl<K: Hash + Eq, V, const N: usize> From<[(K, V); N]> for Map<K, V> {
+  fn from(arr: [(K, V); N]) -> Self {
+    Self::from_iter(arr)
+  }
+}
+
 impl<K: Hash + Eq, V> FromIterator<(K, V)> for Map<K, V> {
   fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
     Map(MapInner::from_iter(iter))
@@ -223,6 +238,12 @@ impl<K: Hash + Eq, V> FromIterator<(K, V)> for Map<K, V> {
 
 impl<K: Hash + Eq, V> Extend<(K, V)> for Map<K, V> {
   fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
+    self.0.extend(iter);
+  }
+}
+
+impl<'a, K: Hash + Eq + Copy, V: Copy> Extend<(&'a K, &'a V)> for Map<K, V> {
+  fn extend<T: IntoIterator<Item = (&'a K, &'a V)>>(&mut self, iter: T) {
     self.0.extend(iter);
   }
 }
@@ -465,6 +486,9 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for IterMut<'_, K, V> {
 /// An owning iterator over the entries of a [`Map`].
 pub struct IntoIter<K, V>(IntoIterInner<K, V>);
 
+// match `IndexMap`'s `UnwindSafe` bounds (`HashMap`'s owning iterators require `RefUnwindSafe`)
+impl<K: UnwindSafe, V: UnwindSafe> UnwindSafe for IntoIter<K, V> {}
+
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for IntoIter<K, V> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     self.0.fmt(f)
@@ -512,7 +536,11 @@ impl<K, V: fmt::Debug> fmt::Debug for ValuesMut<'_, K, V> {
 }
 
 /// An owning iterator over the keys of a [`Map`].
-pub struct IntoKeys<K, V>(IntoKeysInner<K, V>);
+// match `HashMap`'s dropck across both backends (`IndexMap` stores `MaybeUninit<V>`)
+pub struct IntoKeys<K, V>(IntoKeysInner<K, V>, PhantomData<V>);
+
+// match `IndexMap`'s `UnwindSafe` bounds (`HashMap`'s owning iterators require `RefUnwindSafe`)
+impl<K: UnwindSafe, V: UnwindSafe> UnwindSafe for IntoKeys<K, V> {}
 
 impl<K: fmt::Debug, V> fmt::Debug for IntoKeys<K, V> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -521,7 +549,11 @@ impl<K: fmt::Debug, V> fmt::Debug for IntoKeys<K, V> {
 }
 
 /// An owning iterator over the values of a [`Map`].
-pub struct IntoValues<K, V>(IntoValuesInner<K, V>);
+// match `HashMap`'s dropck across both backends (`IndexMap` stores `MaybeUninit<K>`)
+pub struct IntoValues<K, V>(IntoValuesInner<K, V>, PhantomData<K>);
+
+// match `IndexMap`'s `UnwindSafe` bounds (`HashMap`'s owning iterators require `RefUnwindSafe`)
+impl<K: UnwindSafe, V: UnwindSafe> UnwindSafe for IntoValues<K, V> {}
 
 impl<K, V: fmt::Debug> fmt::Debug for IntoValues<K, V> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -576,8 +608,8 @@ impl_iter!(IntoIter<K, V>, (K, V));
 impl_iter!(Keys<'a, K, V>, &'a K);
 impl_iter!(Values<'a, K, V>, &'a V);
 impl_iter!(ValuesMut<'a, K, V>, &'a mut V, PhantomData);
-impl_iter!(IntoKeys<K, V>, K);
-impl_iter!(IntoValues<K, V>, V);
+impl_iter!(IntoKeys<K, V>, K, PhantomData);
+impl_iter!(IntoValues<K, V>, V, PhantomData);
 
 // the concrete backing map, selected by the enabled cargo features
 #[cfg(all(not(feature = "preserve_order"), not(feature = "fast_hash")))]
@@ -641,6 +673,8 @@ type IntoValuesInner<K, V> = indexmap::map::IntoValues<K, V>;
 
 #[cfg(test)]
 mod test {
+  use std::cell::Cell;
+
   use super::*;
 
   #[test]
@@ -1079,6 +1113,7 @@ mod test {
   fn iterator_trait_bounds() {
     fn assert_iter_traits<I: ExactSizeIterator + FusedIterator + Default>() {}
     fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_unwind_safe<T: UnwindSafe>() {}
 
     assert_send_sync::<Map<String, i32>>();
     assert_send_sync::<Entry<'_, String, i32>>();
@@ -1092,6 +1127,10 @@ mod test {
     assert_send_sync::<ValuesMut<'_, String, i32>>();
     assert_send_sync::<IntoKeys<String, i32>>();
     assert_send_sync::<IntoValues<String, i32>>();
+
+    assert_unwind_safe::<IntoIter<Cell<u32>, Cell<u32>>>();
+    assert_unwind_safe::<IntoKeys<Cell<u32>, Cell<u32>>>();
+    assert_unwind_safe::<IntoValues<Cell<u32>, Cell<u32>>>();
 
     #[derive(Hash, Eq, PartialEq)]
     struct NonCloneNonDebug(i32);
@@ -1124,5 +1163,91 @@ mod test {
     assert_eq!(format!("{:?}", val_debug_map.values()), "[42]");
     assert_eq!(format!("{:?}", val_debug_map.values_mut()), "[42]");
     assert_eq!(format!("{:?}", val_debug_map.into_values()), "[42]");
+  }
+
+  #[test]
+  fn retain_without_hash_eq_and_order() {
+    struct NoHash(u32);
+
+    let mut empty: Map<NoHash, u32> = Map::new();
+    empty.retain(|k, v| k.0 == *v);
+    assert!(empty.is_empty());
+
+    let mut map: Map<String, i32> = Map::from([
+      ("a".to_string(), 1),
+      ("b".to_string(), 2),
+      ("c".to_string(), 3),
+      ("d".to_string(), 4),
+    ]);
+    map.retain(|_, v| {
+      *v *= 10;
+      *v != 20
+    });
+    assert_eq!(map.len(), 3);
+    assert_eq!(map.get("a"), Some(&10));
+    assert_eq!(map.get("b"), None);
+    assert_eq!(map.get("c"), Some(&30));
+    assert_eq!(map.get("d"), Some(&40));
+    #[cfg(feature = "preserve_order")]
+    assert_eq!(map.keys().map(String::as_str).collect::<Vec<_>>(), vec!["a", "c", "d"]);
+  }
+
+  #[test]
+  fn debug_formatting() {
+    let empty: Map<&str, i32> = Map::new();
+    assert_eq!(format!("{empty:?}"), "{}");
+
+    let single = Map::from([("a", 1)]);
+    assert_eq!(format!("{single:?}"), r#"{"a": 1}"#);
+
+    let pair = Map::from([("a", 1), ("b", 2)]);
+    let pair_debug = format!("{pair:?}");
+    #[cfg(feature = "preserve_order")]
+    assert_eq!(pair_debug, r#"{"a": 1, "b": 2}"#);
+    #[cfg(not(feature = "preserve_order"))]
+    assert!(pair_debug == r#"{"a": 1, "b": 2}"# || pair_debug == r#"{"b": 2, "a": 1}"#);
+  }
+
+  #[test]
+  fn clone_from() {
+    let source = Map::from([("a", 1), ("b", 2), ("c", 3)]);
+    let mut dest = Map::from([("b", 99), ("z", 100)]);
+    dest.clone_from(&source);
+    assert_eq!(dest, source);
+    assert!(!dest.contains_key("z"));
+    #[cfg(feature = "preserve_order")]
+    assert_eq!(
+      dest.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+      vec![("a", 1), ("b", 2), ("c", 3)]
+    );
+
+    let empty: Map<&str, i32> = Map::new();
+    dest.clone_from(&empty);
+    assert!(dest.is_empty());
+  }
+
+  #[test]
+  fn from_array_and_extend_refs() {
+    let from_empty: Map<&str, i32> = Map::from([]);
+    assert!(from_empty.is_empty());
+
+    let from_dup = Map::from([("a", 1), ("b", 2), ("a", 10)]);
+    assert_eq!(from_dup.len(), 2);
+    assert_eq!(from_dup["a"], 10);
+    assert_eq!(from_dup["b"], 2);
+    #[cfg(feature = "preserve_order")]
+    assert_eq!(from_dup.keys().copied().collect::<Vec<_>>(), vec!["a", "b"]);
+
+    let mut extended = Map::from([("a", 1), ("b", 2)]);
+    let extra = Map::from([("b", 20), ("c", 3)]);
+    extended.extend(&extra);
+    extended.extend([(&"d", &4)]);
+    assert_eq!(extended.len(), 4);
+    assert_eq!(extended["a"], 1);
+    assert_eq!(extended["b"], 20);
+    assert_eq!(extended["c"], 3);
+    assert_eq!(extended["d"], 4);
+    #[cfg(feature = "preserve_order")]
+    assert_eq!(extended.keys().copied().collect::<Vec<_>>(), vec!["a", "b", "c", "d"]);
   }
 }
