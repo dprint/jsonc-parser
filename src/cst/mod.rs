@@ -1787,10 +1787,19 @@ impl CstObject {
     let container = CstContainerNode::Object(self.clone());
     // infer before ensure_multiline turns a single-line object into a multiline one without trailing commas
     let uses_trailing_commas = uses_trailing_commas(container.clone().into());
-    self.ensure_multiline();
+    let expanded_to_multiline = ensure_multiline(&container);
+    let properties: Vec<CstNode> = self.properties().into_iter().map(|c| c.into()).collect();
+    if expanded_to_multiline
+      && uses_trailing_commas
+      && let Some(last_prop) = properties.last()
+      && last_prop.trailing_comma().is_none()
+    {
+      let mut comma_index = last_prop.child_index() + 1;
+      container.raw_insert_child(Some(&mut comma_index), CstToken::new(',').into());
+    }
     insert_or_append_to_container(
       &container,
-      self.properties().into_iter().map(|c| c.into()).collect(),
+      properties,
       index,
       InsertValue::Property(prop_name, value),
       uses_trailing_commas,
@@ -3520,7 +3529,7 @@ fn replace_with(node: CstNode, replacement: InsertValue) -> Option<CstNode> {
   };
   let style_info = StyleInfo {
     newline_kind: parent.root_node().map(|r| r.newline_kind()).unwrap_or_default(),
-    uses_trailing_commas: uses_trailing_commas(parent.clone().into()),
+    uses_trailing_commas: uses_trailing_commas(node),
   };
   parent.remove_child_set_no_parent(child_index);
   parent.raw_insert_value_with_internal_indent(Some(&mut child_index), replacement, &style_info, &indents);
@@ -3628,7 +3637,12 @@ fn insert_or_append_to_container(
           .unwrap_or(children.len())
       }
     } else if delimiters.is_some_and(|(open, _)| children.first().and_then(|c| c.token_char()) == Some(open)) {
-      children[0].child_index() + 1
+      children[0]
+        .trailing_comments_same_line()
+        .last()
+        .map(|t| t.child_index())
+        .unwrap_or_else(|| children[0].child_index())
+        + 1
     } else {
       0
     };
@@ -3642,17 +3656,6 @@ fn insert_or_append_to_container(
       );
       container.raw_insert_value_with_internal_indent(Some(&mut insert_index), value, &style_info, &child_indents);
       inserted_node = container.child_at_index(insert_index - 1).unwrap();
-      if next_node.is_none()
-        && !has_separating_newline(container.child_at_index(insert_index - 1).unwrap().next_siblings())
-      {
-        container.raw_insert_children(
-          Some(&mut insert_index),
-          vec![
-            CstNewline::new(style_info.newline_kind).into(),
-            CstWhitespace::new(indents.current_indent.clone()).into(),
-          ],
-        );
-      }
     } else {
       container.raw_insert_value_with_internal_indent(Some(&mut insert_index), value, &style_info, &child_indents);
       inserted_node = container.child_at_index(insert_index - 1).unwrap();
@@ -3678,11 +3681,32 @@ fn insert_or_append_to_container(
           ],
         );
       }
-    } else {
+    } else if !container
+      .child_at_index(insert_index)
+      .is_some_and(|n| n.is_whitespace())
+    {
       container.raw_insert_child(Some(&mut insert_index), CstWhitespace::new(" ".to_string()).into());
     }
-  } else if style_info.uses_trailing_commas && force_multiline {
-    container.raw_insert_children(Some(&mut insert_index), vec![CstToken::new(',').into()]);
+  } else {
+    if style_info.uses_trailing_commas && force_multiline {
+      container.raw_insert_children(Some(&mut insert_index), vec![CstToken::new(',').into()]);
+    }
+    if elements.is_empty() && force_multiline {
+      while let Some(next) = container.child_at_index(insert_index)
+        && next.is_whitespace()
+      {
+        next.remove_raw();
+      }
+      if !has_separating_newline(container.child_at_index(insert_index - 1).unwrap().next_siblings()) {
+        container.raw_insert_children(
+          Some(&mut insert_index),
+          vec![
+            CstNewline::new(style_info.newline_kind).into(),
+            CstWhitespace::new(indents.current_indent.clone()).into(),
+          ],
+        );
+      }
+    }
   }
 
   inserted_node
@@ -3766,10 +3790,10 @@ fn trim_inner_start_and_end_blanklines(node: &CstContainerNode) {
   remove_blank_lines_after_first(&mut children);
 }
 
-fn ensure_multiline(container: &CstContainerNode) {
+fn ensure_multiline(container: &CstContainerNode) -> bool {
   let children = container.children();
   if !has_surrounding_tokens(container, &children) || children.iter().any(|c| c.is_newline()) {
-    return;
+    return false;
   }
 
   let indents = compute_indents(&container.clone().into());
@@ -3782,7 +3806,7 @@ fn ensure_multiline(container: &CstContainerNode) {
   let mut new_children = Vec::with_capacity(children.len() * 2 + 2);
   let mut iter = children.into_iter();
   let (Some(open), Some(close)) = (iter.next(), iter.next_back()) else {
-    return;
+    return false;
   };
   new_children.push(open);
 
@@ -3820,6 +3844,7 @@ fn ensure_multiline(container: &CstContainerNode) {
   new_children.push(close);
 
   container.raw_set_children(new_children);
+  true
 }
 
 /// Whether an object or array starts and ends with its opening and closing delimiter tokens.
@@ -6956,6 +6981,355 @@ value3: true
       assert!(!cst.uses_trailing_commas());
       assert!(with_trailing.uses_trailing_commas());
       assert!(with_trailing.get("x").unwrap().value().unwrap().uses_trailing_commas());
+    }
+  }
+
+  #[test]
+  fn insert_into_empty_container_trailing_comma_and_whitespace() {
+    // trailing comma goes right after the inserted value, before the closing newline and indent
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"arr\": [],\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .array_value("arr")
+        .unwrap()
+        .append(json!({ "x": 1 }));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1,\n  \"arr\": [\n    {\n      \"x\": 1,\n    },\n  ],\n}"
+      );
+    }
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"arr\": [],\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .array_value("arr")
+        .unwrap()
+        .insert(0, json!({ "x": 1 }));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1,\n  \"arr\": [\n    {\n      \"x\": 1,\n    },\n  ],\n}"
+      );
+    }
+    // whitespace-padded empty array drops old padding before the closing delimiter
+    {
+      let cst = build_cst("{\n  \"a\": [   ]\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .array_value("a")
+        .unwrap()
+        .append(json!({ "x": 1 }));
+      assert_eq!(cst.to_string(), "{\n  \"a\": [\n    {\n      \"x\": 1\n    }\n  ]\n}");
+    }
+    {
+      let cst = build_cst("[   ]");
+      cst.array_value().unwrap().append(json!({ "x": 1 }));
+      assert_eq!(cst.to_string(), "[\n  {\n    \"x\": 1\n  }\n]");
+    }
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"arr\": [   ],\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .array_value("arr")
+        .unwrap()
+        .append(json!({ "x": 1 }));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1,\n  \"arr\": [\n    {\n      \"x\": 1,\n    },\n  ],\n}"
+      );
+    }
+    // empty container with inline block comment preserves the comment and trims trailing spaces
+    {
+      let cst = build_cst("{\n  \"a\": [ /* c */ ]\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .array_value("a")
+        .unwrap()
+        .append(json!({ "x": 1 }));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": [ /* c */\n    {\n      \"x\": 1\n    }\n  ]\n}"
+      );
+    }
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"arr\": [ /* c */ ],\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .array_value("arr")
+        .unwrap()
+        .append(json!({ "x": 1 }));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1,\n  \"arr\": [ /* c */\n    {\n      \"x\": 1,\n    },\n  ],\n}"
+      );
+    }
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"arr\": [ /* c */ ],\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .array_value("arr")
+        .unwrap()
+        .insert(0, json!({ "x": 1 }));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1,\n  \"arr\": [ /* c */\n    {\n      \"x\": 1,\n    },\n  ],\n}"
+      );
+    }
+    // multiline empty array with comment and trailing spaces before newline
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"arr\": [\n    // comment\n  ],\n}");
+      cst.object_value().unwrap().array_value("arr").unwrap().append(json!(1));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1,\n  \"arr\": [\n    // comment\n    1,\n  ],\n}"
+      );
+    }
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"arr\": [\n    /* c */   \n  ],\n}");
+      cst.object_value().unwrap().array_value("arr").unwrap().append(json!(1));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1,\n  \"arr\": [\n    /* c */\n    1,\n  ],\n}"
+      );
+    }
+    {
+      let cst = build_cst("{\n  \"a\": [   \n  ]\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .array_value("a")
+        .unwrap()
+        .append(json!({ "x": 1 }));
+      assert_eq!(cst.to_string(), "{\n  \"a\": [\n    {\n      \"x\": 1\n    }\n  ]\n}");
+    }
+  }
+
+  #[test]
+  fn insert_single_line_array_spacing() {
+    for (input, index, value, expected) in [
+      ("[1, 2]", 1, json!(10), "[1, 10, 2]"),
+      ("[1,2]", 1, json!(10), "[1, 10, 2]"),
+      ("[1, 2]", 0, json!(0), "[0, 1, 2]"),
+      ("[ 1, 2 ]", 0, json!(0), "[0, 1, 2 ]"),
+      ("[ 1, 2 ]", 1, json!(10), "[ 1, 10, 2 ]"),
+      ("[1, /* c */ 2]", 1, json!(10), "[1, 10, /* c */ 2]"),
+      ("[1,/* c */ 2]", 1, json!(10), "[1, 10, /* c */ 2]"),
+    ] {
+      let cst = build_cst(input);
+      cst.array_value().unwrap().insert(index, value);
+      assert_eq!(cst.to_string(), expected, "input={input:?}");
+    }
+  }
+
+  #[test]
+  fn insert_at_zero_preserves_opening_line_comments() {
+    // object with line or block comment on opening brace line
+    {
+      let cst = build_cst("{ // header\n  \"a\": 1\n}");
+      cst.object_value().unwrap().insert(0, "z", json!(0));
+      assert_eq!(cst.to_string(), "{ // header\n  \"z\": 0,\n  \"a\": 1\n}");
+    }
+    {
+      let cst = build_cst("{ /* header */\n  \"a\": 1\n}");
+      cst.object_value().unwrap().insert(0, "z", json!(0));
+      assert_eq!(cst.to_string(), "{ /* header */\n  \"z\": 0,\n  \"a\": 1\n}");
+    }
+    {
+      let cst = build_cst("{ /* a */ /* b */\n  \"x\": 1\n}");
+      cst.object_value().unwrap().insert(0, "z", json!(0));
+      assert_eq!(cst.to_string(), "{ /* a */ /* b */\n  \"z\": 0,\n  \"x\": 1\n}");
+    }
+    // array with line or block comment on opening bracket line
+    {
+      let cst = build_cst("[ // header\n  1\n]");
+      cst.array_value().unwrap().insert(0, json!(0));
+      assert_eq!(cst.to_string(), "[ // header\n  0,\n  1\n]");
+    }
+    {
+      let cst = build_cst("[ /* header */\n  1\n]");
+      cst.array_value().unwrap().insert(0, json!(0));
+      assert_eq!(cst.to_string(), "[ /* header */\n  0,\n  1\n]");
+    }
+    // inline block comment owned by the first item stays attached to that item
+    {
+      let cst = build_cst("{ /* c */ \"a\": 1 }");
+      cst.object_value().unwrap().insert(0, "z", json!(0));
+      assert_eq!(cst.to_string(), "{\n  \"z\": 0,\n  /* c */ \"a\": 1\n}");
+    }
+    {
+      let cst = build_cst("{ /* c */ \"a\": 1\n}");
+      cst.object_value().unwrap().insert(0, "z", json!(0));
+      assert_eq!(cst.to_string(), "{\n  \"z\": 0,\n  /* c */ \"a\": 1\n}");
+    }
+    {
+      let cst = build_cst("[ /* c */ 1 ]");
+      cst.array_value().unwrap().insert(0, json!(0));
+      assert_eq!(cst.to_string(), "[0, /* c */ 1 ]");
+    }
+  }
+
+  #[test]
+  fn insert_into_single_line_object_inherits_trailing_commas() {
+    // inserting before existing properties expands and adds a trailing comma to the last property
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"obj\": { \"x\": 1 },\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .object_value("obj")
+        .unwrap()
+        .insert(0, "y", json!({ "z": 2 }));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1,\n  \"obj\": {\n    \"y\": {\n      \"z\": 2,\n    },\n    \"x\": 1,\n  },\n}"
+      );
+    }
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"obj\": { \"x\": 1, \"w\": 2 },\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .object_value("obj")
+        .unwrap()
+        .insert(1, "y", json!(3));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1,\n  \"obj\": {\n    \"x\": 1,\n    \"y\": 3,\n    \"w\": 2,\n  },\n}"
+      );
+    }
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"obj\": { \"x\": 1 /* c */ },\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .object_value("obj")
+        .unwrap()
+        .insert(0, "y", json!(2));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1,\n  \"obj\": {\n    \"y\": 2,\n    \"x\": 1, /* c */\n  },\n}"
+      );
+    }
+    // single-line root object without trailing commas does not gain one
+    {
+      let cst = build_cst("{ \"value\": 4 }");
+      cst.object_value().unwrap().insert(0, "first", json!(1));
+      assert_eq!(cst.to_string(), "{\n  \"first\": 1,\n  \"value\": 4\n}");
+    }
+    // single-line root object with an existing trailing comma does not gain a duplicate comma
+    {
+      let cst = build_cst("{ \"value\": 4, }");
+      cst.object_value().unwrap().insert(0, "first", json!(1));
+      assert_eq!(cst.to_string(), "{\n  \"first\": 1,\n  \"value\": 4,\n}");
+    }
+    // explicit multiline object without trailing commas inside a trailing-comma parent does not gain one
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"obj\": {\n    \"x\": 1\n  },\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .object_value("obj")
+        .unwrap()
+        .insert(0, "y", json!(2));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": 1,\n  \"obj\": {\n    \"y\": 2,\n    \"x\": 1\n  },\n}"
+      );
+    }
+  }
+
+  #[test]
+  fn replace_with_preserves_target_trailing_comma_style() {
+    // replacing a trailing-comma object inside a non-trailing array keeps trailing commas
+    {
+      let cst = build_cst("[\n  {\n    \"x\": 2,\n  }\n]");
+      cst.array_value().unwrap().elements()[0]
+        .as_object()
+        .unwrap()
+        .replace_with(json!({ "y": 3 }));
+      assert_eq!(cst.to_string(), "[\n  {\n    \"y\": 3,\n  }\n]");
+    }
+    // replacing a non-trailing object inside a trailing-comma array omits trailing commas
+    {
+      let cst = build_cst("[\n  {\n    \"x\": 2\n  },\n]");
+      cst.array_value().unwrap().elements()[0]
+        .as_object()
+        .unwrap()
+        .replace_with(json!({ "y": 3 }));
+      assert_eq!(cst.to_string(), "[\n  {\n    \"y\": 3\n  },\n]");
+    }
+    // replacing a property whose object uses trailing commas inside a non-trailing root object
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"b\": {\n    \"x\": 2,\n  }\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .get("b")
+        .unwrap()
+        .replace_with("c", json!({ "y": 3 }));
+      assert_eq!(cst.to_string(), "{\n  \"a\": 1,\n  \"c\": {\n    \"y\": 3,\n  }\n}");
+    }
+    // replacing a property whose object omits trailing commas inside a trailing-comma root object
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"b\": {\n    \"x\": 2\n  },\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .get("b")
+        .unwrap()
+        .replace_with("c", json!({ "y": 3 }));
+      assert_eq!(cst.to_string(), "{\n  \"a\": 1,\n  \"c\": {\n    \"y\": 3\n  },\n}");
+    }
+    // replacing an array preserves its own trailing-comma style over the parent's
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"arr\": [\n    1,\n  ]\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .array_value("arr")
+        .unwrap()
+        .replace_with(json!({ "y": 3 }));
+      assert_eq!(cst.to_string(), "{\n  \"a\": 1,\n  \"arr\": {\n    \"y\": 3,\n  }\n}");
+    }
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"arr\": [\n    1\n  ],\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .array_value("arr")
+        .unwrap()
+        .replace_with(json!({ "y": 3 }));
+      assert_eq!(cst.to_string(), "{\n  \"a\": 1,\n  \"arr\": {\n    \"y\": 3\n  },\n}");
+    }
+    // replacing a leaf or empty container inherits ancestor trailing-comma style
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .get("a")
+        .unwrap()
+        .value()
+        .unwrap()
+        .as_number_lit()
+        .unwrap()
+        .replace_with(json!({ "y": 3 }));
+      assert_eq!(cst.to_string(), "{\n  \"a\": {\n    \"y\": 3,\n  },\n}");
+    }
+    {
+      let cst = build_cst("[\n  {},\n]");
+      cst.array_value().unwrap().elements()[0]
+        .as_object()
+        .unwrap()
+        .replace_with(json!({ "y": 3 }));
+      assert_eq!(cst.to_string(), "[\n  {\n    \"y\": 3,\n  },\n]");
     }
   }
 }
