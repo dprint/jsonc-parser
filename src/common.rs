@@ -1,5 +1,5 @@
 /// Positional information about a start and end point in the text.
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct Range {
   /// Start position of the node in the text.
   pub start: usize,
@@ -44,10 +44,10 @@ pub trait Ranged {
     &text[range.start..range.end]
   }
 
-  /// Gets the end byte index minus the start byte index of the range.
+  /// Gets the end byte index minus the start byte index of the range, saturating at `0` if `end < start`.
   fn width(&self) -> usize {
     let range = self.range();
-    range.end - range.start
+    range.end.saturating_sub(range.start)
   }
 }
 
@@ -121,4 +121,34 @@ fn fill_bare_decimal_point(num: &str) -> std::borrow::Cow<'_, str> {
   filled.push_str(if before { ".0" } else { "0." });
   filled.push_str(&num[dot + 1..]);
   std::borrow::Cow::Owned(filled)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::Range;
+  use super::Ranged;
+
+  #[test]
+  fn range_width_and_eq() {
+    fn assert_eq_trait<T: Eq>() {}
+    assert_eq_trait::<Range>();
+
+    assert_eq!(Range::new(0, 0).width(), 0);
+    assert_eq!(Range::new(5, 5).width(), 0);
+    assert_eq!(Range::new(2, 10).width(), 8);
+    assert_eq!(Range::new(10, 5).width(), 0);
+    assert_eq!(Range::new(usize::MAX, 0).width(), 0);
+    assert_eq!(Range::new(0, usize::MAX).width(), usize::MAX);
+    assert_eq!(Range::from_byte_index(4).width(), 0);
+
+    struct CustomRanged(Range);
+    impl Ranged for CustomRanged {
+      fn range(&self) -> Range {
+        self.0
+      }
+    }
+
+    assert_eq!(CustomRanged(Range::new(3, 9)).width(), 6);
+    assert_eq!(CustomRanged(Range::new(9, 3)).width(), 0);
+  }
 }
