@@ -118,8 +118,8 @@ impl<'a> Scanner<'a> {
         },
         b'-' | b'+' | b'0'..=b'9' => self.parse_number(),
         b'.' if matches!(self.bytes.get(self.byte_index + 1), Some(b'0'..=b'9')) => self.parse_number(),
-        b'I' if self.allow_non_finite_numbers && self.try_move_whole_word("Infinity") => Ok(Token::Number("Infinity")),
-        b'N' if self.allow_non_finite_numbers && self.try_move_whole_word("NaN") => Ok(Token::Number("NaN")),
+        b'I' if self.allow_non_finite_numbers && self.try_move_keyword("Infinity") => Ok(Token::Number("Infinity")),
+        b'N' if self.allow_non_finite_numbers && self.try_move_keyword("NaN") => Ok(Token::Number("NaN")),
         b't' if self.try_move_keyword("true") => Ok(Token::Boolean(true)),
         b'f' if self.try_move_keyword("false") => Ok(Token::Boolean(false)),
         b'n' if self.try_move_keyword("null") => Ok(Token::Null),
@@ -390,49 +390,79 @@ impl<'a> Scanner<'a> {
     }
   }
 
-  fn try_move_word(&mut self, text: &str) -> bool {
-    let text_bytes = text.as_bytes();
-    let end = self.byte_index + text_bytes.len();
-    if end > self.bytes.len() {
+  /// Matches a keyword or non-finite literal when it is not the prefix of a longer word.
+  /// A following `-` continues a word unless it begins a negative number token (so `true-key`
+  /// and `NaN-key` scan as single words while `[true-1]` and `[Infinity-1]` split).
+  fn try_move_keyword(&mut self, text: &str) -> bool {
+    let end = self.byte_index + text.len();
+    if !self.matches_word_at(self.byte_index, text) {
       return false;
     }
-    if &self.bytes[self.byte_index..end] != text_bytes {
+    if self.bytes.get(end) == Some(&b'-') && !self.starts_negative_number_at(end) {
       return false;
-    }
-    // ensure the word is not followed by an alphanumeric character or `$`
-    if let Some(&next_byte) = self.bytes.get(end) {
-      if next_byte.is_ascii_alphanumeric() || next_byte == b'$' {
-        return false;
-      }
-      // check non-ASCII alphanumeric
-      if next_byte >= 0x80
-        && let Some(c) = self.file_text[end..].chars().next()
-        && c.is_alphanumeric()
-      {
-        return false;
-      }
     }
     self.byte_index = end;
     true
   }
 
-  /// Like `try_move_word`, but also refuses a following `_` so a property name like
-  /// `true_count` or `null_value` still scans as one word. A following `-` is still
-  /// treated as a keyword boundary (`[true-1]`).
-  fn try_move_keyword(&mut self, text: &str) -> bool {
-    if self.bytes.get(self.byte_index + text.len()) == Some(&b'_') {
-      return false;
+  fn try_move_word(&mut self, text: &str) -> bool {
+    if self.matches_word_at(self.byte_index, text) {
+      self.byte_index += text.len();
+      true
+    } else {
+      false
     }
-    self.try_move_word(text)
   }
 
-  /// Like `try_move_word`, but also refuses the characters `parse_word` continues a word with,
-  /// so a property name like `Infinity_count` or `NaN-key` still scans as one word.
-  fn try_move_whole_word(&mut self, text: &str) -> bool {
-    if matches!(self.bytes.get(self.byte_index + text.len()), Some(b'-' | b'_')) {
+  fn starts_negative_number_at(&self, mut offset: usize) -> bool {
+    loop {
+      if self.bytes.get(offset) != Some(&b'-') {
+        return false;
+      }
+      let after_sign = offset + 1;
+      match self.bytes.get(after_sign) {
+        Some(b'0'..=b'9') => return true,
+        Some(b'.') => return matches!(self.bytes.get(after_sign + 1), Some(b'0'..=b'9')),
+        Some(&b @ (b'I' | b'N')) if self.allow_non_finite_numbers => {
+          let word = if b == b'I' { "Infinity" } else { "NaN" };
+          if !self.matches_word_at(after_sign, word) {
+            return false;
+          }
+          let after_word = after_sign + word.len();
+          if self.bytes.get(after_word) == Some(&b'-') {
+            offset = after_word;
+            continue;
+          }
+          return true;
+        }
+        _ => return false,
+      }
+    }
+  }
+
+  fn matches_word_at(&self, start: usize, text: &str) -> bool {
+    let text_bytes = text.as_bytes();
+    let end = start + text_bytes.len();
+    if end > self.bytes.len() || &self.bytes[start..end] != text_bytes {
       return false;
     }
-    self.try_move_word(text)
+    self.is_identifier_boundary(end)
+  }
+
+  fn is_identifier_boundary(&self, index: usize) -> bool {
+    let Some(&next_byte) = self.bytes.get(index) else {
+      return true;
+    };
+    if next_byte.is_ascii_alphanumeric() || next_byte == b'$' || next_byte == b'_' {
+      return false;
+    }
+    if next_byte >= 0x80
+      && let Some(c) = self.file_text[index..].chars().next()
+      && c.is_alphanumeric()
+    {
+      return false;
+    }
+    true
   }
 
   fn parse_word(&mut self) -> Result<Token<'a>, ParseError> {
@@ -467,9 +497,7 @@ impl<'a> Scanner<'a> {
       }
     }
 
-    if self.byte_index == start_byte_index {
-      return Err(self.create_error_for_current_token(ParseErrorKind::UnexpectedToken));
-    }
+    debug_assert!(self.byte_index > start_byte_index);
 
     Ok(Token::Word(&self.file_text[start_byte_index..self.byte_index]))
   }
@@ -839,15 +867,51 @@ mod tests {
       ],
     );
     assert_has_error("-Infinit", "Expected digit following negative sign on line 1 column 2");
-    // with missing commas, a signed keyword ends where `-1-1` would end
+    for invalid in [
+      "-NaN_",
+      "-NaN$",
+      "-NaNx",
+      "-NaNé",
+      "-Infinity_",
+      "-Infinity$",
+      "-Infinityx",
+      "+NaN_",
+      "+NaN$",
+      "+Infinity_",
+      "+Infinity$",
+    ] {
+      assert_has_error(invalid, "Expected digit following negative sign on line 1 column 2");
+    }
+    // with missing commas, signed and unsigned non-finite numbers split before another signed number
     assert_has_tokens(
-      "-Infinity-1, -NaN_",
+      "-Infinity-1, -NaN-1, Infinity-1, NaN-1, Infinity-.5, NaN-.5, Infinity+1, Infinity-NaN, NaN-Infinity",
       vec![
         Token::Number("-Infinity"),
         Token::Number("-1"),
         Token::Comma,
         Token::Number("-NaN"),
-        Token::Word("_"),
+        Token::Number("-1"),
+        Token::Comma,
+        Token::Number("Infinity"),
+        Token::Number("-1"),
+        Token::Comma,
+        Token::Number("NaN"),
+        Token::Number("-1"),
+        Token::Comma,
+        Token::Number("Infinity"),
+        Token::Number("-.5"),
+        Token::Comma,
+        Token::Number("NaN"),
+        Token::Number("-.5"),
+        Token::Comma,
+        Token::Number("Infinity"),
+        Token::Number("+1"),
+        Token::Comma,
+        Token::Number("Infinity"),
+        Token::Number("-NaN"),
+        Token::Comma,
+        Token::Number("NaN"),
+        Token::Number("-Infinity"),
       ],
     );
   }
@@ -906,6 +970,133 @@ mod tests {
         Token::Number("-1"),
       ],
     );
+  }
+
+  #[test]
+  fn it_tokenizes_hyphen_boundaries_for_keywords_and_non_finite_numbers() {
+    assert_has_tokens(
+      "true-key: false-key: null-key: true-: false-: null-: true--: NaN-key: Infinity-count: NaN-: Infinity-: true-Inf: true-Infinityx: true-Infinity_: true-Infinity$: true-NaN_: true-NaN$: true-Infinity-key: true-NaN-key: true-NaN-: true-é",
+      vec![
+        Token::Word("true-key"),
+        Token::Colon,
+        Token::Word("false-key"),
+        Token::Colon,
+        Token::Word("null-key"),
+        Token::Colon,
+        Token::Word("true-"),
+        Token::Colon,
+        Token::Word("false-"),
+        Token::Colon,
+        Token::Word("null-"),
+        Token::Colon,
+        Token::Word("true--"),
+        Token::Colon,
+        Token::Word("NaN-key"),
+        Token::Colon,
+        Token::Word("Infinity-count"),
+        Token::Colon,
+        Token::Word("NaN-"),
+        Token::Colon,
+        Token::Word("Infinity-"),
+        Token::Colon,
+        Token::Word("true-Inf"),
+        Token::Colon,
+        Token::Word("true-Infinityx"),
+        Token::Colon,
+        Token::Word("true-Infinity_"),
+        Token::Colon,
+        Token::Word("true-Infinity$"),
+        Token::Colon,
+        Token::Word("true-NaN_"),
+        Token::Colon,
+        Token::Word("true-NaN$"),
+        Token::Colon,
+        Token::Word("true-Infinity-key"),
+        Token::Colon,
+        Token::Word("true-NaN-key"),
+        Token::Colon,
+        Token::Word("true-NaN-"),
+        Token::Colon,
+        Token::Word("true-é"),
+      ],
+    );
+
+    assert_has_tokens(
+      "true-.5, false-.5, null-.5, true-0xFF, true-Infinity, false-NaN, null-Infinity, true-Infinity-1, true-Infinity-NaN",
+      vec![
+        Token::Boolean(true),
+        Token::Number("-.5"),
+        Token::Comma,
+        Token::Boolean(false),
+        Token::Number("-.5"),
+        Token::Comma,
+        Token::Null,
+        Token::Number("-.5"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-0xFF"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-Infinity"),
+        Token::Comma,
+        Token::Boolean(false),
+        Token::Number("-NaN"),
+        Token::Comma,
+        Token::Null,
+        Token::Number("-Infinity"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-Infinity"),
+        Token::Number("-1"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-Infinity"),
+        Token::Number("-NaN"),
+      ],
+    );
+
+    assert_has_tokens(
+      "{ true-key/*c*/: 1 }",
+      vec![
+        Token::OpenBrace,
+        Token::Word("true-key"),
+        Token::CommentBlock("c"),
+        Token::Colon,
+        Token::Number("1"),
+        Token::CloseBrace,
+      ],
+    );
+
+    // when non-finite numbers are disabled, `-Infinity`/`-NaN` do not start a number
+    let no_non_finite = ScannerOptions {
+      allow_non_finite_numbers: false,
+      ..Default::default()
+    };
+    assert_has_tokens_with_options(
+      "true-Infinity, false-NaN, Infinity-1, NaN-1",
+      vec![
+        Token::Word("true-Infinity"),
+        Token::Comma,
+        Token::Word("false-NaN"),
+        Token::Comma,
+        Token::Word("Infinity-1"),
+        Token::Comma,
+        Token::Word("NaN-1"),
+      ],
+      &no_non_finite,
+    );
+
+    // bare decimal point disabled still splits `-.5` as a negative number token, while `-.a` stays a word error
+    let no_bare_decimal = ScannerOptions {
+      allow_bare_decimal_point_numbers: false,
+      ..Default::default()
+    };
+    assert_has_error_with_options(
+      "[true-.5]",
+      "Leading or trailing decimal points on numbers are not allowed on line 1 column 6",
+      &no_bare_decimal,
+    );
+    assert_has_error("{ true-.a: 1 }", "Unexpected token on line 1 column 3");
   }
 
   #[test]
@@ -1090,7 +1281,12 @@ mod tests {
   }
 
   fn assert_has_tokens(text: &str, tokens: Vec<Token>) {
-    let mut scanner = Scanner::new(text, &Default::default());
+    assert_has_tokens_with_options(text, tokens, &Default::default());
+  }
+
+  #[track_caller]
+  fn assert_has_tokens_with_options(text: &str, tokens: Vec<Token>, options: &ScannerOptions) {
+    let mut scanner = Scanner::new(text, options);
     let mut scanned_tokens = Vec::new();
 
     loop {
