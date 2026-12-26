@@ -112,6 +112,10 @@ impl<'de> ::serde::Deserializer<'de> for &mut JsoncParser<'de> {
     deserialize_number_with(self, visitor, visit_u128)
   }
 
+  fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    deserialize_number_with(self, visitor, visit_f32)
+  }
+
   fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
     match self.scan()? {
       Some(Token::Null) => visitor.visit_none(),
@@ -162,7 +166,7 @@ impl<'de> ::serde::Deserializer<'de> for &mut JsoncParser<'de> {
   }
 
   forward_to_deserialize_any! {
-    bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64
+    bool i8 i16 i32 i64 u8 u16 u32 u64 f64
     char str string bytes byte_buf unit unit_struct
     seq tuple tuple_struct map struct identifier ignored_any
   }
@@ -244,42 +248,23 @@ fn deserialize_value<'de, T: DeserializeSeed<'de>>(
 // number handling
 
 fn visit_number<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value, ParseError> {
-  // handle hexadecimal
-  let trimmed = raw.trim_start_matches(['-', '+']);
-  if trimmed.len() > 2 && (trimmed.starts_with("0x") || trimmed.starts_with("0X")) {
-    let hex_part = &trimmed[2..];
-    let negative = raw.starts_with('-');
-    if let Ok(val) = i64::from_str_radix(hex_part, 16) {
-      return visitor.visit_i64(if negative { -val } else { val });
-    }
-    // fall back to an i128 for the values that don't fit in an i64, which
-    // are the ones that fit in a u64 and `i64::MIN`
-    return match i128::from_str_radix(hex_part, 16) {
-      Ok(val) => {
-        let val = if negative { -val } else { val };
-        if let Ok(val) = i64::try_from(val) {
-          visitor.visit_i64(val)
-        } else if let Ok(val) = u64::try_from(val) {
-          visitor.visit_u64(val)
-        } else {
-          Err(number_out_of_range_error())
-        }
-      }
-      Err(_) => Err(number_out_of_range_error()),
+  if let Some((negative, hex)) = parse_hex_prefix(raw) {
+    return match parse_hex_int(negative, hex)? {
+      HexInt::Unsigned(v) => visitor.visit_u64(v),
+      HexInt::Signed(v) => visitor.visit_i64(v),
     };
   }
 
-  // strip unary plus
-  let num_str = raw.trim_start_matches('+');
-
-  if let Ok(v) = num_str.parse::<i64>() {
-    // `-0` parses as `0i64` and loses the sign; visit `-0.0` to match serde_json
-    if v == 0 && num_str.starts_with('-') {
-      return visitor.visit_f64(-0.0);
+  let num_str = raw.strip_prefix('+').unwrap_or(raw);
+  if num_str.starts_with('-') {
+    if let Ok(v) = num_str.parse::<i64>() {
+      // `-0` parses as `0i64` and loses the sign; visit `-0.0` to match serde_json
+      if v == 0 {
+        return visitor.visit_f64(-0.0);
+      }
+      return visitor.visit_i64(v);
     }
-    return visitor.visit_i64(v);
-  }
-  if let Ok(v) = num_str.parse::<u64>() {
+  } else if let Ok(v) = num_str.parse::<u64>() {
     return visitor.visit_u64(v);
   }
   match num_str.parse::<f64>() {
@@ -373,11 +358,46 @@ fn visit_u128<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value, P
   visit_number(raw, visitor)
 }
 
+fn visit_f32<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value, ParseError> {
+  if let Some((negative, hex)) = parse_hex_prefix(raw) {
+    let value = match parse_hex_int(negative, hex)? {
+      HexInt::Unsigned(v) => v as f32,
+      HexInt::Signed(v) => v as f32,
+    };
+    return visitor.visit_f32(value);
+  }
+
+  let num_str = raw.strip_prefix('+').unwrap_or(raw);
+  match num_str.parse::<f32>() {
+    Ok(v) if v.is_finite() => visitor.visit_f32(v),
+    _ => Err(number_out_of_range_error()),
+  }
+}
+
 fn visit_signed_int<'de, V: Visitor<'de>>(v: i128, visitor: V) -> Result<V::Value, ParseError> {
   if let Ok(v) = i64::try_from(v) {
     visitor.visit_i64(v)
   } else {
     visitor.visit_i128(v)
+  }
+}
+
+enum HexInt {
+  Unsigned(u64),
+  Signed(i64),
+}
+
+fn parse_hex_int(negative: bool, hex: &str) -> Result<HexInt, ParseError> {
+  let Ok(val) = u64::from_str_radix(hex, 16) else {
+    return Err(number_out_of_range_error());
+  };
+  if !negative || val == 0 {
+    return Ok(HexInt::Unsigned(val));
+  }
+  if val <= i64::MIN.unsigned_abs() {
+    Ok(HexInt::Signed(val.wrapping_neg() as i64))
+  } else {
+    Err(number_out_of_range_error())
   }
 }
 
@@ -1555,6 +1575,353 @@ mod tests {
         .unwrap_err();
     assert_eq!(err.to_string(), "Number is out of range on line 2 column 8");
     assert_eq!(err.range(), Range::new(9, 48));
+  }
+
+  #[test]
+  fn it_should_dispatch_non_negative_integers_via_visit_u64() {
+    struct U64OnlyVisitor;
+
+    impl<'de> Visitor<'de> for U64OnlyVisitor {
+      type Value = u64;
+
+      fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("an unsigned 64-bit integer")
+      }
+
+      fn visit_u64<E: ::serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(value)
+      }
+    }
+
+    #[derive(Debug)]
+    struct ViaU64(u64);
+    impl<'de> ::serde::Deserialize<'de> for ViaU64 {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_u64(U64OnlyVisitor).map(ViaU64)
+      }
+    }
+
+    struct ViaU32(u64);
+    impl<'de> ::serde::Deserialize<'de> for ViaU32 {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_u32(U64OnlyVisitor).map(ViaU32)
+      }
+    }
+
+    struct ViaU16(u64);
+    impl<'de> ::serde::Deserialize<'de> for ViaU16 {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_u16(U64OnlyVisitor).map(ViaU16)
+      }
+    }
+
+    struct ViaU8(u64);
+    impl<'de> ::serde::Deserialize<'de> for ViaU8 {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_u8(U64OnlyVisitor).map(ViaU8)
+      }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum DispatchedNumber {
+      U64(u64),
+      I64(i64),
+      F64(f64),
+    }
+
+    impl<'de> ::serde::Deserialize<'de> for DispatchedNumber {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DispatchVisitor;
+
+        impl<'de> Visitor<'de> for DispatchVisitor {
+          type Value = DispatchedNumber;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a number")
+          }
+
+          fn visit_u64<E: ::serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(DispatchedNumber::U64(value))
+          }
+
+          fn visit_i64<E: ::serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(DispatchedNumber::I64(value))
+          }
+
+          fn visit_f64<E: ::serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            Ok(DispatchedNumber::F64(value))
+          }
+        }
+
+        deserializer.deserialize_any(DispatchVisitor)
+      }
+    }
+
+    let options = ParseOptions::default();
+
+    for (raw, expected) in [
+      ("0", 0u64),
+      ("+0", 0),
+      ("0x0", 0),
+      ("+0x0", 0),
+      ("-0x0", 0),
+      ("-0X0", 0),
+      ("-0x00", 0),
+      ("42", 42),
+      ("+42", 42),
+      ("0x10", 16),
+      ("+0x10", 16),
+      ("9223372036854775807", i64::MAX as u64),
+      ("9223372036854775808", i64::MAX as u64 + 1),
+      ("18446744073709551615", u64::MAX),
+      ("0x7fffffffffffffff", i64::MAX as u64),
+      ("0x8000000000000000", i64::MAX as u64 + 1),
+      ("0xffffffffffffffff", u64::MAX),
+    ] {
+      assert_eq!(
+        parse_to_serde_value::<ViaU64>(raw, &options).unwrap().0,
+        expected,
+        "{raw}"
+      );
+      assert_eq!(
+        parse_to_serde_value::<ViaU32>(raw, &options).unwrap().0,
+        expected,
+        "{raw}"
+      );
+      assert_eq!(
+        parse_to_serde_value::<ViaU16>(raw, &options).unwrap().0,
+        expected,
+        "{raw}"
+      );
+      assert_eq!(
+        parse_to_serde_value::<ViaU8>(raw, &options).unwrap().0,
+        expected,
+        "{raw}"
+      );
+      assert_eq!(
+        parse_to_serde_value::<DispatchedNumber>(raw, &options).unwrap(),
+        DispatchedNumber::U64(expected),
+        "{raw}"
+      );
+    }
+
+    for (raw, expected) in [
+      ("-1", -1i64),
+      ("-0x1", -1),
+      ("-9223372036854775808", i64::MIN),
+      ("-0x8000000000000000", i64::MIN),
+    ] {
+      assert_eq!(
+        parse_to_serde_value::<DispatchedNumber>(raw, &options).unwrap(),
+        DispatchedNumber::I64(expected),
+        "{raw}"
+      );
+      let err = parse_to_serde_value::<ViaU64>(raw, &options).unwrap_err();
+      assert_eq!(err.range(), Range::new(0, raw.len()), "{raw}");
+      assert!(err.to_string().contains("invalid type"), "raw: {raw}, got: {err}");
+    }
+
+    let neg_zero = parse_to_serde_value::<DispatchedNumber>("-0", &options).unwrap();
+    assert!(matches!(neg_zero, DispatchedNumber::F64(v) if v == 0.0 && v.is_sign_negative()));
+
+    assert_eq!(parse_to_serde_value::<i8>("42", &options).unwrap(), 42);
+    assert_eq!(parse_to_serde_value::<i8>("-42", &options).unwrap(), -42);
+    assert_eq!(parse_to_serde_value::<i16>("42", &options).unwrap(), 42);
+    assert_eq!(parse_to_serde_value::<i32>("42", &options).unwrap(), 42);
+    assert_eq!(
+      parse_to_serde_value::<i64>("9223372036854775807", &options).unwrap(),
+      i64::MAX
+    );
+    assert_eq!(
+      parse_to_serde_value::<i64>("-9223372036854775808", &options).unwrap(),
+      i64::MIN
+    );
+    assert_eq!(parse_to_serde_value::<u8>("255", &options).unwrap(), u8::MAX);
+    assert_eq!(
+      parse_to_serde_value::<u64>("18446744073709551615", &options).unwrap(),
+      u64::MAX
+    );
+  }
+
+  #[test]
+  fn it_should_deserialize_f32_directly() {
+    let options = ParseOptions::default();
+
+    // midpoints just above halfway round directly to f32 without intermediate f64 rounding
+    let midpoint_above: f32 = parse_to_serde_value("16777217.000000001", &options).unwrap();
+    assert_eq!(midpoint_above, 16777218.0_f32);
+    let neg_midpoint_above: f32 = parse_to_serde_value("-16777217.000000001", &options).unwrap();
+    assert_eq!(neg_midpoint_above, -16777218.0_f32);
+    let exact_midpoint: f32 = parse_to_serde_value("16777217.0", &options).unwrap();
+    assert_eq!(exact_midpoint, 16777216.0_f32);
+    let hex_midpoint_above: f32 = parse_to_serde_value("0x1000001000000001", &options).unwrap();
+    assert_eq!(hex_midpoint_above, 0x1000001000000001u64 as f32);
+    assert_ne!(hex_midpoint_above, (0x1000001000000001u64 as f64) as f32);
+
+    for (raw, expected) in [
+      ("3.40282347e38", f32::MAX),
+      ("-3.40282347e38", -f32::MAX),
+      (".5", 0.5_f32),
+      ("-.5", -0.5_f32),
+      ("+.5", 0.5_f32),
+      ("5.", 5.0_f32),
+      ("-5.", -5.0_f32),
+      ("5.e3", 5000.0_f32),
+      ("+1.5", 1.5_f32),
+      ("0x10", 16.0_f32),
+      ("+0x10", 16.0_f32),
+      ("-0x10", -16.0_f32),
+      ("0x8000000000000000", 9223372036854775808.0_f32),
+      ("-0x8000000000000000", i64::MIN as f32),
+      ("0xffffffffffffffff", u64::MAX as f32),
+    ] {
+      assert_eq!(parse_to_serde_value::<f32>(raw, &options).unwrap(), expected, "{raw}");
+    }
+
+    for raw in ["-0", "-0.0", "-0.", "-.0", "-0e0", "-1e-50", "-1e-400"] {
+      let val: f32 = parse_to_serde_value(raw, &options).unwrap();
+      assert_eq!(val, 0.0_f32, "{raw}");
+      assert!(val.is_sign_negative(), "expected -0.0f32 for {raw}");
+    }
+
+    for raw in [
+      "0", "+0", "0.0", "1e-50", "1e-400", "0x0", "+0x0", "-0x0", "-0X0", "-0x00",
+    ] {
+      let val: f32 = parse_to_serde_value(raw, &options).unwrap();
+      assert_eq!(val, 0.0_f32, "{raw}");
+      assert!(val.is_sign_positive(), "expected +0.0f32 for {raw}");
+    }
+
+    for raw in [
+      "1e40",
+      "-1e40",
+      "+1e40",
+      "3.5e38",
+      "-3.5e38",
+      "3.4028236e38",
+      "-3.4028236e38",
+      "1e400",
+      "-1e400",
+      "Infinity",
+      "-Infinity",
+      "+Infinity",
+      "NaN",
+      "-NaN",
+      "+NaN",
+      "0x10000000000000000",
+      "-0x8000000000000001",
+    ] {
+      let err = parse_to_serde_value::<f32>(raw, &options).unwrap_err();
+      assert_eq!(err.to_string(), "Number is out of range on line 1 column 1", "{raw}");
+      assert_eq!(err.range(), Range::new(0, raw.len()), "{raw}");
+    }
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct FloatField {
+      v: f32,
+    }
+
+    let err = parse_to_serde_value::<FloatField>("{\n  \"v\": 1e40\n}", &options).unwrap_err();
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 8");
+    assert_eq!(err.range(), Range::new(9, 13));
+
+    let err = parse_to_serde_value::<FloatField>(r#"{"v":"#, &options).unwrap_err();
+    assert_eq!(err.to_string(), "unexpected end of input on line 1 column 6");
+
+    let err = parse_to_serde_value::<Vec<f32>>("[\n  1.0,\n  -3.5e38\n]", &options).unwrap_err();
+    assert_eq!(err.to_string(), "Number is out of range on line 3 column 3");
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct OptFloatField {
+      v: Option<f32>,
+    }
+
+    let err = parse_to_serde_value::<OptFloatField>("{\n  \"v\": 3.5e38\n}", &options).unwrap_err();
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 8");
+    assert_eq!(err.range(), Range::new(9, 15));
+
+    assert_eq!(parse_to_serde_value::<Option<f32>>("", &options).unwrap(), None);
+    assert_eq!(parse_to_serde_value::<Option<f32>>("null", &options).unwrap(), None);
+
+    for raw in [r#""str""#, "true", "null", "{}", "[]", ""] {
+      let err = parse_to_serde_value::<f32>(raw, &options).unwrap_err();
+      assert_eq!(err.line_display(), 1, "{raw}");
+      assert_eq!(err.column_display(), 1, "{raw}");
+      assert!(err.to_string().contains("invalid type"), "raw: {raw}, got: {err}");
+    }
+
+    assert!(matches!(
+      parse_to_serde_value_strict::<f32>("0x10").unwrap_err().kind(),
+      ParseErrorKind::HexadecimalNumbersNotAllowed
+    ));
+    assert!(matches!(
+      parse_to_serde_value_strict::<f32>("+1.5").unwrap_err().kind(),
+      ParseErrorKind::UnaryPlusNumbersNotAllowed
+    ));
+    assert!(matches!(
+      parse_to_serde_value_strict::<f32>(".5").unwrap_err().kind(),
+      ParseErrorKind::BareDecimalPointNumbersNotAllowed
+    ));
+    let err = parse_to_serde_value_strict::<f32>("1e40").unwrap_err();
+    assert_eq!(err.to_string(), "Number is out of range on line 1 column 1");
+
+    struct F32Only(f32);
+    impl<'de> ::serde::Deserialize<'de> for F32Only {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+          type Value = f32;
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an f32")
+          }
+          fn visit_f32<E: ::serde::de::Error>(self, value: f32) -> Result<Self::Value, E> {
+            Ok(value)
+          }
+        }
+        deserializer.deserialize_f32(V).map(F32Only)
+      }
+    }
+
+    struct F64OnlyViaF32(f64);
+    impl<'de> ::serde::Deserialize<'de> for F64OnlyViaF32 {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+          type Value = f64;
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an f64")
+          }
+          fn visit_f64<E: ::serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            Ok(value)
+          }
+        }
+        deserializer.deserialize_f32(V).map(F64OnlyViaF32)
+      }
+    }
+
+    for (raw, expected) in [
+      ("1.5", 1.5_f32),
+      ("42", 42.0_f32),
+      ("0x10", 16.0_f32),
+      ("-0x10", -16.0_f32),
+      ("-0x0", 0.0_f32),
+      ("16777217.000000001", 16777218.0_f32),
+    ] {
+      assert_eq!(
+        parse_to_serde_value::<F32Only>(raw, &options).unwrap().0,
+        expected,
+        "{raw}"
+      );
+      assert_eq!(
+        parse_to_serde_value::<F64OnlyViaF32>(raw, &options).unwrap().0,
+        f64::from(expected),
+        "{raw}"
+      );
+    }
   }
 
   #[test]
