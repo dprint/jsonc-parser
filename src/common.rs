@@ -65,6 +65,11 @@ pub(crate) fn number_str_to_serde_value(raw: &str) -> serde_json::Value {
     (false, raw)
   };
 
+  // reject double-signed inputs so stripping `+` from `+-1` does not parse as `-1`
+  if unsigned.starts_with(['+', '-']) {
+    return serde_json::Value::String(raw.to_string());
+  }
+
   if let Some(hex_digits) = unsigned.strip_prefix("0x").or_else(|| unsigned.strip_prefix("0X")) {
     match hex_to_serde_number(hex_digits, negative) {
       Some(number) => serde_json::Value::Number(number),

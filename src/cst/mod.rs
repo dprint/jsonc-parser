@@ -5294,6 +5294,15 @@ value3: true
         "-0x-80000000000000000000000000000000",
         "--0x1",
         "+-0x1",
+        "-+0x1",
+        "++1",
+        "+-1",
+        "+-0",
+        "+-0.5",
+        "+-.5",
+        "+-5.",
+        "-+1",
+        "--1",
       ] {
         number_lit.set_raw_value(raw.to_string());
         assert_eq!(number_lit.to_serde_value(), Some(SerdeValue::String(raw.to_string())));
