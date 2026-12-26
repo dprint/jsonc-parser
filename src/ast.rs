@@ -723,6 +723,13 @@ mod test {
       "+-0x1",
       "-+0x1",
       "++1",
+      "+-1",
+      "+-0",
+      "+-0.5",
+      "+-.5",
+      "+-5.",
+      "-+1",
+      "--1",
     ] {
       let value = Value::NumberLit(NumberLit {
         range: Range::new(0, raw.len()),
