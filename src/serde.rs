@@ -117,14 +117,24 @@ impl<'de> ::serde::Deserializer<'de> for &mut JsoncParser<'de> {
   }
 
   fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    match self.scan()? {
+    let token = self.scan()?;
+    let value_start = self.scanner.token_start();
+    let text = self.text;
+    let result = match token {
       Some(Token::Null) => visitor.visit_none(),
       Some(token) => {
         self.put_back(token);
-        visitor.visit_some(self)
+        visitor.visit_some(&mut *self)
       }
-      None => visitor.visit_none(),
-    }
+      None => {
+        return Err(
+          self
+            .scanner
+            .create_error_for_current_token(ParseErrorKind::Custom("unexpected end of input".to_string())),
+        );
+      }
+    };
+    result.map_err(|e| e.with_position(Range::new(value_start, self.scanner.token_end()), text))
   }
 
   fn deserialize_enum<V: Visitor<'de>>(
@@ -2067,6 +2077,188 @@ mod tests {
 
     let result: SerdeValue = parse_to_serde_value("\u{FEFF}{\"a\": 1}", &Default::default()).unwrap();
     assert_eq!(result, serde_json::json!({ "a": 1 }));
+  }
+
+  #[test]
+  fn it_should_return_none_for_empty_whitespace_or_comment_input_with_option_u32() {
+    for input in ["", "  ", "  \n\t ", "// comment", "/* comment */", "  // comment\n"] {
+      let result: Option<u32> = parse_to_serde_value(input, &Default::default()).unwrap();
+      assert_eq!(result, None, "input: {input:?}");
+    }
+  }
+
+  #[test]
+  fn it_should_error_on_unexpected_eof_for_option_value() {
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct S {
+      a: Option<u32>,
+    }
+
+    let err = parse_to_serde_value::<S>(r#"{"a":"#, &Default::default()).unwrap_err();
+    assert_eq!(err.range(), Range::new(5, 5));
+    assert_eq!(err.to_string(), "unexpected end of input on line 1 column 6");
+
+    let err = parse_to_serde_value::<S>(r#"{"a": // comment"#, &Default::default()).unwrap_err();
+    assert_eq!(err.range(), Range::new(16, 16));
+    assert_eq!(err.to_string(), "unexpected end of input on line 1 column 17");
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    enum E {
+      Opt(Option<u32>),
+    }
+
+    let err = parse_to_serde_value::<E>(r#"{"Opt":"#, &Default::default()).unwrap_err();
+    assert_eq!(err.range(), Range::new(7, 7));
+    assert_eq!(err.to_string(), "unexpected end of input on line 1 column 8");
+    assert_depth_zero_after_enum_err::<E>(r#"{"Opt":"#, &Default::default());
+  }
+
+  #[test]
+  fn it_should_attach_position_on_deserialize_option_visitor_errors() {
+    #[derive(Debug)]
+    struct RejectNull;
+
+    impl<'de> ::serde::Deserialize<'de> for RejectNull {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RejectNullVisitor;
+
+        impl<'de> Visitor<'de> for RejectNullVisitor {
+          type Value = RejectNull;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a non-null value")
+          }
+
+          fn visit_none<E: ::serde::de::Error>(self) -> Result<Self::Value, E> {
+            Err(E::custom("null not allowed"))
+          }
+
+          fn visit_some<D: ::serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+            let _: ::serde::de::IgnoredAny = ::serde::Deserialize::deserialize(deserializer)?;
+            Ok(RejectNull)
+          }
+        }
+
+        deserializer.deserialize_option(RejectNullVisitor)
+      }
+    }
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct Wrapper {
+      a: RejectNull,
+    }
+
+    let err = parse_to_serde_value::<Wrapper>("{\n  \"a\": null\n}", &Default::default()).unwrap_err();
+    assert_eq!(err.range(), Range::new(9, 13));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 8);
+    assert_eq!(err.to_string(), "null not allowed on line 2 column 8");
+
+    assert!(parse_to_serde_value::<Wrapper>("{\n  \"a\": 123\n}", &Default::default()).is_ok());
+
+    #[derive(Debug)]
+    struct RejectSome;
+
+    impl<'de> ::serde::Deserialize<'de> for RejectSome {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RejectSomeVisitor;
+
+        impl<'de> Visitor<'de> for RejectSomeVisitor {
+          type Value = RejectSome;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("null")
+          }
+
+          fn visit_none<E: ::serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(RejectSome)
+          }
+
+          fn visit_some<D: ::serde::Deserializer<'de>>(self, _deserializer: D) -> Result<Self::Value, D::Error> {
+            Err(::serde::de::Error::custom("value not allowed"))
+          }
+        }
+
+        deserializer.deserialize_option(RejectSomeVisitor)
+      }
+    }
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct NullOnlyWrapper {
+      a: RejectSome,
+    }
+
+    let err = parse_to_serde_value::<NullOnlyWrapper>("{\n  \"a\": 42\n}", &Default::default()).unwrap_err();
+    assert_eq!(err.range(), Range::new(9, 11));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 8);
+    assert_eq!(err.to_string(), "value not allowed on line 2 column 8");
+
+    // direct deserialization verifies `deserialize_option` itself attaches positions
+    let mut parser = JsoncParser::new("\n  null", &Default::default());
+    let err = <RejectNull as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
+    assert_eq!(err.range(), Range::new(3, 7));
+    assert_eq!(err.to_string(), "null not allowed on line 2 column 3");
+
+    let mut parser = JsoncParser::new("\n  42", &Default::default());
+    let err = <RejectSome as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
+    assert_eq!(err.range(), Range::new(3, 5));
+    assert_eq!(err.to_string(), "value not allowed on line 2 column 3");
+
+    // post-token container errors inside `Option<T>` keep the full container range
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde", untagged)]
+    #[allow(dead_code)]
+    enum Untagged {
+      Int(u32),
+      Obj { x: u32 },
+    }
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct WithOptUntagged {
+      a: u32,
+      v: Option<Untagged>,
+    }
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    enum OptWrapper {
+      Wrap(Option<Untagged>),
+    }
+
+    let text = "// comment\n{\n  \"x\": \"bad\"\n}";
+    let err = parse_to_serde_value::<Option<Untagged>>(text, &Default::default()).unwrap_err();
+    assert_eq!(err.range(), Range::new(11, text.len()));
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 1);
+
+    let text = "{\n  \"a\": 1,\n  \"v\": {\n    \"x\": \"bad\"\n  }\n}";
+    let err = parse_to_serde_value::<WithOptUntagged>(text, &Default::default()).unwrap_err();
+    assert_eq!(err.range(), Range::new(19, 39));
+    assert_eq!(&text[err.range().start..err.range().end], "{\n    \"x\": \"bad\"\n  }");
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 8);
+
+    let text = "[\n  {\n    \"x\": \"bad\"\n  }\n]";
+    let err = parse_to_serde_value::<Vec<Option<Untagged>>>(text, &Default::default()).unwrap_err();
+    assert_eq!(err.range(), Range::new(4, 24));
+    assert_eq!(&text[err.range().start..err.range().end], "{\n    \"x\": \"bad\"\n  }");
+
+    let text = "{\n  \"Wrap\": {\n    \"x\": \"bad\"\n  }\n}";
+    let err = parse_to_serde_value::<OptWrapper>(text, &Default::default()).unwrap_err();
+    assert_eq!(err.range(), Range::new(12, 32));
+    assert_eq!(&text[err.range().start..err.range().end], "{\n    \"x\": \"bad\"\n  }");
   }
 
   #[test]
