@@ -625,6 +625,34 @@ mod tests {
   }
 
   #[test]
+  fn it_should_parse_loose_property_names_starting_with_a_keyword_and_underscore() {
+    let value = parse_to_value(
+      r#"{ true_count: 1, false_flag: 2, null_value: 3, true_: 4 }"#,
+      &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let obj = match &value {
+      JsonValue::Object(o) => o,
+      _ => panic!("Expected object"),
+    };
+    assert_eq!(obj.get_number("true_count").unwrap(), "1");
+    assert_eq!(obj.get_number("false_flag").unwrap(), "2");
+    assert_eq!(obj.get_number("null_value").unwrap(), "3");
+    assert_eq!(obj.get_number("true_").unwrap(), "4");
+
+    // as a value, a keyword followed by `_` is one unexpected word rather than a keyword plus a stray key
+    let err = parse_to_value(r#"{ "a": true_count }"#, &Default::default()).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::UnexpectedWord));
+    assert_eq!(err.range(), crate::common::Range::new(7, 17));
+
+    // in strict mode, the error covers the entire property name
+    let err = parse_to_value(r#"{ true_count: 1 }"#, &strict_options()).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedStringObjectProperty));
+    assert_eq!(err.range(), crate::common::Range::new(2, 12));
+  }
+
+  #[test]
   fn it_should_keep_keyword_boundaries_with_missing_commas() {
     let value = parse_to_value("[true-1]", &Default::default()).unwrap().unwrap();
     let arr = match value {
