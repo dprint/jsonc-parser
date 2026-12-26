@@ -262,3 +262,93 @@ fn escape_json_str(text: &str) -> String {
     .replace("\t", "\\t")
     .replace("\n", "\\n")
 }
+
+#[cfg(feature = "cst")]
+mod cst_json_macro {
+  use pretty_assertions::assert_eq;
+
+  #[test]
+  fn qualified_json_macro_without_import() {
+    let root = jsonc_parser::cst::CstRootNode::parse("", &jsonc_parser::ParseOptions::default()).unwrap();
+    root.set_value(jsonc_parser::json!([1, 2]));
+    assert_eq!(root.to_string(), "[1, 2]\n");
+
+    root.set_value(jsonc_parser::json!({
+      "a": 1,
+      b: -2,
+      c: [null, -3.5, { d: true }],
+    }));
+    assert_eq!(
+      root.to_string(),
+      "{\n  \"a\": 1,\n  \"b\": -2,\n  \"c\": [\n    null,\n    -3.5,\n    {\n      \"d\": true\n    }\n  ]\n}\n"
+    );
+  }
+
+  #[test]
+  fn qualified_json_macro_does_not_collide_with_serde_json() {
+    use serde_json::json;
+
+    let _serde_val = json!([1, 2]);
+    let root = jsonc_parser::cst::CstRootNode::parse("", &jsonc_parser::ParseOptions::default()).unwrap();
+    root.set_value(jsonc_parser::json!({
+      "a": [1, -2],
+      b: { c: null, d: -4.5 },
+    }));
+    assert_eq!(
+      root.to_string(),
+      "{\n  \"a\": [1, -2],\n  \"b\": {\n    \"c\": null,\n    \"d\": -4.5\n  }\n}\n"
+    );
+  }
+
+  #[test]
+  fn non_finite_f64_round_trips_through_cst_parse() {
+    let root = jsonc_parser::cst::CstRootNode::parse("", &jsonc_parser::ParseOptions::default()).unwrap();
+    root.set_value(jsonc_parser::json!({
+      pos_inf: jsonc_parser::cst::CstInputValue::from(f64::INFINITY),
+      neg_inf: jsonc_parser::cst::CstInputValue::from(f64::NEG_INFINITY),
+      nan: jsonc_parser::cst::CstInputValue::from(f64::NAN),
+    }));
+    let text = root.to_string();
+    assert_eq!(
+      text,
+      "{\n  \"pos_inf\": Infinity,\n  \"neg_inf\": -Infinity,\n  \"nan\": NaN\n}\n"
+    );
+
+    let reparsed = jsonc_parser::cst::CstRootNode::parse(&text, &jsonc_parser::ParseOptions::default()).unwrap();
+    assert_eq!(reparsed.to_string(), text);
+    let obj = reparsed.object_value().unwrap();
+    assert_eq!(
+      obj
+        .get("pos_inf")
+        .unwrap()
+        .value()
+        .unwrap()
+        .as_number_lit()
+        .unwrap()
+        .to_string(),
+      "Infinity"
+    );
+    assert_eq!(
+      obj
+        .get("neg_inf")
+        .unwrap()
+        .value()
+        .unwrap()
+        .as_number_lit()
+        .unwrap()
+        .to_string(),
+      "-Infinity"
+    );
+    assert_eq!(
+      obj
+        .get("nan")
+        .unwrap()
+        .value()
+        .unwrap()
+        .as_number_lit()
+        .unwrap()
+        .to_string(),
+      "NaN"
+    );
+  }
+}
