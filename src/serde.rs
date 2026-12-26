@@ -19,7 +19,7 @@ use super::tokens::Token;
 use crate::parser::JsoncParser;
 
 /// Parses a string containing JSONC to a `serde_json::Value` or any
-/// type that implements `serde::Deserialize`.
+/// type that implements `serde::de::DeserializeOwned`.
 ///
 /// Requires the "serde" cargo feature:
 ///
@@ -58,7 +58,7 @@ use crate::parser::JsoncParser;
 /// assert_eq!(config.test, 5);
 /// ```
 ///
-/// Empty or whitespace-only input deserializes as `null`, which means
+/// Empty, whitespace-only, or comment-only input deserializes as `null`, which means
 /// `Option<T>` will produce `None` while other types will return a
 /// type-mismatch error.
 pub fn parse_to_serde_value<T: ::serde::de::DeserializeOwned>(

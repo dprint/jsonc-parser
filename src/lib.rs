@@ -77,7 +77,7 @@
 //! ```
 //!
 //! Then you can use the `parse_to_serde_value` function to deserialize JSONC directly into
-//! any type implementing `serde::Deserialize`:
+//! any type implementing `serde::de::DeserializeOwned`:
 //!
 //! ```
 //! # #[cfg(feature = "serde")]
@@ -136,12 +136,18 @@
 //! # }
 //! ```
 //!
+//! Empty, whitespace-only, and BOM-only inputs return `Ok(None)` from `parse_to_value`,
+//! `Ok(ParseResult { value: None, .. })` from `parse_to_ast`, an `Ok(root)` with `root.value().is_none()`
+//! from `CstRootNode::parse`, and deserialize as `null` in `parse_to_serde_value`. The scanner also
+//! skips JSON5/Unicode whitespace (excluding `U+0085`) and BOM characters.
+//!
 //! ## Error column number with unicode-width
 //!
 //! To get more accurate display column numbers in error messages, enable the `error_unicode_width` cargo feature,
 //! which will pull in and use the [unicode-width](https://crates.io/crates/unicode-width) dependency internally.
 //! Otherwise it will use the character count, which isn't as accurate of a number, but will probably be good enough
-//! in most cases.
+//! in most cases. Because Cargo features are additive across a dependency graph, library crates should
+//! generally leave this feature for end-user binaries to opt into.
 //!
 //! ## Preserving object key order
 //!
@@ -167,7 +173,9 @@
 //! ```
 //!
 //! This hasher is not resistant to hash-collision denial-of-service attacks, so avoid it when parsing
-//! untrusted input. It composes with the `preserve_order` feature.
+//! untrusted input. Because Cargo features are additive and unified, library crates should avoid
+//! enabling `fast_hash` by default, as doing so switches `jsonc-parser`'s hasher across the
+//! dependency graph. It composes with the `preserve_order` feature.
 
 #![deny(clippy::print_stderr)]
 #![deny(clippy::print_stdout)]

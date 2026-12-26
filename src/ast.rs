@@ -181,7 +181,7 @@ pub enum NodeKind {
   WordLit,
 }
 
-/// Node surrounded in double quotes (ex. `"my string"`).
+/// Node surrounded in double or single quotes (ex. `"my string"`, `'my string'`).
 #[derive(Debug, PartialEq, Clone)]
 pub struct StringLit<'a> {
   pub range: Range,

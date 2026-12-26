@@ -9,7 +9,7 @@ use crate::parser::JsoncParser;
 
 /// Parses a string containing JSONC to a `JsonValue`.
 ///
-/// Returns `None` when the provided string is empty or whitespace.
+/// Returns `None` when the provided string is empty, whitespace-only, or comment-only.
 ///
 /// # Example
 ///
