@@ -36,14 +36,14 @@ impl<'a> From<Map<Cow<'a, str>, JsonValue<'a>>> for JsonObject<'a> {
 
 macro_rules! generate_take {
   ($self:ident, $name:ident, $value_type:ident) => {
-    match $self.0.remove_entry($name) {
-      Some((_, JsonValue::$value_type(value))) => Some(value),
-      Some((key, value)) => {
-        // add it back
-        $self.0.insert(key, value);
-        None
+    // check before removing so mismatched lookups don't disturb entry order under preserve_order
+    if matches!($self.0.get($name), Some(JsonValue::$value_type(_))) {
+      match $self.0.remove($name) {
+        Some(JsonValue::$value_type(value)) => Some(value),
+        _ => None,
       }
-      _ => None,
+    } else {
+      None
     }
   };
 }
@@ -243,5 +243,116 @@ mod test {
     assert_eq!(obj.get("prop"), Some(&JsonValue::String(Cow::Borrowed("asdf"))));
     assert_eq!(obj.get("asdf"), None);
     assert_eq!(obj.len(), 1);
+  }
+
+  #[test]
+  fn it_should_preserve_value_and_order_on_mismatched_take() {
+    let mut inner = Map::default();
+    inner.insert(Cow::Borrowed("a"), JsonValue::Null);
+    inner.insert(Cow::Borrowed("b"), JsonValue::String(Cow::Borrowed("hello")));
+    inner.insert(Cow::Borrowed("c"), JsonValue::Number("42"));
+    let mut obj = JsonObject::new(inner);
+
+    assert_eq!(obj.take_string("a"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+    assert_eq!(obj.take_number("a"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+    assert_eq!(obj.take_boolean("a"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+    assert_eq!(obj.take_object("a"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+    assert_eq!(obj.take_array("a"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+
+    assert_eq!(obj.take_number("b"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+    assert_eq!(obj.take_boolean("b"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+    assert_eq!(obj.take_object("b"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+    assert_eq!(obj.take_array("b"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+
+    assert_eq!(obj.take_string("c"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+    assert_eq!(obj.take_string("missing"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+
+    assert_eq!(obj.get("a"), Some(&JsonValue::Null));
+    assert_eq!(obj.get("b"), Some(&JsonValue::String(Cow::Borrowed("hello"))));
+    assert_eq!(obj.get("c"), Some(&JsonValue::Number("42")));
+
+    let mut nested_inner = Map::default();
+    nested_inner.insert(Cow::Borrowed("k"), JsonValue::Boolean(false));
+    let nested_obj = JsonObject::new(nested_inner);
+    let nested_arr = JsonArray::new(vec![JsonValue::Number("1")]);
+
+    let mut inner = Map::default();
+    inner.insert(Cow::Borrowed("a"), JsonValue::Boolean(true));
+    inner.insert(Cow::Borrowed("b"), JsonValue::Object(nested_obj.clone()));
+    inner.insert(Cow::Borrowed("c"), JsonValue::Array(nested_arr.clone()));
+    let mut obj = JsonObject::new(inner);
+
+    assert_eq!(obj.take_string("a"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+    assert_eq!(obj.take_array("b"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+    assert_eq!(obj.take_object("c"), None);
+    assert_keys(&obj, &["a", "b", "c"]);
+
+    assert_eq!(obj.get("a"), Some(&JsonValue::Boolean(true)));
+    assert_eq!(obj.get("b"), Some(&JsonValue::Object(nested_obj)));
+    assert_eq!(obj.get("c"), Some(&JsonValue::Array(nested_arr)));
+  }
+
+  #[test]
+  fn it_should_take_matching_types_and_preserve_remaining_order() {
+    let mut nested_inner = Map::default();
+    nested_inner.insert(Cow::Borrowed("nested"), JsonValue::String(Cow::Borrowed("val")));
+    let nested_obj = JsonObject::new(nested_inner);
+    let nested_arr = JsonArray::new(vec![JsonValue::Number("1"), JsonValue::Boolean(false)]);
+
+    let mut inner = Map::default();
+    inner.insert(Cow::Borrowed("a"), JsonValue::String(Cow::Borrowed("hello")));
+    inner.insert(Cow::Borrowed("b"), JsonValue::Number("42"));
+    inner.insert(Cow::Borrowed("c"), JsonValue::Boolean(true));
+    inner.insert(Cow::Borrowed("d"), JsonValue::Object(nested_obj.clone()));
+    inner.insert(Cow::Borrowed("e"), JsonValue::Array(nested_arr.clone()));
+    inner.insert(Cow::Borrowed("f"), JsonValue::Null);
+    let mut obj = JsonObject::new(inner);
+
+    assert_eq!(obj.take_number("b"), Some("42"));
+    assert_keys(&obj, &["a", "c", "d", "e", "f"]);
+    assert_eq!(obj.take_number("b"), None);
+    assert_keys(&obj, &["a", "c", "d", "e", "f"]);
+
+    assert_eq!(obj.take_object("d"), Some(nested_obj));
+    assert_keys(&obj, &["a", "c", "e", "f"]);
+
+    assert_eq!(obj.take_string("a"), Some(Cow::Borrowed("hello")));
+    assert_keys(&obj, &["c", "e", "f"]);
+
+    assert_eq!(obj.take_array("e"), Some(nested_arr));
+    assert_keys(&obj, &["c", "f"]);
+
+    assert_eq!(obj.take_boolean("c"), Some(true));
+    assert_keys(&obj, &["f"]);
+
+    assert_eq!(obj.take("f"), Some(JsonValue::Null));
+    assert_keys(&obj, &[]);
+    assert!(obj.is_empty());
+  }
+
+  fn assert_keys(obj: &JsonObject<'_>, expected: &[&str]) {
+    assert_eq!(obj.len(), expected.len());
+    #[cfg(feature = "preserve_order")]
+    {
+      let keys: Vec<Cow<'_, str>> = obj.clone().into_iter().map(|(k, _)| k).collect();
+      assert_eq!(keys, expected);
+    }
+    #[cfg(not(feature = "preserve_order"))]
+    for key in expected {
+      assert!(obj.get(key).is_some(), "expected key `{key}` to exist");
+    }
   }
 }
