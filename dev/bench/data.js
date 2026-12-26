@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798258659413,
+  "lastUpdate": 1798303516395,
   "repoUrl": "https://github.com/dprint/jsonc-parser",
   "entries": {
     "Benchmark": [
@@ -8359,6 +8359,102 @@ window.BENCHMARK_DATA = {
             "name": "tsconfig_json_value",
             "value": 3572.14,
             "range": "± 69.28",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dsherret@users.noreply.github.com",
+            "name": "David Sherret",
+            "username": "dsherret"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a2f533dfac4569f33478f2647b483e6379f29264",
+          "message": "fix: move serde derive to dev-dependencies, enable serde doctests, and fix rustdoc and clippy warnings (#124)",
+          "timestamp": "2026-12-26T11:43:11-05:00",
+          "tree_id": "6e2d7c003b0a1312c6ac162b04be733113994f36",
+          "url": "https://github.com/dprint/jsonc-parser/commit/a2f533dfac4569f33478f2647b483e6379f29264"
+        },
+        "date": 1798303515820,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "citm_catalog_json_large_ast",
+            "value": 39613187.3,
+            "range": "± 3054193.83",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_serde",
+            "value": 38825251.9,
+            "range": "± 982643.79",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_serde_value",
+            "value": 49009872.6,
+            "range": "± 3349669.19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_value",
+            "value": 27671717.2,
+            "range": "± 409671.94",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "key_heavy_json_serde_struct",
+            "value": 9955074.7,
+            "range": "± 106183.63",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "key_heavy_json_value",
+            "value": 16179035.8,
+            "range": "± 1055289.57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_ast",
+            "value": 24123.71,
+            "range": "± 511.06",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_serde_value",
+            "value": 39543.02,
+            "range": "± 1590.96",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_value",
+            "value": 32886.45,
+            "range": "± 454.65",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_ast",
+            "value": 3878.23,
+            "range": "± 183.66",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_serde_value",
+            "value": 3750.53,
+            "range": "± 222.04",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_value",
+            "value": 3840.78,
+            "range": "± 88.43",
             "unit": "ns/iter"
           }
         ]
