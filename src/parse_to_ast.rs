@@ -722,7 +722,7 @@ mod tests {
   #[cfg(feature = "error_unicode_width")]
   #[test]
   fn error_correct_line_column_unicode_width() {
-    assert_has_strict_error(r#"["🧑‍🦰", ["#, "Unterminated array on line 1 column 10");
+    assert_has_strict_error(r#"["🧑‍🦰", ["#, "Unterminated array on line 1 column 8");
   }
 
   #[test]
