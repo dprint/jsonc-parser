@@ -877,6 +877,32 @@ mod tests {
   }
 
   #[test]
+  fn it_tokenizes_words_starting_with_keywords_and_underscore() {
+    assert_has_tokens(
+      "true_: true_count false_: false_flag null_: null_value true-1, false-1, null-1",
+      vec![
+        Token::Word("true_"),
+        Token::Colon,
+        Token::Word("true_count"),
+        Token::Word("false_"),
+        Token::Colon,
+        Token::Word("false_flag"),
+        Token::Word("null_"),
+        Token::Colon,
+        Token::Word("null_value"),
+        Token::Boolean(true),
+        Token::Number("-1"),
+        Token::Comma,
+        Token::Boolean(false),
+        Token::Number("-1"),
+        Token::Comma,
+        Token::Null,
+        Token::Number("-1"),
+      ],
+    );
+  }
+
+  #[test]
   fn it_tokenizes_comment_line() {
     assert_has_tokens(
       "//test\n//t\r\n// test\n,",
