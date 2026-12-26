@@ -187,6 +187,9 @@ impl<'a> Context<'a> {
     loop {
       let token = self.scanner.scan()?;
       match token {
+        Some(Token::CommentLine(_) | Token::CommentBlock(_)) if !self.allow_comments => {
+          return Err(self.create_error(ParseErrorKind::CommentsNotAllowed));
+        }
         Some(token @ Token::CommentLine(_) | token @ Token::CommentBlock(_)) if self.collect_comments_as_tokens => {
           self.capture_token(token);
         }
@@ -194,13 +197,13 @@ impl<'a> Context<'a> {
           self.handle_comment(Comment::Line(CommentLine {
             range: self.create_range_from_last_token(),
             text,
-          }))?;
+          }));
         }
         Some(Token::CommentBlock(text)) => {
           self.handle_comment(Comment::Block(CommentBlock {
             range: self.create_range_from_last_token(),
             text,
-          }))?;
+          }));
         }
         _ => return Ok(token),
       }
@@ -217,11 +220,7 @@ impl<'a> Context<'a> {
     }
   }
 
-  fn handle_comment(&mut self, comment: Comment<'a>) -> Result<(), ParseError> {
-    if !self.allow_comments {
-      return Err(self.create_error(ParseErrorKind::CommentsNotAllowed));
-    }
-
+  fn handle_comment(&mut self, comment: Comment<'a>) {
     if self.comments.is_some() {
       if let Some(comments) = self.current_comments.as_mut() {
         comments.push(comment);
@@ -229,8 +228,6 @@ impl<'a> Context<'a> {
         self.current_comments = Some(vec![comment]);
       }
     }
-
-    Ok(())
   }
 }
 
@@ -566,11 +563,13 @@ mod tests {
   #[test]
   fn strict_should_error_comment_line() {
     assert_has_strict_error(r#"[ "test" ] // 1"#, "Comments are not allowed on line 1 column 12");
+    assert_has_strict_error("// 1", "Comments are not allowed on line 1 column 1");
   }
 
   #[test]
   fn strict_should_error_comment_block() {
     assert_has_strict_error(r#"[ "test" /* 1 */]"#, "Comments are not allowed on line 1 column 10");
+    assert_has_strict_error("/* 1 */", "Comments are not allowed on line 1 column 1");
   }
 
   #[test]
@@ -633,10 +632,27 @@ mod tests {
 
   #[track_caller]
   fn assert_has_strict_error(text: &str, message: &str) {
-    let result = parse_to_ast(text, &Default::default(), &strict_options());
-    match result {
-      Ok(_) => panic!("Expected error, but did not find one."),
-      Err(err) => assert_eq!(err.to_string(), message),
+    let options = strict_options();
+    for collect_options in [
+      CollectOptions::default(),
+      CollectOptions {
+        comments: CommentCollectionStrategy::Separate,
+        tokens: false,
+      },
+      CollectOptions {
+        comments: CommentCollectionStrategy::AsTokens,
+        tokens: false,
+      },
+      CollectOptions {
+        comments: CommentCollectionStrategy::AsTokens,
+        tokens: true,
+      },
+    ] {
+      let result = parse_to_ast(text, &collect_options, &options);
+      match result {
+        Ok(_) => panic!("Expected error, but did not find one."),
+        Err(err) => assert_eq!(err.to_string(), message),
+      }
     }
   }
 

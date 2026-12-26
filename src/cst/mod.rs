@@ -4794,6 +4794,31 @@ value3: true
   }
 
   #[test]
+  fn comments_not_allowed() {
+    let options = crate::ParseOptions {
+      allow_comments: false,
+      ..Default::default()
+    };
+    assert_eq!(
+      CstRootNode::parse("[1] // 1", &options).err().unwrap().to_string(),
+      "Comments are not allowed on line 1 column 5"
+    );
+    assert_eq!(
+      CstRootNode::parse("[1 /* 1 */]", &options).err().unwrap().to_string(),
+      "Comments are not allowed on line 1 column 4"
+    );
+    assert_eq!(
+      CstRootNode::parse("// 1", &options).err().unwrap().to_string(),
+      "Comments are not allowed on line 1 column 1"
+    );
+    assert_eq!(
+      CstRootNode::parse("/* 1 */", &options).err().unwrap().to_string(),
+      "Comments are not allowed on line 1 column 1"
+    );
+    CstRootNode::parse("[1]", &options).unwrap();
+  }
+
+  #[test]
   fn sort_properties() {
     #[track_caller]
     fn run_test(json: &str, expected: &str) {
