@@ -224,18 +224,22 @@ impl<'a> Scanner<'a> {
     let start_byte_index = self.byte_index;
 
     // handle unary plus and unary minus
-    match self.bytes.get(self.byte_index) {
+    let is_negative = match self.bytes.get(self.byte_index) {
       Some(b'+') => {
         if !self.allow_unary_plus_numbers {
           return Err(self.create_error_for_current_token(ParseErrorKind::UnaryPlusNumbersNotAllowed));
         }
         self.byte_index += 1;
+        false
       }
       Some(b'-') => {
         self.byte_index += 1;
+        true
       }
-      _ => {}
-    }
+      _ => false,
+    };
+
+    let mut has_bare_decimal_point = false;
 
     match self.bytes.get(self.byte_index) {
       Some(b'0') => {
@@ -243,19 +247,20 @@ impl<'a> Scanner<'a> {
 
         // check for hexadecimal literal (0x or 0X)
         if matches!(self.bytes.get(self.byte_index), Some(b'x' | b'X')) {
+          self.byte_index += 1;
+
+          let hex_digits_start = self.byte_index;
+          while matches!(self.bytes.get(self.byte_index), Some(b) if b.is_ascii_hexdigit()) {
+            self.byte_index += 1;
+          }
+
           if !self.allow_hexadecimal_numbers {
             return Err(self.create_error_for_current_token(ParseErrorKind::HexadecimalNumbersNotAllowed));
           }
 
-          self.byte_index += 1;
-
           // must have at least one hex digit
-          if !matches!(self.bytes.get(self.byte_index), Some(b) if b.is_ascii_hexdigit()) {
+          if self.byte_index == hex_digits_start {
             return Err(self.create_error_for_current_char(ParseErrorKind::ExpectedDigit));
-          }
-
-          while matches!(self.bytes.get(self.byte_index), Some(b) if b.is_ascii_hexdigit()) {
-            self.byte_index += 1;
           }
 
           return Ok(Token::Number(&self.file_text[start_byte_index..self.byte_index]));
@@ -268,9 +273,7 @@ impl<'a> Scanner<'a> {
         }
       }
       Some(b'.') if matches!(self.bytes.get(self.byte_index + 1), Some(b'0'..=b'9')) => {
-        if !self.allow_bare_decimal_point_numbers {
-          return Err(self.create_error_for_current_token(ParseErrorKind::BareDecimalPointNumbersNotAllowed));
-        }
+        has_bare_decimal_point = true;
       }
       // only reached after a sign, so unlike in `scan` there is no word to keep whole
       Some(b'I' | b'N') => {
@@ -280,7 +283,12 @@ impl<'a> Scanner<'a> {
           "NaN"
         };
         if !self.try_move_word(word) {
-          return Err(self.create_error_for_current_char(ParseErrorKind::ExpectedDigitFollowingNegativeSign));
+          let err_kind = if is_negative {
+            ParseErrorKind::ExpectedDigitFollowingNegativeSign
+          } else {
+            ParseErrorKind::ExpectedDigit
+          };
+          return Err(self.create_error_for_current_char(err_kind));
         }
         if !self.allow_non_finite_numbers {
           return Err(self.create_error_for_current_token(ParseErrorKind::NonFiniteNumbersNotAllowed));
@@ -288,15 +296,51 @@ impl<'a> Scanner<'a> {
         return Ok(Token::Number(&self.file_text[start_byte_index..self.byte_index]));
       }
       _ => {
-        return Err(self.create_error_for_current_char(ParseErrorKind::ExpectedDigitFollowingNegativeSign));
+        let err_kind = if is_negative {
+          ParseErrorKind::ExpectedDigitFollowingNegativeSign
+        } else {
+          ParseErrorKind::ExpectedDigit
+        };
+        return Err(self.create_error_for_current_char(err_kind));
       }
     }
 
     if self.bytes.get(self.byte_index) == Some(&b'.') {
       self.byte_index += 1;
 
-      if !self.allow_bare_decimal_point_numbers && !matches!(self.bytes.get(self.byte_index), Some(b'0'..=b'9')) {
-        return Err(self.create_error_for_current_token(ParseErrorKind::BareDecimalPointNumbersNotAllowed));
+      if matches!(self.bytes.get(self.byte_index), Some(b'0'..=b'9')) {
+        self.byte_index += 1;
+        while matches!(self.bytes.get(self.byte_index), Some(b'0'..=b'9')) {
+          self.byte_index += 1;
+        }
+      } else {
+        has_bare_decimal_point = true;
+      }
+    }
+
+    if matches!(self.bytes.get(self.byte_index), Some(b'e' | b'E')) {
+      let exponent_start = self.byte_index;
+      self.byte_index += 1;
+
+      let exponent_err = match self.bytes.get(self.byte_index) {
+        Some(b'-' | b'+') => {
+          self.byte_index += 1;
+          if matches!(self.bytes.get(self.byte_index), Some(b'0'..=b'9')) {
+            None
+          } else {
+            Some(ParseErrorKind::ExpectedDigit)
+          }
+        }
+        Some(b'0'..=b'9') => None,
+        _ => Some(ParseErrorKind::ExpectedPlusMinusOrDigitInNumberLiteral),
+      };
+
+      if let Some(err_kind) = exponent_err {
+        if has_bare_decimal_point && !self.allow_bare_decimal_point_numbers {
+          self.byte_index = exponent_start;
+          return Err(self.create_error_for_current_token(ParseErrorKind::BareDecimalPointNumbersNotAllowed));
+        }
+        return Err(self.create_error_for_current_char(err_kind));
       }
 
       while matches!(self.bytes.get(self.byte_index), Some(b'0'..=b'9')) {
@@ -304,25 +348,8 @@ impl<'a> Scanner<'a> {
       }
     }
 
-    if matches!(self.bytes.get(self.byte_index), Some(b'e' | b'E')) {
-      self.byte_index += 1;
-
-      match self.bytes.get(self.byte_index) {
-        Some(b'-' | b'+') => {
-          self.byte_index += 1;
-          if !matches!(self.bytes.get(self.byte_index), Some(b'0'..=b'9')) {
-            return Err(self.create_error_for_current_char(ParseErrorKind::ExpectedDigit));
-          }
-        }
-        Some(b'0'..=b'9') => {}
-        _ => {
-          return Err(self.create_error_for_current_char(ParseErrorKind::ExpectedPlusMinusOrDigitInNumberLiteral));
-        }
-      }
-
-      while matches!(self.bytes.get(self.byte_index), Some(b'0'..=b'9')) {
-        self.byte_index += 1;
-      }
+    if has_bare_decimal_point && !self.allow_bare_decimal_point_numbers {
+      return Err(self.create_error_for_current_token(ParseErrorKind::BareDecimalPointNumbersNotAllowed));
     }
 
     Ok(Token::Number(&self.file_text[start_byte_index..self.byte_index]))
@@ -875,12 +902,11 @@ mod tests {
       "-Infinity_",
       "-Infinity$",
       "-Infinityx",
-      "+NaN_",
-      "+NaN$",
-      "+Infinity_",
-      "+Infinity$",
     ] {
       assert_has_error(invalid, "Expected digit following negative sign on line 1 column 2");
+    }
+    for invalid in ["+NaN_", "+NaN$", "+Infinity_", "+Infinity$"] {
+      assert_has_error(invalid, "Expected digit on line 1 column 2");
     }
     // with missing commas, signed and unsigned non-finite numbers split before another signed number
     assert_has_tokens(
@@ -923,6 +949,192 @@ mod tests {
       "Expected plus, minus, or digit in number literal on line 1 column 3",
     );
     assert_has_error(r#"1e-a"#, "Expected digit on line 1 column 4");
+  }
+
+  #[test]
+  fn it_errors_with_expected_digit_for_invalid_unary_plus_and_negative_sign_for_minus() {
+    let default_options = ScannerOptions::default();
+
+    for (input, range) in [
+      ("+", Range::new(1, 1)),
+      ("+a", Range::new(1, 2)),
+      ("+.", Range::new(1, 2)),
+      ("+Inf", Range::new(1, 2)),
+      ("+-1", Range::new(1, 2)),
+      ("++1", Range::new(1, 2)),
+      ("+NaN_", Range::new(1, 2)),
+    ] {
+      let err = assert_has_error_with_range(input, "Expected digit on line 1 column 2", range, &default_options);
+      assert!(matches!(err.kind(), ParseErrorKind::ExpectedDigit), "input: {input:?}");
+    }
+
+    for (input, range) in [
+      ("-", Range::new(1, 1)),
+      ("-a", Range::new(1, 2)),
+      ("-.", Range::new(1, 2)),
+      ("-Inf", Range::new(1, 2)),
+    ] {
+      let err = assert_has_error_with_range(
+        input,
+        "Expected digit following negative sign on line 1 column 2",
+        range,
+        &default_options,
+      );
+      assert!(
+        matches!(err.kind(), ParseErrorKind::ExpectedDigitFollowingNegativeSign),
+        "input: {input:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn it_errors_with_full_range_for_disallowed_hexadecimal_numbers() {
+    let no_hex = ScannerOptions {
+      allow_hexadecimal_numbers: false,
+      ..Default::default()
+    };
+
+    for (input, message, range) in [
+      (
+        "0xFF",
+        "Hexadecimal numbers are not allowed on line 1 column 1",
+        Range::new(0, 4),
+      ),
+      (
+        "-0xFF",
+        "Hexadecimal numbers are not allowed on line 1 column 1",
+        Range::new(0, 5),
+      ),
+      (
+        "+0xFF",
+        "Hexadecimal numbers are not allowed on line 1 column 1",
+        Range::new(0, 5),
+      ),
+      (
+        "0x",
+        "Hexadecimal numbers are not allowed on line 1 column 1",
+        Range::new(0, 2),
+      ),
+      (
+        "-0x",
+        "Hexadecimal numbers are not allowed on line 1 column 1",
+        Range::new(0, 3),
+      ),
+      (
+        r#"{ "key": 0xFF }"#,
+        "Hexadecimal numbers are not allowed on line 1 column 10",
+        Range::new(9, 13),
+      ),
+    ] {
+      let err = assert_has_error_with_range(input, message, range, &no_hex);
+      assert!(
+        matches!(err.kind(), ParseErrorKind::HexadecimalNumbersNotAllowed),
+        "input: {input:?}"
+      );
+    }
+
+    let default_options = ScannerOptions::default();
+    for (input, range) in [("0x", Range::new(2, 2)), ("0xG", Range::new(2, 3))] {
+      let err = assert_has_error_with_range(input, "Expected digit on line 1 column 3", range, &default_options);
+      assert!(matches!(err.kind(), ParseErrorKind::ExpectedDigit), "input: {input:?}");
+    }
+  }
+
+  #[test]
+  fn it_errors_with_full_range_for_disallowed_bare_decimal_point_numbers() {
+    let no_bare_decimal = ScannerOptions {
+      allow_bare_decimal_point_numbers: false,
+      ..Default::default()
+    };
+
+    for (input, message, range) in [
+      (
+        ".5",
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 1",
+        Range::new(0, 2),
+      ),
+      (
+        "-.5",
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 1",
+        Range::new(0, 3),
+      ),
+      (
+        "+.5",
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 1",
+        Range::new(0, 3),
+      ),
+      (
+        "5.",
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 1",
+        Range::new(0, 2),
+      ),
+      (
+        "-5.",
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 1",
+        Range::new(0, 3),
+      ),
+      (
+        "5.e3",
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 1",
+        Range::new(0, 4),
+      ),
+      (
+        "-.5e+2",
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 1",
+        Range::new(0, 6),
+      ),
+      (
+        "5.e",
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 1",
+        Range::new(0, 2),
+      ),
+      (
+        "5.e+",
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 1",
+        Range::new(0, 2),
+      ),
+      (
+        ".5e",
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 1",
+        Range::new(0, 2),
+      ),
+      (
+        "-.5e+",
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 1",
+        Range::new(0, 3),
+      ),
+      (
+        "[true-.5]",
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 6",
+        Range::new(5, 8),
+      ),
+    ] {
+      let err = assert_has_error_with_range(input, message, range, &no_bare_decimal);
+      assert!(
+        matches!(err.kind(), ParseErrorKind::BareDecimalPointNumbersNotAllowed),
+        "input: {input:?}"
+      );
+    }
+
+    let default_options = ScannerOptions::default();
+    let err = assert_has_error_with_range(
+      "5.e",
+      "Expected plus, minus, or digit in number literal on line 1 column 4",
+      Range::new(3, 3),
+      &default_options,
+    );
+    assert!(matches!(
+      err.kind(),
+      ParseErrorKind::ExpectedPlusMinusOrDigitInNumberLiteral
+    ));
+
+    let err = assert_has_error_with_range(
+      "5.e+",
+      "Expected digit on line 1 column 5",
+      Range::new(4, 4),
+      &default_options,
+    );
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedDigit));
   }
 
   #[test]
@@ -1321,5 +1533,22 @@ mod tests {
     }
 
     assert_eq!(error_message, message);
+  }
+
+  #[track_caller]
+  fn assert_has_error_with_range(text: &str, message: &str, range: Range, options: &ScannerOptions) -> ParseError {
+    let mut scanner = Scanner::new(text, options);
+
+    loop {
+      match scanner.scan() {
+        Ok(Some(_)) => {}
+        Ok(None) => panic!("Expected error for {text:?}, but did not find one."),
+        Err(err) => {
+          assert_eq!(err.to_string(), message, "input: {text:?}");
+          assert_eq!(err.range(), range, "input: {text:?}");
+          return err;
+        }
+      }
+    }
   }
 }
