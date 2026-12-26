@@ -92,7 +92,11 @@ impl<'de> ::serde::Deserializer<'de> for &mut JsoncParser<'de> {
 
   fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
     match self.scan()? {
-      None => Err(ParseError::custom_err("unexpected end of input".to_string())),
+      None => Err(
+        self
+          .scanner
+          .create_error_for_current_token(ParseErrorKind::Custom("unexpected end of input".to_string())),
+      ),
       Some(token) => deserialize_token(self, token, visitor),
     }
   }
@@ -119,46 +123,19 @@ impl<'de> ::serde::Deserializer<'de> for &mut JsoncParser<'de> {
     let text = self.text;
     let result = match token {
       Some(Token::String(s)) => {
-        let variant: String = s.into_owned();
-        visitor.visit_enum(variant.into_deserializer())
+        visitor.visit_enum(<Cow<'de, str> as IntoDeserializer<Self::Error>>::into_deserializer(s))
       }
       Some(Token::OpenBrace) => {
-        // expect exactly one property: { "Variant": data }
-        let key = match self.scan()? {
-          Some(Token::String(s)) => s.into_owned(),
-          _ => {
-            return Err(ParseError::new(
-              token_range,
-              ParseErrorKind::Custom("expected a string key for enum variant".to_string()),
-              text,
-            ));
-          }
-        };
-
-        // expect colon
-        self.scan_object_colon()?;
-
-        let result = visitor.visit_enum(ObjectEnumAccess {
-          parser: self,
-          variant: key,
-        });
-        result.and_then(|v| {
-          // expect close brace
-          match self.scan()? {
-            Some(Token::CloseBrace) => Ok(v),
-            _ => Err(
-              self
-                .scanner
-                .create_error_for_current_token(ParseErrorKind::UnterminatedObject),
-            ),
-          }
-        })
+        self.enter_container()?;
+        let result = deserialize_enum_object(self, visitor);
+        self.exit_container();
+        result
       }
-      _ => {
-        return Err(ParseError::new(
-          token_range,
-          ParseErrorKind::Custom("expected a string or object for enum".to_string()),
-          text,
+      other => {
+        return Err(unexpected_or_expected_error(
+          self,
+          other,
+          "expected a string or object for enum",
         ));
       }
     };
@@ -370,9 +347,43 @@ impl<'de, 'b> MapAccess<'de> for ScannerMapAccess<'de, 'b> {
 
 // enum handling
 
+fn deserialize_enum_object<'de, V: Visitor<'de>>(
+  parser: &mut JsoncParser<'de>,
+  visitor: V,
+) -> Result<V::Value, ParseError> {
+  let key = match parser.scan_object_entry(true)? {
+    Some(key) => key,
+    None => {
+      return Err(
+        parser
+          .scanner
+          .create_error_for_current_token(ParseErrorKind::Custom("expected a key for enum variant".to_string())),
+      );
+    }
+  };
+  let variant_range = Range::new(parser.scanner.token_start(), parser.scanner.token_end());
+  parser.scan_object_colon()?;
+
+  let value = visitor.visit_enum(ObjectEnumAccess {
+    parser,
+    variant: key.into_cow(),
+    variant_range,
+  })?;
+
+  match parser.scan_object_entry(false)? {
+    None => Ok(value),
+    Some(_) => Err(
+      parser
+        .scanner
+        .create_error_for_current_token(ParseErrorKind::Custom("unexpected extra property in enum".to_string())),
+    ),
+  }
+}
+
 struct ObjectEnumAccess<'a, 'b> {
   parser: &'b mut JsoncParser<'a>,
-  variant: String,
+  variant: Cow<'a, str>,
+  variant_range: Range,
 }
 
 impl<'de, 'b> EnumAccess<'de> for ObjectEnumAccess<'de, 'b> {
@@ -380,9 +391,12 @@ impl<'de, 'b> EnumAccess<'de> for ObjectEnumAccess<'de, 'b> {
   type Variant = ObjectVariantAccess<'de, 'b>;
 
   fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error> {
-    let variant = seed.deserialize(<String as IntoDeserializer<Self::Error>>::into_deserializer(
-      self.variant,
-    ))?;
+    let text = self.parser.text;
+    let variant = seed
+      .deserialize(<Cow<'de, str> as IntoDeserializer<Self::Error>>::into_deserializer(
+        self.variant,
+      ))
+      .map_err(|e| e.with_position(self.variant_range, text))?;
     Ok((variant, ObjectVariantAccess { parser: self.parser }))
   }
 }
@@ -404,25 +418,11 @@ impl<'de, 'b> VariantAccess<'de> for ObjectVariantAccess<'de, 'b> {
 
   fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error> {
     match self.parser.scan()? {
-      Some(Token::OpenBracket) => {
-        self.parser.enter_container()?;
-        let finished = Cell::new(false);
-        let result = visitor.visit_seq(ScannerSeqAccess {
-          parser: self.parser,
-          first: true,
-          finished: &finished,
-        });
-        if result.is_ok() && !finished.get() {
-          if let Err(e) = drain_array(self.parser) {
-            self.parser.exit_container();
-            return Err(e);
-          }
-        }
-        self.parser.exit_container();
-        result
-      }
-      _ => Err(ParseError::custom_err(
-        "expected an array for tuple variant".to_string(),
+      Some(Token::OpenBracket) => deserialize_token(self.parser, Token::OpenBracket, visitor),
+      other => Err(unexpected_or_expected_error(
+        self.parser,
+        other,
+        "expected an array for tuple variant",
       )),
     }
   }
@@ -433,19 +433,25 @@ impl<'de, 'b> VariantAccess<'de> for ObjectVariantAccess<'de, 'b> {
     visitor: V,
   ) -> Result<V::Value, Self::Error> {
     match self.parser.scan()? {
-      Some(Token::OpenBrace) => {
-        self.parser.enter_container()?;
-        let result = visitor.visit_map(ScannerMapAccess {
-          parser: self.parser,
-          first: true,
-        });
-        self.parser.exit_container();
-        result
-      }
-      _ => Err(ParseError::custom_err(
-        "expected an object for struct variant".to_string(),
+      Some(Token::OpenBrace) => deserialize_token(self.parser, Token::OpenBrace, visitor),
+      other => Err(unexpected_or_expected_error(
+        self.parser,
+        other,
+        "expected an object for struct variant",
       )),
     }
+  }
+}
+
+fn unexpected_or_expected_error(parser: &JsoncParser, token: Option<Token>, expected_msg: &str) -> ParseError {
+  match token {
+    Some(token) if token.is_value_start() => parser
+      .scanner
+      .create_error_for_current_token(ParseErrorKind::Custom(expected_msg.to_string())),
+    Some(other) => parser.unexpected_token_error(&other),
+    None => parser
+      .scanner
+      .create_error_for_current_token(ParseErrorKind::Custom("unexpected end of input".to_string())),
   }
 }
 
@@ -873,6 +879,397 @@ mod tests {
     }
   }
 
+  #[test]
+  fn it_should_error_when_enums_are_deeply_nested() {
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    enum Nested {
+      Wrap(Box<Nested>),
+      End,
+    }
+
+    let make_nested = |depth: usize| {
+      let mut json = String::with_capacity(depth * 9 + 5);
+      for _ in 0..depth {
+        json += r#"{"Wrap":"#;
+      }
+      json += r#""End""#;
+      for _ in 0..depth {
+        json += "}";
+      }
+      json
+    };
+
+    // depth 512 is within the limit
+    assert!(parse_to_serde_value::<Nested>(&make_nested(512), &Default::default()).is_ok());
+
+    // depth 513 exceeds the limit at the 513th `{`
+    let err = parse_to_serde_value::<Nested>(&make_nested(513), &Default::default()).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::NestingDepthExceeded));
+    assert_eq!(err.to_string(), "Maximum nesting depth exceeded on line 1 column 4097");
+
+    // 30,000 deep fails cleanly without stack overflowing and unwinds container depth to 0
+    let deep_json = make_nested(30_000);
+    let err = parse_to_serde_value::<Nested>(&deep_json, &Default::default()).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::NestingDepthExceeded));
+    assert_eq!(err.to_string(), "Maximum nesting depth exceeded on line 1 column 4097");
+    assert_depth_zero_after_enum_err::<Nested>(&deep_json, &Default::default());
+
+    // tuple variant nesting should also hit the 512 limit
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    enum NestedTuple {
+      Pair(Box<NestedTuple>, u32),
+      End,
+    }
+
+    let mut tuple_json = String::new();
+    for _ in 0..1_000 {
+      tuple_json += r#"{"Pair":["#;
+    }
+    tuple_json += r#""End""#;
+    for _ in 0..1_000 {
+      tuple_json += ",0]}";
+    }
+    let err = parse_to_serde_value::<NestedTuple>(&tuple_json, &Default::default()).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::NestingDepthExceeded));
+
+    // struct variant nesting should also hit the 512 limit
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    enum NestedStruct {
+      Node { child: Box<NestedStruct> },
+      End,
+    }
+
+    let mut struct_json = String::new();
+    for _ in 0..1_000 {
+      struct_json += r#"{"Node":{"child":"#;
+    }
+    struct_json += r#""End""#;
+    for _ in 0..1_000 {
+      struct_json += "}}";
+    }
+    let err = parse_to_serde_value::<NestedStruct>(&struct_json, &Default::default()).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::NestingDepthExceeded));
+  }
+
+  #[test]
+  fn it_should_exit_container_for_enum_objects() {
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    enum Shape {
+      Unit,
+      Circle(f64),
+      Pair(u32, u32),
+      Rectangle { width: f64, height: f64 },
+    }
+
+    // 600 sequential enum objects must not accumulate nesting depth past 512
+    let mut json = String::from("[");
+    for i in 0..600 {
+      if i > 0 {
+        json += ",";
+      }
+      json += r#"{"Circle":1.0}"#;
+    }
+    json += "]";
+    let values = parse_to_serde_value::<Vec<Shape>>(&json, &Default::default()).unwrap();
+    assert_eq!(values.len(), 600);
+
+    // verify depth returns to 0 on every error exit path from an enum object
+    let default_opts = ParseOptions::default();
+    let strict_opts = strict_options();
+    for (input, opts) in [
+      ("{}", &default_opts),
+      ("{", &default_opts),
+      ("{ []: 1 }", &default_opts),
+      ("{ Circle: 5.0 }", &strict_opts),
+      (r#"{ "Circle" 5.0 }"#, &default_opts),
+      (r#"{ "Unknown": 5.0 }"#, &default_opts),
+      (r#"{ "Circle": "bad" }"#, &default_opts),
+      (r#"{ "Circle": 5.0, }"#, &strict_opts),
+      (r#"{ "Circle": 5.0, "Other": 1 }"#, &default_opts),
+      (r#"{ "Circle": 5.0 "Other": 1 }"#, &strict_opts),
+      (r#"{ "Circle": 5.0"#, &default_opts),
+      (r#"{ "Unit": 123 }"#, &default_opts),
+      (r#"{ "Pair": 123 }"#, &default_opts),
+      (r#"{ "Pair": [1] }"#, &default_opts),
+      (r#"{ "Pair": [1, 2 3] }"#, &strict_opts),
+      (r#"{ "Rectangle": 123 }"#, &default_opts),
+      (r#"{ "Rectangle": { "width": 3.0 } }"#, &default_opts),
+    ] {
+      assert_depth_zero_after_enum_err::<Shape>(input, opts);
+    }
+  }
+
+  #[test]
+  fn it_should_deserialize_enum_with_jsonc_features() {
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    enum Shape {
+      Unit,
+      Circle(f64),
+      Pair(u32, u32),
+      Rectangle {
+        width: f64,
+        height: f64,
+      },
+      #[serde(rename = "true")]
+      True(u32),
+    }
+
+    // loose property names and trailing commas
+    assert_eq!(
+      parse_to_serde_value::<Shape>(r#"{ Circle: 5.0 }"#, &Default::default()).unwrap(),
+      Shape::Circle(5.0)
+    );
+    assert_eq!(
+      parse_to_serde_value::<Shape>(r#"{ "Circle": 5.0, }"#, &Default::default()).unwrap(),
+      Shape::Circle(5.0)
+    );
+    assert_eq!(
+      parse_to_serde_value::<Shape>(r#"{ Circle: 5.0, }"#, &Default::default()).unwrap(),
+      Shape::Circle(5.0)
+    );
+    assert_eq!(
+      parse_to_serde_value::<Shape>(r#"{ 'Circle': 5.0, }"#, &Default::default()).unwrap(),
+      Shape::Circle(5.0)
+    );
+    assert_eq!(
+      parse_to_serde_value::<Shape>(r#"'Unit'"#, &Default::default()).unwrap(),
+      Shape::Unit
+    );
+    assert_eq!(
+      parse_to_serde_value::<Shape>(r#""\u0055nit""#, &Default::default()).unwrap(),
+      Shape::Unit
+    );
+    assert_eq!(
+      parse_to_serde_value::<Shape>(r#"{ "\u0043ircle": 5.0 }"#, &Default::default()).unwrap(),
+      Shape::Circle(5.0)
+    );
+    assert_eq!(
+      parse_to_serde_value::<Shape>(r#"{ Unit: null, }"#, &Default::default()).unwrap(),
+      Shape::Unit
+    );
+    assert_eq!(
+      parse_to_serde_value::<Shape>(r#"{ true: 1, }"#, &Default::default()).unwrap(),
+      Shape::True(1)
+    );
+    assert_eq!(
+      parse_to_serde_value::<Shape>(r#"{ Pair: [1, 2,], }"#, &Default::default()).unwrap(),
+      Shape::Pair(1, 2)
+    );
+    assert_eq!(
+      parse_to_serde_value::<Shape>(
+        r#"{
+          // comment before key
+          Rectangle /* after key */ : /* before value */ {
+            width: 3.0,
+            height: 4.0,
+          } /* after value */ , /* after comma */
+        }"#,
+        &Default::default(),
+      )
+      .unwrap(),
+      Shape::Rectangle {
+        width: 3.0,
+        height: 4.0,
+      }
+    );
+  }
+
+  #[test]
+  fn it_should_enforce_strict_mode_and_error_positions_for_enum() {
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    enum Shape {
+      Unit,
+      Circle(f64),
+      Pair(u32, u32),
+      Rectangle { width: f64, height: f64 },
+    }
+
+    // strict: loose property name points at `Circle`, not `{`
+    let err = parse_to_serde_value::<Shape>(
+      r#"{ Circle: 5.0 }"#,
+      &ParseOptions {
+        allow_loose_object_property_names: false,
+        ..Default::default()
+      },
+    )
+    .unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedStringObjectProperty));
+    assert_eq!(
+      err.to_string(),
+      "Expected string for object property on line 1 column 3"
+    );
+
+    // strict: trailing comma points at the comma
+    let err = parse_to_serde_value::<Shape>(
+      r#"{ "Circle": 5.0, }"#,
+      &ParseOptions {
+        allow_trailing_commas: false,
+        ..Default::default()
+      },
+    )
+    .unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::TrailingCommasNotAllowed));
+    assert_eq!(err.to_string(), "Trailing commas are not allowed on line 1 column 16");
+
+    // strict: trailing comma with comment still points at the comma
+    let err = parse_to_serde_value::<Shape>(
+      r#"{ "Circle": 5.0, /* comment */ }"#,
+      &ParseOptions {
+        allow_trailing_commas: false,
+        allow_comments: true,
+        ..Default::default()
+      },
+    )
+    .unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::TrailingCommasNotAllowed));
+    assert_eq!(err.to_string(), "Trailing commas are not allowed on line 1 column 16");
+
+    // empty `{}` errors at `}`
+    let err = parse_to_serde_value::<Shape>("{}", &Default::default()).unwrap_err();
+    assert_eq!(err.to_string(), "expected a key for enum variant on line 1 column 2");
+    let err = parse_to_serde_value_strict::<Shape>("{   }").unwrap_err();
+    assert_eq!(err.to_string(), "expected a key for enum variant on line 1 column 5");
+
+    // multi-property errors at the second key (both default and strict)
+    let err = parse_to_serde_value::<Shape>(r#"{ "Circle": 5.0, "Other": 1 }"#, &Default::default()).unwrap_err();
+    assert_eq!(err.to_string(), "unexpected extra property in enum on line 1 column 18");
+    let err = parse_to_serde_value_strict::<Shape>(r#"{ "Circle": 5.0, "Other": 1 }"#).unwrap_err();
+    assert_eq!(err.to_string(), "unexpected extra property in enum on line 1 column 18");
+
+    // missing-comma multi-property: ExpectedComma in strict mode, extra property in loose mode
+    let err = parse_to_serde_value_strict::<Shape>(r#"{ "Circle": 5.0 "Other": 1 }"#).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedComma));
+    assert_eq!(err.to_string(), "Expected comma on line 1 column 16");
+    let err = parse_to_serde_value::<Shape>(r#"{ "Circle": 5.0 "Other": 1 }"#, &Default::default()).unwrap_err();
+    assert_eq!(err.to_string(), "unexpected extra property in enum on line 1 column 17");
+
+    // unexpected key tokens point at the unexpected token, not `{`
+    let err = parse_to_serde_value::<Shape>("{ []: 1 }", &Default::default()).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::UnexpectedTokenInObject));
+    assert_eq!(err.to_string(), "Unexpected token in object on line 1 column 3");
+    let err = parse_to_serde_value_strict::<Shape>("{ , }").unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::UnexpectedTokenInObject));
+    assert_eq!(err.to_string(), "Unexpected token in object on line 1 column 3");
+
+    // missing colon and unterminated object
+    let err = parse_to_serde_value::<Shape>(r#"{ "Circle" 5.0 }"#, &Default::default()).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedColonAfterObjectKey));
+    assert_eq!(
+      err.to_string(),
+      "Expected colon after the string or word in object property on line 1 column 12"
+    );
+    let err = parse_to_serde_value::<Shape>("{", &Default::default()).unwrap_err();
+    assert_eq!(err.to_string(), "Unterminated object on line 1 column 2");
+    let err = parse_to_serde_value::<Shape>(r#"{ "Circle": 5.0"#, &Default::default()).unwrap_err();
+    assert_eq!(err.to_string(), "Unterminated object on line 1 column 16");
+
+    // unknown variant points at the variant key, not `{`
+    let err = parse_to_serde_value::<Shape>("{\n  \"Unknown\": 5.0\n}", &Default::default()).unwrap_err();
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 3);
+    assert!(err.to_string().contains("unknown variant"), "got: {}", err);
+
+    // non-enum tokens
+    let err = parse_to_serde_value::<Shape>("123", &Default::default()).unwrap_err();
+    assert_eq!(
+      err.to_string(),
+      "expected a string or object for enum on line 1 column 1"
+    );
+    let err = parse_to_serde_value::<Shape>("asdf", &Default::default()).unwrap_err();
+    assert_eq!(err.to_string(), "Unexpected word on line 1 column 1");
+  }
+
+  #[test]
+  fn it_should_report_accurate_positions_for_object_variant_access() {
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    enum Shape {
+      Unit,
+      Pair(u32, u32),
+      Rectangle { width: f64, height: f64 },
+    }
+
+    // unit_variant errors point at the value token, not `{`
+    let err = parse_to_serde_value::<Shape>(r#"{ "Unit": 123 }"#, &Default::default()).unwrap_err();
+    assert_eq!(err.line_display(), 1);
+    assert_eq!(err.column_display(), 11);
+    assert!(err.to_string().contains("invalid type"), "got: {}", err);
+    let err = parse_to_serde_value::<Shape>(r#"{ "Unit": }"#, &Default::default()).unwrap_err();
+    assert_eq!(err.to_string(), "Unexpected close brace on line 1 column 11");
+    let err = parse_to_serde_value::<Shape>(r#"{ "Unit":"#, &Default::default()).unwrap_err();
+    assert_eq!(err.to_string(), "unexpected end of input on line 1 column 10");
+
+    // tuple_variant errors point at the value / `[` token, not `{`
+    let err = parse_to_serde_value::<Shape>(r#"{ "Pair": 123 }"#, &Default::default()).unwrap_err();
+    assert_eq!(
+      err.to_string(),
+      "expected an array for tuple variant on line 1 column 11"
+    );
+    let err = parse_to_serde_value::<Shape>(r#"{ "Pair": {} }"#, &Default::default()).unwrap_err();
+    assert_eq!(
+      err.to_string(),
+      "expected an array for tuple variant on line 1 column 11"
+    );
+    let err = parse_to_serde_value::<Shape>(r#"{ "Pair": [1] }"#, &Default::default()).unwrap_err();
+    assert_eq!(err.line_display(), 1);
+    assert_eq!(err.column_display(), 11);
+    assert!(err.to_string().contains("invalid length"), "got: {}", err);
+    let err = parse_to_serde_value::<Shape>(r#"{ "Pair": }"#, &Default::default()).unwrap_err();
+    assert_eq!(err.to_string(), "Unexpected close brace on line 1 column 11");
+    let err = parse_to_serde_value::<Shape>(r#"{ "Pair":"#, &Default::default()).unwrap_err();
+    assert_eq!(err.to_string(), "unexpected end of input on line 1 column 10");
+    let err = parse_to_serde_value_strict::<Shape>(r#"{ "Pair": [1, 2,] }"#).unwrap_err();
+    assert_eq!(err.to_string(), "Trailing commas are not allowed on line 1 column 16");
+    let err = parse_to_serde_value_strict::<Shape>(r#"{ "Pair": [1, 2 3] }"#).unwrap_err();
+    assert_eq!(err.to_string(), "Expected comma on line 1 column 16");
+
+    // struct_variant errors point at the value / inner `{` token, not outer `{`
+    let err = parse_to_serde_value::<Shape>(r#"{ "Rectangle": 123 }"#, &Default::default()).unwrap_err();
+    assert_eq!(
+      err.to_string(),
+      "expected an object for struct variant on line 1 column 16"
+    );
+    let err = parse_to_serde_value::<Shape>(r#"{ "Rectangle": [3.0, 4.0] }"#, &Default::default()).unwrap_err();
+    assert_eq!(
+      err.to_string(),
+      "expected an object for struct variant on line 1 column 16"
+    );
+    let err = parse_to_serde_value::<Shape>(r#"{ "Rectangle": { "width": 3.0 } }"#, &Default::default()).unwrap_err();
+    assert_eq!(err.line_display(), 1);
+    assert_eq!(err.column_display(), 16);
+    assert!(err.to_string().contains("missing field `height`"), "got: {}", err);
+    let err = parse_to_serde_value::<Shape>(r#"{ "Rectangle": }"#, &Default::default()).unwrap_err();
+    assert_eq!(err.to_string(), "Unexpected close brace on line 1 column 16");
+    let err = parse_to_serde_value::<Shape>(r#"{ "Rectangle":"#, &Default::default()).unwrap_err();
+    assert_eq!(err.to_string(), "unexpected end of input on line 1 column 15");
+    let err = parse_to_serde_value_strict::<Shape>(r#"{ "Rectangle": { "width": 3.0, "height": 4.0, } }"#).unwrap_err();
+    assert_eq!(err.to_string(), "Trailing commas are not allowed on line 1 column 45");
+  }
+
+  #[track_caller]
+  fn assert_depth_zero_after_enum_err<T: ::serde::de::DeserializeOwned>(text: &str, options: &ParseOptions) {
+    let mut parser = JsoncParser::new(text, options);
+    assert!(T::deserialize(&mut parser).is_err(), "expected error for: {}", text);
+    for _ in 0..512 {
+      parser
+        .enter_container()
+        .unwrap_or_else(|e| panic!("container depth leaked for `{}`: {}", text, e));
+    }
+    assert!(matches!(
+      parser.enter_container().unwrap_err().kind(),
+      ParseErrorKind::NestingDepthExceeded
+    ));
+  }
+
   #[track_caller]
   fn assert_has_strict_error(text: &str, message: &str) {
     match parse_to_serde_value_strict::<SerdeValue>(text) {
@@ -890,20 +1287,21 @@ mod tests {
   }
 
   fn parse_to_serde_value_strict<T: ::serde::de::DeserializeOwned>(text: &str) -> Result<T, ParseError> {
-    parse_to_serde_value(
-      text,
-      &ParseOptions {
-        allow_comments: false,
-        allow_loose_object_property_names: false,
-        allow_trailing_commas: false,
-        allow_missing_commas: false,
-        allow_single_quoted_strings: false,
-        allow_hexadecimal_numbers: false,
-        allow_unary_plus_numbers: false,
-        allow_bare_decimal_point_numbers: false,
-        allow_non_finite_numbers: false,
-        allow_extended_string_escapes: false,
-      },
-    )
+    parse_to_serde_value(text, &strict_options())
+  }
+
+  fn strict_options() -> ParseOptions {
+    ParseOptions {
+      allow_comments: false,
+      allow_loose_object_property_names: false,
+      allow_trailing_commas: false,
+      allow_missing_commas: false,
+      allow_single_quoted_strings: false,
+      allow_hexadecimal_numbers: false,
+      allow_unary_plus_numbers: false,
+      allow_bare_decimal_point_numbers: false,
+      allow_non_finite_numbers: false,
+      allow_extended_string_escapes: false,
+    }
   }
 }
