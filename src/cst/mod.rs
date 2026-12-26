@@ -332,7 +332,17 @@ pub enum CstNode {
 
 impl CstNode {
   add_parent_info_methods!();
-  add_root_node_method!();
+
+  /// Gets the root node.
+  ///
+  /// Returns `None` if this node has become disconnected from
+  /// the tree by being removed.
+  pub fn root_node(&self) -> Option<CstRootNode> {
+    match self {
+      CstNode::Container(node) => node.root_node(),
+      CstNode::Leaf(node) => node.root_node(),
+    }
+  }
 
   /// Gets if this node is comments, whitespace, newlines, or a non-literal token (ex. brace, colon).
   pub fn is_trivia(&self) -> bool {
@@ -650,7 +660,19 @@ pub enum CstContainerNode {
 
 impl CstContainerNode {
   add_parent_info_methods!();
-  add_root_node_method!();
+
+  /// Gets the root node.
+  ///
+  /// Returns `None` if this node has become disconnected from
+  /// the tree by being removed.
+  pub fn root_node(&self) -> Option<CstRootNode> {
+    match self {
+      CstContainerNode::Root(node) => Some(node.clone()),
+      CstContainerNode::Array(node) => node.root_node(),
+      CstContainerNode::Object(node) => node.root_node(),
+      CstContainerNode::ObjectProp(node) => node.root_node(),
+    }
+  }
 
   /// If this is the root node.
   pub fn is_root(&self) -> bool {
@@ -1746,12 +1768,16 @@ impl CstObject {
   }
 
   fn insert_or_append(&self, index: Option<usize>, prop_name: &str, value: CstInputValue) -> CstObjectProp {
+    let container = CstContainerNode::Object(self.clone());
+    // infer before ensure_multiline turns a single-line object into a multiline one without trailing commas
+    let uses_trailing_commas = uses_trailing_commas(container.clone().into());
     self.ensure_multiline();
     insert_or_append_to_container(
-      &CstContainerNode::Object(self.clone()),
+      &container,
       self.properties().into_iter().map(|c| c.into()).collect(),
       index,
       InsertValue::Property(prop_name, value),
+      uses_trailing_commas,
     )
     .as_object_prop()
     .unwrap()
@@ -2217,11 +2243,14 @@ impl CstArray {
   }
 
   fn insert_or_append(&self, index: Option<usize>, value: CstInputValue) -> CstNode {
+    let container = CstContainerNode::Array(self.clone());
+    let uses_trailing_commas = uses_trailing_commas(container.clone().into());
     insert_or_append_to_container(
-      &CstContainerNode::Array(self.clone()),
+      &container,
       self.elements(),
       index,
       InsertValue::Value(value),
+      uses_trailing_commas,
     )
   }
 
@@ -3363,35 +3392,39 @@ fn indent_text(node: &CstNode) -> Option<String> {
 }
 
 fn uses_trailing_commas(node: CstNode) -> bool {
-  let node = match node {
-    CstNode::Container(node) => node,
-    CstNode::Leaf(_) => return false,
-  };
-  let mut pending_nodes: VecDeque<CstContainerNode> = VecDeque::from([node.clone()]);
-  while let Some(node) = pending_nodes.pop_front() {
-    let children = node.children();
-    if !node.is_root() {
-      if let Some(object) = node.as_object() {
-        if children.iter().any(|c| c.is_whitespace()) {
-          let properties = object.properties();
-          if let Some(last_property) = properties.last() {
-            return last_property.trailing_comma().is_some();
-          }
-        }
-      } else if let Some(object) = node.as_array()
-        && children.iter().any(|c| c.is_whitespace())
-      {
-        let elements = object.elements();
-        if let Some(last_property) = elements.last() {
-          return last_property.trailing_comma().is_some();
+  fn container_uses_trailing_commas(node: &CstContainerNode) -> Option<bool> {
+    let last_element: CstNode = match node {
+      CstContainerNode::Object(object) => object.properties().pop()?.into(),
+      CstContainerNode::Array(array) => array.elements().pop()?,
+      CstContainerNode::Root(_) | CstContainerNode::ObjectProp(_) => return None,
+    };
+    if last_element.trailing_comma().is_some() {
+      Some(true)
+    } else if node.children().iter().any(|c| c.is_newline()) {
+      Some(false)
+    } else {
+      None
+    }
+  }
+
+  if let CstNode::Container(container) = &node {
+    let mut pending_nodes: VecDeque<CstContainerNode> = VecDeque::from([container.clone()]);
+    while let Some(current) = pending_nodes.pop_front() {
+      if let Some(result) = container_uses_trailing_commas(&current) {
+        return result;
+      }
+
+      for child in current.children() {
+        if let CstNode::Container(child) = child {
+          pending_nodes.push_back(child);
         }
       }
     }
+  }
 
-    for child in children {
-      if let CstNode::Container(child) = child {
-        pending_nodes.push_back(child);
-      }
+  for ancestor in node.ancestors() {
+    if let Some(result) = container_uses_trailing_commas(&ancestor) {
+      return result;
     }
   }
 
@@ -3401,7 +3434,11 @@ fn uses_trailing_commas(node: CstNode) -> bool {
 fn replace_with(node: CstNode, replacement: InsertValue) -> Option<CstNode> {
   let mut child_index = node.child_index();
   let parent = node.parent()?;
-  let indents = compute_indents(&parent.clone().into());
+  let indents = if parent.is_object_prop() {
+    compute_indents(&parent.clone().into())
+  } else {
+    compute_indents(&node)
+  };
   let style_info = StyleInfo {
     newline_kind: parent.root_node().map(|r| r.newline_kind()).unwrap_or_default(),
     uses_trailing_commas: uses_trailing_commas(parent.clone().into()),
@@ -3421,6 +3458,7 @@ fn insert_or_append_to_container(
   elements: Vec<CstNode>,
   index: Option<usize>,
   value: InsertValue,
+  uses_trailing_commas: bool,
 ) -> CstNode {
   fn has_separating_newline(siblings: impl Iterator<Item = CstNode>) -> bool {
     for sibling in siblings {
@@ -3444,7 +3482,7 @@ fn insert_or_append_to_container(
   let previous_node = if index == 0 { None } else { elements.get(index - 1) };
   let style_info = StyleInfo {
     newline_kind: container.root_node().map(|r| r.newline_kind()).unwrap_or_default(),
-    uses_trailing_commas: uses_trailing_commas(container.clone().into()),
+    uses_trailing_commas,
   };
   let indents = compute_indents(&container.clone().into());
   let child_indents = elements
@@ -3548,11 +3586,16 @@ fn insert_or_append_to_container(
     if force_multiline {
       let comma_token = container.child_at_index(insert_index - 1).unwrap();
       if !has_separating_newline(comma_token.next_siblings()) {
+        while let Some(next) = container.child_at_index(insert_index)
+          && next.is_whitespace()
+        {
+          next.remove_raw();
+        }
         container.raw_insert_children(
           Some(&mut insert_index),
           vec![
             CstNewline::new(style_info.newline_kind).into(),
-            CstWhitespace::new(indents.current_indent.clone()).into(),
+            CstWhitespace::new(child_indents.current_indent.clone()).into(),
           ],
         );
       }
@@ -3572,15 +3615,15 @@ fn set_trailing_commas(
   elems_or_props: impl Iterator<Item = CstNode>,
 ) {
   let mut elems_or_props = elems_or_props.peekable();
-  let use_trailing_commas = match mode {
-    TrailingCommaMode::Never => false,
-    TrailingCommaMode::IfMultiline => true,
-  };
   while let Some(element) = elems_or_props.next() {
     // handle last element
     if elems_or_props.peek().is_none() {
-      if use_trailing_commas {
-        if element.trailing_comma().is_none() && parent.children().iter().any(|c| c.is_newline()) {
+      let should_have_trailing_comma = match mode {
+        TrailingCommaMode::Never => false,
+        TrailingCommaMode::IfMultiline => parent.children().iter().any(|c| c.is_newline()),
+      };
+      if should_have_trailing_comma {
+        if element.trailing_comma().is_none() {
           let mut insert_index = element.child_index() + 1;
           parent.raw_insert_child(Some(&mut insert_index), CstToken::new(',').into());
         }
@@ -4645,15 +4688,24 @@ value3: true
     // single-line object
     run_test(r#"{"a": 1}"#, TrailingCommaMode::Never, r#"{"a": 1}"#);
     run_test(r#"{"a": 1}"#, TrailingCommaMode::IfMultiline, r#"{"a": 1}"#);
+    run_test(r#"{"a": 1,}"#, TrailingCommaMode::IfMultiline, r#"{"a": 1}"#);
+    run_test(r#"{ "a": 1, }"#, TrailingCommaMode::IfMultiline, r#"{ "a": 1 }"#);
+    // single-line array
+    {
+      let cst = build_cst("[1, 2,]");
+      cst.set_trailing_commas(TrailingCommaMode::IfMultiline);
+      assert_eq!(cst.to_string(), "[1, 2]");
+    }
     // multiline object
     run_test(
       r#"{
   "a": 1,
   "b": 2,
-  "c": [1, 2, 3],
+  "c": [1, 2, 3,],
   "d": [
       1
-  ]
+  ],
+  "e": {"x": 1,}
 }"#,
       TrailingCommaMode::IfMultiline,
       r#"{
@@ -4663,6 +4715,7 @@ value3: true
   "d": [
       1,
   ],
+  "e": {"x": 1},
 }"#,
     );
     run_test(
@@ -5959,6 +6012,7 @@ value3: true
       }
       let prop = obj.append("a", json!(1));
       assert_eq!(prop.decoded_name().as_deref(), Some("a"));
+      assert_eq!(cst.to_string(), "\n  \"a\": 1\n");
     }
     {
       let cst = build_cst("{}");
@@ -5966,6 +6020,7 @@ value3: true
       obj.children().first().unwrap().as_token().unwrap().remove();
       let prop = obj.append("a", json!(1));
       assert_eq!(prop.decoded_name().as_deref(), Some("a"));
+      assert_eq!(cst.to_string(), "\n  \"a\": 1\n}");
     }
     {
       let cst = build_cst("{}");
@@ -6029,17 +6084,83 @@ value3: true
       let obj = cst.object_value().unwrap();
       obj.children().first().unwrap().as_token().unwrap().remove();
       obj.insert(0, "b", json!(2));
+      assert_eq!(cst.to_string(), "\n  \"b\": 2,\n  \"a\": 1}");
       let names: Vec<Option<String>> = obj.properties().into_iter().map(|p| p.decoded_name()).collect();
       assert_eq!(names, vec![Some("b".to_string()), Some("a".to_string())]);
     }
 
-    // sorting skips containers whose closing bracket was removed even with a trailing comma
+    // blank-line trimming skips containers missing an opening or closing delimiter
+    {
+      let cst = build_cst("{\n\n  \"a\": 1\n\n}");
+      let obj = cst.object_value().unwrap();
+      obj.children().first().unwrap().as_token().unwrap().remove();
+      obj.append("b", json!(2));
+      assert_eq!(cst.to_string(), "\n\n  \"a\": 1,\n  \"b\": 2\n\n}");
+    }
+    {
+      let cst = build_cst("{\n\n  \"a\": 1\n\n}");
+      let obj = cst.object_value().unwrap();
+      obj.children().first().unwrap().as_token().unwrap().remove();
+      obj.insert(0, "b", json!(2));
+      assert_eq!(cst.to_string(), "\n  \"b\": 2,\n\n  \"a\": 1\n\n}");
+    }
+    {
+      let cst = build_cst("{\n\n  \"a\": 1\n\n}");
+      let obj = cst.object_value().unwrap();
+      obj.children().last().unwrap().as_token().unwrap().remove();
+      obj.append("b", json!(2));
+      assert_eq!(cst.to_string(), "{\n\n  \"a\": 1,\n  \"b\": 2\n\n");
+    }
+    {
+      let cst = build_cst("[\n\n  1\n\n]");
+      let arr = cst.array_value().unwrap();
+      arr.children().first().unwrap().as_token().unwrap().remove();
+      arr.append(json!(2));
+      assert_eq!(cst.to_string(), "\n\n  1,\n  2\n\n]");
+    }
+    {
+      let cst = build_cst("[\n\n  1\n\n]");
+      let arr = cst.array_value().unwrap();
+      arr.children().first().unwrap().as_token().unwrap().remove();
+      arr.insert(0, json!(2));
+      assert_eq!(cst.to_string(), "\n  2,\n\n  1\n\n]");
+    }
+    {
+      let cst = build_cst("[\n\n  1\n\n]");
+      let arr = cst.array_value().unwrap();
+      arr.children().last().unwrap().as_token().unwrap().remove();
+      arr.append(json!(2));
+      assert_eq!(cst.to_string(), "[\n\n  1,\n  2\n\n");
+    }
+
+    // sorting skips containers whose opening or closing delimiter was removed, even with a trailing comma
     {
       let cst = build_cst("[2, 1,]");
       let arr = cst.array_value().unwrap();
       arr.children().last().unwrap().as_token().unwrap().remove();
       arr.sort_elements().by_key(|el| el.to_string());
       assert_eq!(cst.to_string(), "[2, 1,");
+    }
+    {
+      let cst = build_cst(r#"{"b": 2, "a": 1}"#);
+      let obj = cst.object_value().unwrap();
+      obj.children().last().unwrap().as_token().unwrap().remove();
+      obj.sort_properties().by_key(|prop| prop.decoded_name());
+      assert_eq!(cst.to_string(), r#"{"b": 2, "a": 1"#);
+    }
+    {
+      let cst = build_cst(r#"{"b": 2, "a": 1,}"#);
+      let obj = cst.object_value().unwrap();
+      obj.children().last().unwrap().as_token().unwrap().remove();
+      obj.sort_properties().by_key(|prop| prop.decoded_name());
+      assert_eq!(cst.to_string(), r#"{"b": 2, "a": 1,"#);
+    }
+    {
+      let cst = build_cst(r#"{"b": 2, "a": 1}"#);
+      let obj = cst.object_value().unwrap();
+      obj.children().first().unwrap().as_token().unwrap().remove();
+      obj.sort_properties().by_key(|prop| prop.decoded_name());
+      assert_eq!(cst.to_string(), r#""b": 2, "a": 1}"#);
     }
   }
 
@@ -6305,6 +6426,285 @@ value3: true
       arr.ensure_multiline();
       assert_eq!(cst.to_string(), "[\n  1,\n  2\n]");
       assert!(dropped.parent().is_none());
+    }
+  }
+
+  #[test]
+  fn root_node_on_root_and_preserves_root_style() {
+    // root_node() returns Some(root) when invoked on CstNode or CstContainerNode wrapping CstRootNode
+    {
+      let root = build_cst("{\r\n    \"a\": 1\r\n}");
+      let container: super::CstContainerNode = root.clone().into();
+      let node: super::CstNode = root.clone().into();
+      assert_eq!(
+        container.root_node().unwrap().newline_kind(),
+        CstNewlineKind::CarriageReturnLineFeed
+      );
+      assert_eq!(
+        node.root_node().unwrap().newline_kind(),
+        CstNewlineKind::CarriageReturnLineFeed
+      );
+
+      // detached non-root nodes return None
+      let obj = root.object_value().unwrap();
+      let obj_container: super::CstContainerNode = obj.clone().into();
+      let obj_node: super::CstNode = obj.clone().into();
+      obj.remove();
+      assert!(obj_container.root_node().is_none());
+      assert!(obj_node.root_node().is_none());
+    }
+
+    // CstRootNode::set_value preserves 4-space, tab, CRLF, and trailing comma style
+    {
+      let root = build_cst("{\n    \"a\": 1\n}");
+      root.set_value(json!({ "b": 2 }));
+      assert_eq!(root.to_string(), "{\n    \"b\": 2\n}");
+    }
+    {
+      let root = build_cst("{\n\t\"a\": 1\n}");
+      root.set_value(json!({ "b": 2 }));
+      assert_eq!(root.to_string(), "{\n\t\"b\": 2\n}");
+    }
+    {
+      let root = build_cst("{\r\n    \"a\": 1,\r\n}");
+      root.set_value(json!({ "b": 2 }));
+      assert_eq!(root.to_string(), "{\r\n    \"b\": 2,\r\n}");
+    }
+
+    // replace_with on the root value preserves CRLF, CR, indentation, and trailing commas
+    {
+      let root = build_cst("{\r\n    \"a\": 1\r\n}");
+      root.object_value().unwrap().replace_with(json!({ "b": 2 }));
+      assert_eq!(root.to_string(), "{\r\n    \"b\": 2\r\n}");
+    }
+    {
+      let root = build_cst("{\r    \"a\": 1\r}");
+      root.object_value().unwrap().replace_with(json!({ "b": 2 }));
+      assert_eq!(root.to_string(), "{\r    \"b\": 2\r}");
+    }
+    {
+      let root = build_cst("{\r\n\t\"a\": 1,\r\n}");
+      root.object_value().unwrap().replace_with(json!({ "b": 2 }));
+      assert_eq!(root.to_string(), "{\r\n\t\"b\": 2,\r\n}");
+    }
+    {
+      let root = build_cst("// header\r\n1\r\n");
+      root
+        .value()
+        .unwrap()
+        .as_number_lit()
+        .unwrap()
+        .replace_with(json!({ "b": 2 }));
+      assert_eq!(root.to_string(), "// header\r\n{\r\n  \"b\": 2\r\n}\r\n");
+    }
+  }
+
+  #[test]
+  fn replace_with_preserves_indentation() {
+    // array element replacement
+    {
+      let cst = build_cst("[\n  1\n]");
+      let el = cst.array_value().unwrap().elements()[0].as_number_lit().unwrap();
+      el.replace_with(json!({ "a": 1 }));
+      assert_eq!(cst.to_string(), "[\n  {\n    \"a\": 1\n  }\n]");
+    }
+    // nested 4-space array element replacement
+    {
+      let cst = build_cst("{\n    \"items\": [\n        1\n    ]\n}");
+      let el = cst.object_value().unwrap().array_value("items").unwrap().elements()[0]
+        .as_number_lit()
+        .unwrap();
+      el.replace_with(json!({ "a": 1 }));
+      assert_eq!(
+        cst.to_string(),
+        "{\n    \"items\": [\n        {\n            \"a\": 1\n        }\n    ]\n}"
+      );
+    }
+    // object property replacement
+    {
+      let cst = build_cst("{\n  \"x\": 1\n}");
+      let prop = cst.object_value().unwrap().get("x").unwrap();
+      prop.replace_with("y", json!({ "a": 1 }));
+      assert_eq!(cst.to_string(), "{\n  \"y\": {\n    \"a\": 1\n  }\n}");
+    }
+    // nested 4-space object property replacement
+    {
+      let cst = build_cst("{\n    \"outer\": {\n        \"x\": 1\n    }\n}");
+      let prop = cst
+        .object_value()
+        .unwrap()
+        .object_value("outer")
+        .unwrap()
+        .get("x")
+        .unwrap();
+      prop.replace_with("y", json!({ "a": 1 }));
+      assert_eq!(
+        cst.to_string(),
+        "{\n    \"outer\": {\n        \"y\": {\n            \"a\": 1\n        }\n    }\n}"
+      );
+    }
+    // object property value replacement preserves property indent
+    {
+      let cst = build_cst("{\n    \"x\": 1\n}");
+      let val = cst
+        .object_value()
+        .unwrap()
+        .get("x")
+        .unwrap()
+        .value()
+        .unwrap()
+        .as_number_lit()
+        .unwrap();
+      val.replace_with(json!({ "a": 1 }));
+      assert_eq!(cst.to_string(), "{\n    \"x\": {\n        \"a\": 1\n    }\n}");
+    }
+    // object property value replacement inside mixed-indent nested object keeps property indent
+    {
+      let cst = build_cst("{\n  \"a\": {\n      \"x\": 1\n  }\n}");
+      let val = cst
+        .object_value()
+        .unwrap()
+        .object_value("a")
+        .unwrap()
+        .get("x")
+        .unwrap()
+        .value()
+        .unwrap()
+        .as_number_lit()
+        .unwrap();
+      val.replace_with(json!({ "b": 2 }));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": {\n      \"x\": {\n          \"b\": 2\n      }\n  }\n}"
+      );
+    }
+  }
+
+  #[test]
+  fn insert_indents_following_sibling_at_child_indent() {
+    // inserting a multiline object before an inline array element indents the following element
+    {
+      let cst = build_cst("[1]");
+      cst.array_value().unwrap().insert(0, json!({ "a": 1 }));
+      assert_eq!(cst.to_string(), "[\n  {\n    \"a\": 1\n  },\n  1]");
+    }
+    // inserting between same-line array elements in a multiline array
+    {
+      let cst = build_cst("[\n  1,2\n]");
+      cst.array_value().unwrap().insert(1, json!(10));
+      assert_eq!(cst.to_string(), "[\n  1,\n  10,\n  2\n]");
+    }
+    // inserting between same-line properties in a nested multiline object
+    {
+      let cst = build_cst("{\n  \"nested\": {\n    \"a\": 1,\"b\": 2\n  }\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .object_value("nested")
+        .unwrap()
+        .insert(1, "mid", json!(10));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"nested\": {\n    \"a\": 1,\n    \"mid\": 10,\n    \"b\": 2\n  }\n}"
+      );
+    }
+    // inserting between same-line elements in a nested 4-space array
+    {
+      let cst = build_cst("{\n    \"arr\": [\n        1,2\n    ]\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .array_value("arr")
+        .unwrap()
+        .insert(1, json!(10));
+      assert_eq!(
+        cst.to_string(),
+        "{\n    \"arr\": [\n        1,\n        10,\n        2\n    ]\n}"
+      );
+    }
+    // existing inline whitespace before the following sibling is replaced by child indent
+    {
+      let cst = build_cst("[\n  1, 2\n]");
+      cst.array_value().unwrap().insert(1, json!(10));
+      assert_eq!(cst.to_string(), "[\n  1,\n  10,\n  2\n]");
+    }
+    {
+      let cst = build_cst("{\n  \"nested\": {\n    \"a\": 1, \"b\": 2\n  }\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .object_value("nested")
+        .unwrap()
+        .insert(1, "mid", json!(10));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"nested\": {\n    \"a\": 1,\n    \"mid\": 10,\n    \"b\": 2\n  }\n}"
+      );
+    }
+    {
+      let cst = build_cst("[ 1 ]");
+      cst.array_value().unwrap().insert(0, json!({ "a": 1 }));
+      assert_eq!(cst.to_string(), "[\n  {\n    \"a\": 1\n  },\n  1 ]");
+    }
+  }
+
+  #[test]
+  fn uses_trailing_commas_detection() {
+    // zero-indented multiline object and array
+    assert!(build_cst("{\n\"a\": 1,\n}").uses_trailing_commas());
+    assert!(!build_cst("{\n\"a\": 1\n}").uses_trailing_commas());
+    assert!(build_cst("[\n1,\n]").uses_trailing_commas());
+    assert!(!build_cst("[\n1\n]").uses_trailing_commas());
+
+    // single-line containers
+    assert!(build_cst(r#"{ "a": 1, }"#).uses_trailing_commas());
+    assert!(build_cst(r#"{"a": 1,}"#).uses_trailing_commas());
+    assert!(!build_cst(r#"{ "a": 1 }"#).uses_trailing_commas());
+    assert!(!build_cst("[1, 2]").uses_trailing_commas());
+
+    // empty containers, single-line containers, properties, and leaves inherit ancestor trailing comma style
+    {
+      let cst = build_cst(
+        "{\n  \"a\": 1,\n  \"empty_obj\": {},\n  \"inline_obj\": { \"x\": 1 },\n  \"empty_arr\": [],\n  \"inline_arr\": [1, 2],\n}",
+      );
+      let root_obj = cst.object_value().unwrap();
+      let prop_a = root_obj.get("a").unwrap();
+      let empty_obj = root_obj.object_value("empty_obj").unwrap();
+      let inline_obj = root_obj.object_value("inline_obj").unwrap();
+      let empty_arr = root_obj.array_value("empty_arr").unwrap();
+      let inline_arr = root_obj.array_value("inline_arr").unwrap();
+
+      assert!(prop_a.uses_trailing_commas());
+      assert!(prop_a.value().unwrap().uses_trailing_commas());
+      assert!(empty_obj.uses_trailing_commas());
+      assert!(inline_obj.uses_trailing_commas());
+      assert!(empty_arr.uses_trailing_commas());
+      assert!(inline_arr.uses_trailing_commas());
+
+      empty_obj.append("x", json!(2));
+      inline_obj.append("y", json!(2));
+      prop_a.set_value(json!({ "b": 3 }));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": {\n    \"b\": 3,\n  },\n  \"empty_obj\": {\n    \"x\": 2,\n  },\n  \"inline_obj\": {\n    \"x\": 1,\n    \"y\": 2,\n  },\n  \"empty_arr\": [],\n  \"inline_arr\": [1, 2],\n}"
+      );
+    }
+
+    // explicit multiline container without trailing commas does not inherit ancestor trailing commas
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"no_trailing\": {\n    \"x\": 2\n  },\n}");
+      let no_trailing = cst.object_value().unwrap().object_value("no_trailing").unwrap();
+      assert!(!no_trailing.uses_trailing_commas());
+      assert!(!no_trailing.get("x").unwrap().value().unwrap().uses_trailing_commas());
+    }
+
+    // explicit multiline container with trailing commas inside non-trailing parent
+    {
+      let cst = build_cst("{\n  \"a\": 1,\n  \"with_trailing\": {\n    \"x\": 2,\n  }\n}");
+      let with_trailing = cst.object_value().unwrap().object_value("with_trailing").unwrap();
+      assert!(!cst.uses_trailing_commas());
+      assert!(with_trailing.uses_trailing_commas());
+      assert!(with_trailing.get("x").unwrap().value().unwrap().uses_trailing_commas());
     }
   }
 }
