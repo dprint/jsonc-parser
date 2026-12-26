@@ -470,24 +470,77 @@ impl<'a> Scanner<'a> {
         return false;
       }
       let after_sign = offset + 1;
-      match self.bytes.get(after_sign) {
-        Some(b'0'..=b'9') => return true,
-        Some(b'.') => return matches!(self.bytes.get(after_sign + 1), Some(b'0'..=b'9')),
+      let Some(pos) = (match self.bytes.get(after_sign) {
+        Some(b'0') => {
+          let mut pos = after_sign + 1;
+          if self.allow_hexadecimal_numbers && matches!(self.bytes.get(pos), Some(b'x' | b'X')) {
+            pos += 1;
+            let hex_digits_start = pos;
+            while matches!(self.bytes.get(pos), Some(b) if b.is_ascii_hexdigit()) {
+              pos += 1;
+            }
+            (pos > hex_digits_start).then_some(pos)
+          } else {
+            self.scan_decimal_tail_at(pos, true)
+          }
+        }
+        Some(b'1'..=b'9') => {
+          let mut pos = after_sign + 1;
+          while matches!(self.bytes.get(pos), Some(b'0'..=b'9')) {
+            pos += 1;
+          }
+          self.scan_decimal_tail_at(pos, true)
+        }
+        // split bare leading decimals even when disallowed because `.` cannot appear in a word
+        Some(b'.') if matches!(self.bytes.get(after_sign + 1), Some(b'0'..=b'9')) => {
+          let mut pos = after_sign + 2;
+          while matches!(self.bytes.get(pos), Some(b'0'..=b'9')) {
+            pos += 1;
+          }
+          self.scan_decimal_tail_at(pos, false)
+        }
         Some(&b @ (b'I' | b'N')) if self.allow_non_finite_numbers => {
           let word = if b == b'I' { "Infinity" } else { "NaN" };
-          if !self.matches_word_at(after_sign, word) {
-            return false;
-          }
-          let after_word = after_sign + word.len();
-          if self.bytes.get(after_word) == Some(&b'-') {
-            offset = after_word;
-            continue;
-          }
-          return true;
+          self
+            .matches_word_at(after_sign, word)
+            .then_some(after_sign + word.len())
         }
-        _ => return false,
+        _ => None,
+      }) else {
+        return false;
+      };
+
+      if self.bytes.get(pos) == Some(&b'-') {
+        offset = pos;
+        continue;
+      }
+      return self.is_identifier_boundary(pos);
+    }
+  }
+
+  fn scan_decimal_tail_at(&self, mut pos: usize, allow_decimal_point: bool) -> Option<usize> {
+    if allow_decimal_point && self.bytes.get(pos) == Some(&b'.') {
+      pos += 1;
+      while matches!(self.bytes.get(pos), Some(b'0'..=b'9')) {
+        pos += 1;
       }
     }
+
+    if matches!(self.bytes.get(pos), Some(b'e' | b'E')) {
+      pos += 1;
+      if matches!(self.bytes.get(pos), Some(b'+' | b'-')) {
+        pos += 1;
+      }
+      let exp_digits_start = pos;
+      while matches!(self.bytes.get(pos), Some(b'0'..=b'9')) {
+        pos += 1;
+      }
+      if pos == exp_digits_start {
+        return None;
+      }
+    }
+
+    Some(pos)
   }
 
   fn matches_word_at(&self, start: usize, text: &str) -> bool {
@@ -2012,6 +2065,304 @@ mod tests {
       &no_bare_decimal,
     );
     assert_has_error("{ true-.a: 1 }", "Unexpected token on line 1 column 3");
+  }
+
+  #[test]
+  fn it_validates_negative_number_lookahead_after_keywords() {
+    // hyphenated words with digit-starting segments stay single words
+    for word in [
+      "true-1-key",
+      "true-1-",
+      "true-Infinity-1-key",
+      "true-Infinity-1-",
+      "true-1e2-key",
+      "true-1e-2-key",
+      "true-1st",
+      "false-2nd",
+      "null-3rd",
+      "Infinity-1st",
+      "NaN-2nd",
+      "true-1_",
+      "true-1$",
+      "true-1é",
+      "true-01",
+      "true-00",
+      "true-0-key",
+      "true-01-2",
+      "true-1-01",
+      "true-0x",
+      "true-0X",
+      "true-0x-1",
+      "true-0x1-key",
+      "true-0x1-",
+      "true-0x1g",
+      "true-0x1_",
+      "true-0x1$",
+      "true-0x1é",
+      "true-0x1e-key",
+      "true-1e",
+      "true-1E",
+      "true-1e-",
+      "true-1e-key",
+      "true-1e2a",
+      "true-1e2_",
+      "true-1e2$",
+      "true-1e2é",
+      "true-1e2e3",
+      "true-1e--2",
+      "true-1e-0x1",
+      "true--1",
+      "true-1--2",
+      "Infinity-1-key",
+      "NaN-1-key",
+    ] {
+      let input = format!("{{ {word}: 1 }}");
+      assert_has_tokens(
+        &input,
+        vec![
+          Token::OpenBrace,
+          Token::Word(word),
+          Token::Colon,
+          Token::Number("1"),
+          Token::CloseBrace,
+        ],
+      );
+    }
+
+    // valid negative numbers and chains split cleanly after keywords
+    assert_has_tokens(
+      "true-1-2, true-0-1, true-0.5-1, true-1.5, true-5., true-5.-1, true-.5, true-.5-1, true-.5e2, true-.5e+2, true-.5e-2, true-1e2, true-1E2, true-1e+2, true-1e-2, true-1e-2-3, true-1.e2, true-0xFF, true-0X1a, true-0x1-2, true-0x1-0x2, true-0x1e-2, true-Infinity, true-Infinity-1, true-Infinity-1-2, true-Infinity-NaN, true-1-Infinity, Infinity-1-2, NaN-1e2",
+      vec![
+        Token::Boolean(true),
+        Token::Number("-1"),
+        Token::Number("-2"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-0"),
+        Token::Number("-1"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-0.5"),
+        Token::Number("-1"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-1.5"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-5."),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-5."),
+        Token::Number("-1"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-.5"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-.5"),
+        Token::Number("-1"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-.5e2"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-.5e+2"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-.5e-2"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-1e2"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-1E2"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-1e+2"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-1e-2"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-1e-2"),
+        Token::Number("-3"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-1.e2"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-0xFF"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-0X1a"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-0x1"),
+        Token::Number("-2"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-0x1"),
+        Token::Number("-0x2"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-0x1e"),
+        Token::Number("-2"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-Infinity"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-Infinity"),
+        Token::Number("-1"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-Infinity"),
+        Token::Number("-1"),
+        Token::Number("-2"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-Infinity"),
+        Token::Number("-NaN"),
+        Token::Comma,
+        Token::Boolean(true),
+        Token::Number("-1"),
+        Token::Number("-Infinity"),
+        Token::Comma,
+        Token::Number("Infinity"),
+        Token::Number("-1"),
+        Token::Number("-2"),
+        Token::Comma,
+        Token::Number("NaN"),
+        Token::Number("-1e2"),
+      ],
+    );
+
+    // when hexadecimal numbers are disabled, `-0x...` stays part of the word
+    let no_hex = ScannerOptions {
+      allow_hexadecimal_numbers: false,
+      ..Default::default()
+    };
+    assert_has_tokens_with_options(
+      "{ true-0x1: 1, true-0XFF: 2, false-0x1: 3, null-0x1: 4, Infinity-0x1: 5, NaN-0x1: 6, true-1-0x1: 7, true-0x1-2: 8, true-0x: 9 }",
+      vec![
+        Token::OpenBrace,
+        Token::Word("true-0x1"),
+        Token::Colon,
+        Token::Number("1"),
+        Token::Comma,
+        Token::Word("true-0XFF"),
+        Token::Colon,
+        Token::Number("2"),
+        Token::Comma,
+        Token::Word("false-0x1"),
+        Token::Colon,
+        Token::Number("3"),
+        Token::Comma,
+        Token::Word("null-0x1"),
+        Token::Colon,
+        Token::Number("4"),
+        Token::Comma,
+        Token::Word("Infinity-0x1"),
+        Token::Colon,
+        Token::Number("5"),
+        Token::Comma,
+        Token::Word("NaN-0x1"),
+        Token::Colon,
+        Token::Number("6"),
+        Token::Comma,
+        Token::Word("true-1-0x1"),
+        Token::Colon,
+        Token::Number("7"),
+        Token::Comma,
+        Token::Word("true-0x1-2"),
+        Token::Colon,
+        Token::Number("8"),
+        Token::Comma,
+        Token::Word("true-0x"),
+        Token::Colon,
+        Token::Number("9"),
+        Token::CloseBrace,
+      ],
+      &no_hex,
+    );
+    assert_has_tokens_with_options(
+      r#"{ "a": true-0x1 }"#,
+      vec![
+        Token::OpenBrace,
+        Token::String(Cow::Borrowed("a")),
+        Token::Colon,
+        Token::Word("true-0x1"),
+        Token::CloseBrace,
+      ],
+      &no_hex,
+    );
+
+    // strict mode reports UnexpectedWord over the full `true-0x1` token
+    let strict_options = crate::ParseOptions {
+      allow_comments: false,
+      allow_trailing_commas: false,
+      allow_loose_object_property_names: false,
+      allow_missing_commas: false,
+      allow_single_quoted_strings: false,
+      allow_hexadecimal_numbers: false,
+      allow_unary_plus_numbers: false,
+      allow_bare_decimal_point_numbers: false,
+      allow_non_finite_numbers: false,
+      allow_extended_string_escapes: false,
+    };
+    let err = crate::parse_to_value(r#"{ "a": true-0x1 }"#, &strict_options).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::UnexpectedWord));
+    assert_eq!(err.range(), Range::new(7, 15));
+
+    // when non-finite numbers are disabled, chained `-Infinity`/`-NaN` stay part of the word
+    let no_non_finite = ScannerOptions {
+      allow_non_finite_numbers: false,
+      ..Default::default()
+    };
+    assert_has_tokens_with_options(
+      "true-1-Infinity, true-1-NaN, true-Infinity-1",
+      vec![
+        Token::Word("true-1-Infinity"),
+        Token::Comma,
+        Token::Word("true-1-NaN"),
+        Token::Comma,
+        Token::Word("true-Infinity-1"),
+      ],
+      &no_non_finite,
+    );
+
+    // bare decimals after keywords report BareDecimalPointNumbersNotAllowed when disallowed
+    let no_bare_decimal = ScannerOptions {
+      allow_bare_decimal_point_numbers: false,
+      ..Default::default()
+    };
+    for (input, range) in [
+      ("[true-.5]", Range::new(5, 8)),
+      ("[true-.5e+2]", Range::new(5, 11)),
+      ("[true-5.]", Range::new(5, 8)),
+      ("[true-5.e2]", Range::new(5, 10)),
+    ] {
+      let err = assert_has_error_with_range(
+        input,
+        "Leading or trailing decimal points on numbers are not allowed on line 1 column 6",
+        range,
+        &no_bare_decimal,
+      );
+      assert!(
+        matches!(err.kind(), ParseErrorKind::BareDecimalPointNumbersNotAllowed),
+        "input: {input:?}"
+      );
+    }
+
+    // long negative-number chains scan iteratively in linear time
+    let chained_numbers = format!("true{}", "-1".repeat(5_000));
+    let mut expected_tokens = Vec::with_capacity(5_001);
+    expected_tokens.push(Token::Boolean(true));
+    expected_tokens.extend(std::iter::repeat_n(Token::Number("-1"), 5_000));
+    assert_has_tokens(&chained_numbers, expected_tokens);
+
+    let chained_word = format!("true{}-key", "-1".repeat(5_000));
+    assert_has_tokens(&chained_word, vec![Token::Word(&chained_word)]);
   }
 
   #[test]
