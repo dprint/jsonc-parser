@@ -181,7 +181,7 @@ impl<'a> JsonArray<'a> {
     JsonArray(inner)
   }
 
-  /// Drops the object returning the inner vector.
+  /// Drops the array returning the inner vector.
   pub fn take_inner(self) -> Vec<JsonValue<'a>> {
     self.0
   }

@@ -1,5 +1,7 @@
 //! CST for manipulating JSONC.
 //!
+//! Requires the `cst` cargo feature.
+//!
 //! Unlike the AST, this keeps every comment and every piece of whitespace, so a document can be
 //! edited and written back out with everything the author wrote still in place.
 //!
@@ -373,7 +375,7 @@ impl CstNode {
     }
   }
 
-  /// Gets if this node is comments, whitespace, newlines, or a non-literal token (ex. brace, colon).
+  /// Gets if this node is comments, whitespace, or newlines.
   pub fn is_trivia(&self) -> bool {
     match self {
       CstNode::Leaf(leaf) => match leaf {
@@ -389,7 +391,7 @@ impl CstNode {
     }
   }
 
-  /// Comments that become before this one on the same line.
+  /// Comments that come before this one on the same line.
   pub fn leading_comments_same_line(&self) -> impl Iterator<Item = CstComment> {
     self
       .previous_siblings()
@@ -1356,8 +1358,8 @@ impl CstRootNode {
     self.value()?.as_array()
   }
 
-  /// Gets or creates the root value as an object, returns `Some` if successful
-  /// or `None` if the root value already exists and is not an object.
+  /// Gets or creates the root value as an array, returns `Some` if successful
+  /// or `None` if the root value already exists and is not an array.
   ///
   /// Note: Use `.array_value_or_set()` to overwrite the root value when
   /// it's not an array.
@@ -1372,10 +1374,10 @@ impl CstRootNode {
     }
   }
 
-  /// Gets the root value if it's an object or sets the root value as an object.
+  /// Gets the root value if it's an array or sets the root value as an array.
   ///
   /// Note: Use `.array_value_or_create()` to not overwrite the root value
-  /// when it's not an object.
+  /// when it's not an array.
   pub fn array_value_or_set(&self) -> CstArray {
     match self.value() {
       Some(CstNode::Container(CstContainerNode::Array(node))) => node,
@@ -1386,7 +1388,7 @@ impl CstRootNode {
     }
   }
 
-  /// Ensures this object's values use trailing commas.
+  /// Sets trailing commas on this document's root container and all its descendants according to `mode`.
   ///
   /// Note: This does not cause future values to use trailing commas.
   /// That will always be determined based on whether the file uses
@@ -1422,7 +1424,7 @@ impl Display for CstRootNode {
   }
 }
 
-/// Text surrounded in double quotes (ex. `"my string"`).
+/// Text surrounded in double or single quotes (ex. `"my string"`, `'my string'`).
 #[derive(Debug, Clone)]
 pub struct CstStringLit(Rc<RefCell<CstValueInner<String>>>);
 
@@ -1737,7 +1739,7 @@ impl CstObject {
   /// Returns `None` if the property value exists, but is not an object.
   ///
   /// Note: Use `.object_value_or_set(..)` to overwrite an existing
-  /// non-array property value.
+  /// non-object property value.
   pub fn object_value_or_create(&self, name: &str) -> Option<CstObject> {
     match self.get(name) {
       Some(prop) => match prop.value()? {
@@ -1887,7 +1889,7 @@ impl CstObject {
     replace_with(self.into(), InsertValue::Value(replacement))
   }
 
-  /// Ensures this object and all its descendants use trailing commas.
+  /// Sets trailing commas on this object and all its descendants according to `mode`.
   pub fn set_trailing_commas(&self, mode: TrailingCommaMode) {
     set_trailing_commas(mode, self.clone().into());
   }
@@ -2280,7 +2282,7 @@ impl CstArray {
     ensure_multiline(&self.clone().into());
   }
 
-  /// Ensures this array and all its descendants use trailing commas.
+  /// Sets trailing commas on this array and all its descendants according to `mode`.
   pub fn set_trailing_commas(&self, mode: TrailingCommaMode) {
     set_trailing_commas(mode, self.clone().into());
   }
@@ -2324,7 +2326,7 @@ impl Display for CstArray {
   }
 }
 
-/// Insigificant token found in the file (ex. colon, comma, brace, etc.).
+/// Insignificant token found in the file (ex. colon, comma, brace, etc.).
 #[derive(Debug, Clone)]
 pub struct CstToken(Rc<RefCell<CstValueInner<char>>>);
 
