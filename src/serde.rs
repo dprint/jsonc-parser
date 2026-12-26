@@ -104,6 +104,14 @@ impl<'de> ::serde::Deserializer<'de> for &mut JsoncParser<'de> {
     }
   }
 
+  fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    deserialize_number_with(self, visitor, visit_i128)
+  }
+
+  fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    deserialize_number_with(self, visitor, visit_u128)
+  }
+
   fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
     match self.scan()? {
       Some(Token::Null) => visitor.visit_none(),
@@ -154,7 +162,7 @@ impl<'de> ::serde::Deserializer<'de> for &mut JsoncParser<'de> {
   }
 
   forward_to_deserialize_any! {
-    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64
+    bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64
     char str string bytes byte_buf unit unit_struct
     seq tuple tuple_struct map struct identifier ignored_any
   }
@@ -280,6 +288,117 @@ fn visit_number<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value,
     // too large and the scanner only ever provides numbers an f64 can parse
     _ => Err(number_out_of_range_error()),
   }
+}
+
+fn deserialize_number_with<'de, V: Visitor<'de>>(
+  parser: &mut JsoncParser<'de>,
+  visitor: V,
+  visit: impl FnOnce(&str, V) -> Result<V::Value, ParseError>,
+) -> Result<V::Value, ParseError> {
+  match parser.scan()? {
+    None => Err(
+      parser
+        .scanner
+        .create_error_for_current_token(ParseErrorKind::Custom("unexpected end of input".to_string())),
+    ),
+    Some(Token::Number(raw)) => {
+      let token_range = Range::new(parser.scanner.token_start(), parser.scanner.token_end());
+      let text = parser.text;
+      visit(raw, visitor).map_err(|e| e.with_position(token_range, text))
+    }
+    Some(token) => deserialize_token(parser, token, visitor),
+  }
+}
+
+fn visit_i128<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value, ParseError> {
+  if let Some((negative, hex)) = parse_hex_prefix(raw) {
+    let Ok(val) = u128::from_str_radix(hex, 16) else {
+      return Err(number_out_of_range_error());
+    };
+    return if negative {
+      if val <= i128::MIN.unsigned_abs() {
+        visitor.visit_i128(val.wrapping_neg() as i128)
+      } else {
+        Err(number_out_of_range_error())
+      }
+    } else if let Ok(v) = i128::try_from(val) {
+      visitor.visit_i128(v)
+    } else {
+      Err(number_out_of_range_error())
+    };
+  }
+
+  let num_str = raw.strip_prefix('+').unwrap_or(raw);
+  if let Ok(v) = num_str.parse::<i128>() {
+    // `-0` parses as `0i128` and loses the sign; visit `-0.0` to match serde_json
+    if v == 0 && num_str.starts_with('-') {
+      return visitor.visit_f64(-0.0);
+    }
+    return visitor.visit_i128(v);
+  }
+  if is_decimal_integer(num_str) {
+    return Err(number_out_of_range_error());
+  }
+  visit_number(raw, visitor)
+}
+
+fn visit_u128<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value, ParseError> {
+  if let Some((negative, hex)) = parse_hex_prefix(raw) {
+    let Ok(val) = u128::from_str_radix(hex, 16) else {
+      return Err(number_out_of_range_error());
+    };
+    if !negative || val == 0 {
+      return visitor.visit_u128(val);
+    }
+    if val <= i128::MIN.unsigned_abs() {
+      return visit_signed_int(val.wrapping_neg() as i128, visitor);
+    }
+    return Err(number_out_of_range_error());
+  }
+
+  let num_str = raw.strip_prefix('+').unwrap_or(raw);
+  if let Ok(v) = num_str.parse::<u128>() {
+    return visitor.visit_u128(v);
+  }
+  if is_decimal_integer(num_str) {
+    if let Ok(v) = num_str.parse::<i128>() {
+      // `-0` parses as `0i128` and loses the sign; visit `-0.0` to match serde_json
+      if v == 0 && num_str.starts_with('-') {
+        return visitor.visit_f64(-0.0);
+      }
+      return visit_signed_int(v, visitor);
+    }
+    return Err(number_out_of_range_error());
+  }
+  visit_number(raw, visitor)
+}
+
+fn visit_signed_int<'de, V: Visitor<'de>>(v: i128, visitor: V) -> Result<V::Value, ParseError> {
+  if let Ok(v) = i64::try_from(v) {
+    visitor.visit_i64(v)
+  } else {
+    visitor.visit_i128(v)
+  }
+}
+
+fn parse_hex_prefix(raw: &str) -> Option<(bool, &str)> {
+  let (negative, unsigned) = if let Some(rest) = raw.strip_prefix('-') {
+    (true, rest)
+  } else if let Some(rest) = raw.strip_prefix('+') {
+    (false, rest)
+  } else {
+    (false, raw)
+  };
+  let hex = unsigned.strip_prefix("0x").or_else(|| unsigned.strip_prefix("0X"))?;
+  if hex.is_empty() {
+    return None;
+  }
+  Some((negative, hex))
+}
+
+fn is_decimal_integer(s: &str) -> bool {
+  let digits = s.strip_prefix('-').unwrap_or(s);
+  !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Errors instead of silently changing the value's JSON type, which is what
@@ -973,6 +1092,8 @@ mod tests {
 
       assert!(parse_to_serde_value::<i64>(raw, &options).is_err(), "{raw}");
       assert!(parse_to_serde_value::<u64>(raw, &options).is_err(), "{raw}");
+      assert!(parse_to_serde_value::<i128>(raw, &options).is_err(), "{raw}");
+      assert!(parse_to_serde_value::<u128>(raw, &options).is_err(), "{raw}");
 
       if let Ok(sj_val) = serde_json::from_str::<SerdeValue>(raw) {
         assert_neg_zero_value(&sj_val, raw);
@@ -1010,6 +1131,8 @@ mod tests {
 
       assert!(parse_to_serde_value::<i64>(raw, &options).is_err(), "{raw}");
       assert!(parse_to_serde_value::<u64>(raw, &options).is_err(), "{raw}");
+      assert!(parse_to_serde_value::<i128>(raw, &options).is_err(), "{raw}");
+      assert!(parse_to_serde_value::<u128>(raw, &options).is_err(), "{raw}");
 
       #[cfg(feature = "serde_json")]
       {
@@ -1122,6 +1245,316 @@ mod tests {
     // i64::MIN
     let result = parse_to_serde_value::<i64>("-0x8000000000000000", &Default::default()).unwrap();
     assert_eq!(result, i64::MIN);
+  }
+
+  #[test]
+  fn it_should_deserialize_u128() {
+    let options = ParseOptions::default();
+
+    for (raw, expected) in [
+      ("0", 0u128),
+      ("+0", 0),
+      ("-0x0", 0),
+      ("-0X0", 0),
+      ("-0x00", 0),
+      ("18446744073709551615", u64::MAX as u128),
+      ("18446744073709551616", u64::MAX as u128 + 1),
+      ("+18446744073709551616", u64::MAX as u128 + 1),
+      ("340282366920938463463374607431768211455", u128::MAX),
+      ("+340282366920938463463374607431768211455", u128::MAX),
+      ("0x10000000000000000", u64::MAX as u128 + 1),
+      ("+0x10000000000000000", u64::MAX as u128 + 1),
+      ("0xffffffffffffffffffffffffffffffff", u128::MAX),
+      ("0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", u128::MAX),
+      ("0XFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFf", u128::MAX),
+      ("0x0000000000000000000000000000000000000001", 1),
+    ] {
+      assert_eq!(parse_to_serde_value::<u128>(raw, &options).unwrap(), expected, "{raw}");
+    }
+
+    assert_eq!(
+      parse_to_serde_value_strict::<u128>("340282366920938463463374607431768211455").unwrap(),
+      u128::MAX
+    );
+    assert!(matches!(
+      parse_to_serde_value_strict::<u128>("0x10000000000000000")
+        .unwrap_err()
+        .kind(),
+      ParseErrorKind::HexadecimalNumbersNotAllowed
+    ));
+    assert!(matches!(
+      parse_to_serde_value_strict::<u128>("+18446744073709551616")
+        .unwrap_err()
+        .kind(),
+      ParseErrorKind::UnaryPlusNumbersNotAllowed
+    ));
+
+    for raw in [
+      "340282366920938463463374607431768211456",
+      "+340282366920938463463374607431768211456",
+      "0x100000000000000000000000000000000",
+      "-170141183460469231731687303715884105729",
+      "-0x80000000000000000000000000000001",
+      "-0x100000000000000000000000000000000",
+      "Infinity",
+      "-Infinity",
+      "NaN",
+      "1e400",
+    ] {
+      let err = parse_to_serde_value::<u128>(raw, &options).unwrap_err();
+      assert_eq!(err.to_string(), "Number is out of range on line 1 column 1", "{raw}");
+      assert_eq!(err.range(), Range::new(0, raw.len()), "{raw}");
+    }
+
+    for raw in ["-1", "-0x1"] {
+      let err = parse_to_serde_value::<u128>(raw, &options).unwrap_err();
+      assert_eq!(err.range(), Range::new(0, raw.len()), "{raw}");
+      assert!(err.to_string().contains("invalid value"), "raw: {raw}, got: {err}");
+      assert!(err.to_string().contains("expected u128"), "raw: {raw}, got: {err}");
+    }
+
+    for raw in [
+      "-9223372036854775809",
+      "-170141183460469231731687303715884105728",
+      "-0x8000000000000001",
+      "-0x80000000000000000000000000000000",
+    ] {
+      let err = parse_to_serde_value::<u128>(raw, &options).unwrap_err();
+      assert_eq!(err.range(), Range::new(0, raw.len()), "{raw}");
+      assert!(err.to_string().contains("expected u128"), "raw: {raw}, got: {err}");
+      assert!(!err.to_string().contains("floating point"), "raw: {raw}, got: {err}");
+    }
+
+    for raw in ["-0", "1.5", "340282366920938463463374607431768211456.5", "1e5"] {
+      let err = parse_to_serde_value::<u128>(raw, &options).unwrap_err();
+      assert_eq!(err.range(), Range::new(0, raw.len()), "{raw}");
+      assert!(
+        err.to_string().contains("invalid type: floating point"),
+        "raw: {raw}, got: {err}"
+      );
+    }
+
+    for raw in [r#""str""#, "true", "null", "{}", "[]", ""] {
+      let err = parse_to_serde_value::<u128>(raw, &options).unwrap_err();
+      assert_eq!(err.line_display(), 1, "{raw}");
+      assert_eq!(err.column_display(), 1, "{raw}");
+      assert!(err.to_string().contains("invalid type"), "raw: {raw}, got: {err}");
+    }
+
+    assert_eq!(parse_to_serde_value::<Option<u128>>("", &options).unwrap(), None);
+    let err = parse_to_serde_value::<u128>("18446744073709551616 1", &options).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::MultipleRootJsonValues));
+    assert_eq!(err.column_display(), 22);
+  }
+
+  #[test]
+  fn it_should_deserialize_i128() {
+    let options = ParseOptions::default();
+
+    for (raw, expected) in [
+      ("0", 0i128),
+      ("+0", 0),
+      ("-0x0", 0),
+      ("-0X0", 0),
+      ("-0x00", 0),
+      ("-9223372036854775808", i64::MIN as i128),
+      ("-9223372036854775809", i64::MIN as i128 - 1),
+      ("-170141183460469231731687303715884105728", i128::MIN),
+      ("170141183460469231731687303715884105727", i128::MAX),
+      ("+170141183460469231731687303715884105727", i128::MAX),
+      ("-0x8000000000000001", i64::MIN as i128 - 1),
+      ("-0x80000000000000000000000000000000", i128::MIN),
+      ("-0X80000000000000000000000000000000", i128::MIN),
+      ("0x7fffffffffffffffffffffffffffffff", i128::MAX),
+      ("0X7fFfFfFfFfFfFfFfFfFfFfFfFfFfFfFf", i128::MAX),
+      ("+0x7fffffffffffffffffffffffffffffff", i128::MAX),
+      ("0x0000000000000000000000000000000000000001", 1),
+    ] {
+      assert_eq!(parse_to_serde_value::<i128>(raw, &options).unwrap(), expected, "{raw}");
+    }
+
+    assert_eq!(
+      parse_to_serde_value_strict::<i128>("-170141183460469231731687303715884105728").unwrap(),
+      i128::MIN
+    );
+    assert_eq!(
+      parse_to_serde_value_strict::<i128>("170141183460469231731687303715884105727").unwrap(),
+      i128::MAX
+    );
+
+    for raw in [
+      "170141183460469231731687303715884105728",
+      "+170141183460469231731687303715884105728",
+      "-170141183460469231731687303715884105729",
+      "0x80000000000000000000000000000000",
+      "-0x80000000000000000000000000000001",
+      "0x100000000000000000000000000000000",
+      "Infinity",
+      "-Infinity",
+      "NaN",
+      "1e400",
+    ] {
+      let err = parse_to_serde_value::<i128>(raw, &options).unwrap_err();
+      assert_eq!(err.to_string(), "Number is out of range on line 1 column 1", "{raw}");
+      assert_eq!(err.range(), Range::new(0, raw.len()), "{raw}");
+    }
+
+    for raw in ["-0", "1.5", "170141183460469231731687303715884105728.5", "1e5"] {
+      let err = parse_to_serde_value::<i128>(raw, &options).unwrap_err();
+      assert_eq!(err.range(), Range::new(0, raw.len()), "{raw}");
+      assert!(
+        err.to_string().contains("invalid type: floating point"),
+        "raw: {raw}, got: {err}"
+      );
+    }
+
+    for raw in [r#""str""#, "true", "null", "{}", "[]", ""] {
+      let err = parse_to_serde_value::<i128>(raw, &options).unwrap_err();
+      assert_eq!(err.line_display(), 1, "{raw}");
+      assert_eq!(err.column_display(), 1, "{raw}");
+      assert!(err.to_string().contains("invalid type"), "raw: {raw}, got: {err}");
+    }
+
+    assert_eq!(parse_to_serde_value::<Option<i128>>("", &options).unwrap(), None);
+  }
+
+  #[test]
+  fn it_should_deserialize_128bit_integers_in_containers_and_report_error_positions() {
+    let options = ParseOptions::default();
+
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    struct Record {
+      signed: i128,
+      unsigned: u128,
+      opt_signed: Option<i128>,
+      opt_unsigned: Option<u128>,
+    }
+
+    let record: Record = parse_to_serde_value(
+      r#"{
+        "signed": -170141183460469231731687303715884105728,
+        "unsigned": 340282366920938463463374607431768211455,
+        "opt_signed": 170141183460469231731687303715884105727,
+        "opt_unsigned": null
+      }"#,
+      &options,
+    )
+    .unwrap();
+    assert_eq!(
+      record,
+      Record {
+        signed: i128::MIN,
+        unsigned: u128::MAX,
+        opt_signed: Some(i128::MAX),
+        opt_unsigned: None,
+      }
+    );
+
+    let signed_vec: Vec<i128> = parse_to_serde_value(
+      "[-170141183460469231731687303715884105728, 0, 170141183460469231731687303715884105727]",
+      &options,
+    )
+    .unwrap();
+    assert_eq!(signed_vec, vec![i128::MIN, 0, i128::MAX]);
+
+    let unsigned_vec: Vec<u128> = parse_to_serde_value(
+      "[0, 18446744073709551616, 340282366920938463463374607431768211455]",
+      &options,
+    )
+    .unwrap();
+    assert_eq!(unsigned_vec, vec![0, u64::MAX as u128 + 1, u128::MAX]);
+
+    let map: HashMap<String, u128> = parse_to_serde_value(
+      r#"{ "a": 18446744073709551616, "b": 0xffffffffffffffffffffffffffffffff }"#,
+      &options,
+    )
+    .unwrap();
+    assert_eq!(map.get("a"), Some(&(u64::MAX as u128 + 1)));
+    assert_eq!(map.get("b"), Some(&u128::MAX));
+
+    let pair: (i128, u128) = parse_to_serde_value("[-9223372036854775809, 18446744073709551616]", &options).unwrap();
+    assert_eq!(pair, (i64::MIN as i128 - 1, u64::MAX as u128 + 1));
+
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    struct Id(u128);
+    assert_eq!(
+      parse_to_serde_value::<Id>("340282366920938463463374607431768211455", &options).unwrap(),
+      Id(u128::MAX)
+    );
+
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    enum Value128 {
+      Signed(i128),
+      Unsigned(u128),
+    }
+    assert_eq!(
+      parse_to_serde_value::<Value128>(r#"{ "Signed": -170141183460469231731687303715884105728 }"#, &options).unwrap(),
+      Value128::Signed(i128::MIN)
+    );
+    assert_eq!(
+      parse_to_serde_value::<Value128>(r#"{ "Unsigned": 340282366920938463463374607431768211455 }"#, &options).unwrap(),
+      Value128::Unsigned(u128::MAX)
+    );
+    let err = parse_to_serde_value::<Value128>(r#"{ "Unsigned": 340282366920938463463374607431768211456 }"#, &options)
+      .unwrap_err();
+    assert_eq!(err.to_string(), "Number is out of range on line 1 column 15");
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct UnsignedField {
+      n: u128,
+    }
+
+    let err = parse_to_serde_value::<UnsignedField>("{\n  \"n\": 340282366920938463463374607431768211456\n}", &options)
+      .unwrap_err();
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 8");
+    assert_eq!(err.range(), Range::new(9, 48));
+
+    let err = parse_to_serde_value::<UnsignedField>(r#"{"n":"#, &options).unwrap_err();
+    assert_eq!(err.to_string(), "unexpected end of input on line 1 column 6");
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct SignedField {
+      n: i128,
+    }
+
+    let err = parse_to_serde_value::<SignedField>("{\n  \"n\": -170141183460469231731687303715884105729\n}", &options)
+      .unwrap_err();
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 8");
+    assert_eq!(err.range(), Range::new(9, 49));
+
+    let err = parse_to_serde_value::<SignedField>("{\n  \"n\": \"abc\"\n}", &options).unwrap_err();
+    assert_eq!(err.line_display(), 2);
+    assert_eq!(err.column_display(), 8);
+    assert_eq!(err.range(), Range::new(9, 14));
+    assert!(err.to_string().contains("invalid type"), "got: {err}");
+
+    let err = parse_to_serde_value::<SignedField>(r#"{"n":"#, &options).unwrap_err();
+    assert_eq!(err.to_string(), "unexpected end of input on line 1 column 6");
+
+    let err = parse_to_serde_value::<Vec<u128>>("[\n  1,\n  \"bad\"\n]", &options).unwrap_err();
+    assert_eq!(err.line_display(), 3);
+    assert_eq!(err.column_display(), 3);
+    assert!(err.to_string().contains("invalid type"), "got: {err}");
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct OptSignedField {
+      n: Option<i128>,
+    }
+
+    let err =
+      parse_to_serde_value::<OptSignedField>("{\n  \"n\": 170141183460469231731687303715884105728\n}", &options)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "Number is out of range on line 2 column 8");
+    assert_eq!(err.range(), Range::new(9, 48));
   }
 
   #[test]
