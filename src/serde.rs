@@ -191,7 +191,18 @@ fn deserialize_token<'de, V: Visitor<'de>>(
     }
     Token::OpenBrace => {
       parser.enter_container()?;
-      let result = visitor.visit_map(ScannerMapAccess { parser, first: true });
+      let map_state = Cell::new(MapState::BeforeFirst);
+      let result = visitor.visit_map(ScannerMapAccess {
+        parser,
+        state: &map_state,
+      });
+      if result.is_ok()
+        && map_state.get() != MapState::Finished
+        && let Err(e) = drain_object(parser, map_state.get())
+      {
+        parser.exit_container();
+        return Err(e);
+      }
       parser.exit_container();
       result
     }
@@ -329,21 +340,69 @@ impl<'de, 'b> SeqAccess<'de> for ScannerSeqAccess<'de, 'b> {
 
 // object handling
 
+/// Consumes remaining object entries and the closing `}` when a visitor
+/// stops reading before the end of the object.
+fn drain_object(parser: &mut JsoncParser, state: MapState) -> Result<(), ParseError> {
+  let mut first = match state {
+    MapState::BeforeFirst => true,
+    MapState::PendingValue => {
+      parser.scan_object_colon()?;
+      <::serde::de::IgnoredAny as ::serde::Deserialize>::deserialize(&mut *parser)?;
+      false
+    }
+    MapState::AfterEntry => false,
+    MapState::Finished => return Ok(()),
+  };
+
+  loop {
+    match parser.scan_object_entry(first)? {
+      None => return Ok(()),
+      Some(_) => {
+        first = false;
+        parser.scan_object_colon()?;
+        <::serde::de::IgnoredAny as ::serde::Deserialize>::deserialize(&mut *parser)?;
+      }
+    }
+  }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum MapState {
+  BeforeFirst,
+  PendingValue,
+  AfterEntry,
+  Finished,
+}
+
 struct ScannerMapAccess<'a, 'b> {
   parser: &'b mut JsoncParser<'a>,
-  first: bool,
+  state: &'b Cell<MapState>,
 }
 
 impl<'de, 'b> MapAccess<'de> for ScannerMapAccess<'de, 'b> {
   type Error = ParseError;
 
   fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-    let key = self.parser.scan_object_entry(self.first)?;
-    self.first = false;
+    let first = match self.state.get() {
+      MapState::BeforeFirst => true,
+      MapState::PendingValue => {
+        self.parser.scan_object_colon()?;
+        self.state.set(MapState::AfterEntry);
+        <::serde::de::IgnoredAny as ::serde::Deserialize>::deserialize(&mut *self.parser)?;
+        false
+      }
+      MapState::AfterEntry => false,
+      MapState::Finished => return Ok(None),
+    };
+    let key = self.parser.scan_object_entry(first)?;
 
     match key {
-      None => Ok(None),
+      None => {
+        self.state.set(MapState::Finished);
+        Ok(None)
+      }
       Some(key) => {
+        self.state.set(MapState::PendingValue);
         // borrow the key from the source when it's clean, only allocating for
         // owned (escaped) keys — mirrors the value path's `Cow` keys
         seed
@@ -357,6 +416,7 @@ impl<'de, 'b> MapAccess<'de> for ScannerMapAccess<'de, 'b> {
 
   fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
     self.parser.scan_object_colon()?;
+    self.state.set(MapState::AfterEntry);
     seed.deserialize(&mut *self.parser)
   }
 }
@@ -1210,6 +1270,408 @@ mod tests {
 
     assert_depth_zero_after_enum_err::<[u8; 0]>("[,]", &strict_options());
     assert_depth_zero_after_enum_err::<E>(r#"{"Empty": [,]}"#, &strict_options());
+  }
+
+  #[test]
+  fn draining_object_after_early_returning_map_visitor() {
+    #[derive(Debug, PartialEq)]
+    struct ZeroEntryObject;
+
+    impl<'de> ::serde::Deserialize<'de> for ZeroEntryObject {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ZeroEntryVisitor;
+
+        impl<'de> Visitor<'de> for ZeroEntryVisitor {
+          type Value = ZeroEntryObject;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an object")
+          }
+
+          fn visit_map<A: MapAccess<'de>>(self, _map: A) -> Result<Self::Value, A::Error> {
+            Ok(ZeroEntryObject)
+          }
+        }
+
+        deserializer.deserialize_map(ZeroEntryVisitor)
+      }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct FirstEntryValue(u32);
+
+    impl<'de> ::serde::Deserialize<'de> for FirstEntryValue {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FirstEntryVisitor;
+
+        impl<'de> Visitor<'de> for FirstEntryVisitor {
+          type Value = FirstEntryValue;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an object with at least one entry")
+          }
+
+          fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let (_, value) = map
+              .next_entry::<String, u32>()?
+              .ok_or_else(|| ::serde::de::Error::custom("expected at least one entry"))?;
+            Ok(FirstEntryValue(value))
+          }
+        }
+
+        deserializer.deserialize_map(FirstEntryVisitor)
+      }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct KeyOnlyObject(Option<String>);
+
+    impl<'de> ::serde::Deserialize<'de> for KeyOnlyObject {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyOnlyVisitor;
+
+        impl<'de> Visitor<'de> for KeyOnlyVisitor {
+          type Value = KeyOnlyObject;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an object")
+          }
+
+          fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let key = map.next_key::<String>()?;
+            Ok(KeyOnlyObject(key))
+          }
+        }
+
+        deserializer.deserialize_map(KeyOnlyVisitor)
+      }
+    }
+
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    enum Wrapper {
+      Wrap(FirstEntryValue),
+    }
+
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    struct Nested {
+      first: FirstEntryValue,
+      second: FirstEntryValue,
+    }
+
+    let default_opts = ParseOptions::default();
+    let strict_opts = strict_options();
+
+    // 1-entry early-returning visitor
+    for opts in [&default_opts, &strict_opts] {
+      let err = parse_to_serde_value::<FirstEntryValue>(r#"{"a": 1"#, opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::UnterminatedObject), "got: {err}");
+      assert_eq!(err.to_string(), "Unterminated object on line 1 column 8");
+
+      assert_eq!(
+        parse_to_serde_value::<FirstEntryValue>(r#"{"a": 1}"#, opts).unwrap(),
+        FirstEntryValue(1)
+      );
+      assert_eq!(
+        parse_to_serde_value::<Vec<FirstEntryValue>>(r#"[{"a": 1}, {"a": 2}]"#, opts).unwrap(),
+        vec![FirstEntryValue(1), FirstEntryValue(2)]
+      );
+      assert_eq!(
+        parse_to_serde_value::<Nested>(r#"{"first": {"a": 1}, "second": {"a": 2}}"#, opts).unwrap(),
+        Nested {
+          first: FirstEntryValue(1),
+          second: FirstEntryValue(2),
+        }
+      );
+      assert_eq!(
+        parse_to_serde_value::<Wrapper>(r#"{"Wrap": {"a": 1}}"#, opts).unwrap(),
+        Wrapper::Wrap(FirstEntryValue(1))
+      );
+
+      let err = parse_to_serde_value::<Wrapper>(r#"{"Wrap": {"a": 1}"#, opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::UnterminatedObject), "got: {err}");
+      assert_eq!(err.to_string(), "Unterminated object on line 1 column 18");
+
+      assert_eq!(
+        parse_to_serde_value::<FirstEntryValue>(r#"{"a": 1, "b": 2}"#, opts).unwrap(),
+        FirstEntryValue(1)
+      );
+      assert_eq!(
+        parse_to_serde_value::<FirstEntryValue>(r#"{"a": 1, "b": {"nested": [1, 2, 3]}}"#, opts).unwrap(),
+        FirstEntryValue(1)
+      );
+
+      let err = parse_to_serde_value::<FirstEntryValue>(r#"{"a": 1, "b": 1e400}"#, opts).unwrap_err();
+      assert_eq!(err.to_string(), "Number is out of range on line 1 column 15");
+    }
+
+    // visitor errors attach the opening brace position
+    let err = parse_to_serde_value::<FirstEntryValue>("  {}", &default_opts).unwrap_err();
+    assert_eq!(err.range(), Range::new(2, 3));
+    assert_eq!(err.to_string(), "expected at least one entry on line 1 column 3");
+
+    // strict vs default comma and property validation when draining extra entries
+    assert_eq!(
+      parse_to_serde_value::<FirstEntryValue>(r#"{"a": 1 "b": 2}"#, &default_opts).unwrap(),
+      FirstEntryValue(1)
+    );
+    let err = parse_to_serde_value::<FirstEntryValue>(r#"{"a": 1 "b": 2}"#, &strict_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedComma), "got: {err}");
+    assert_eq!(err.to_string(), "Expected comma on line 1 column 8");
+
+    assert_eq!(
+      parse_to_serde_value::<FirstEntryValue>(r#"{"a": 1,}"#, &default_opts).unwrap(),
+      FirstEntryValue(1)
+    );
+    let err = parse_to_serde_value::<FirstEntryValue>(r#"{"a": 1,}"#, &strict_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::TrailingCommasNotAllowed),
+      "got: {err}"
+    );
+    assert_eq!(err.to_string(), "Trailing commas are not allowed on line 1 column 8");
+
+    assert_eq!(
+      parse_to_serde_value::<FirstEntryValue>(r#"{"a": 1, b: 2}"#, &default_opts).unwrap(),
+      FirstEntryValue(1)
+    );
+    let err = parse_to_serde_value::<FirstEntryValue>(r#"{"a": 1, b: 2}"#, &strict_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::ExpectedStringObjectProperty),
+      "got: {err}"
+    );
+    assert_eq!(
+      err.to_string(),
+      "Expected string for object property on line 1 column 10"
+    );
+
+    // 0-entry early-returning visitor
+    for opts in [&default_opts, &strict_opts] {
+      assert_eq!(
+        parse_to_serde_value::<ZeroEntryObject>("{}", opts).unwrap(),
+        ZeroEntryObject
+      );
+      assert_eq!(
+        parse_to_serde_value::<ZeroEntryObject>(r#"{"a": 1}"#, opts).unwrap(),
+        ZeroEntryObject
+      );
+      assert_eq!(
+        parse_to_serde_value::<Vec<ZeroEntryObject>>(r#"[{}, {"a": 1}]"#, opts).unwrap(),
+        vec![ZeroEntryObject, ZeroEntryObject]
+      );
+
+      for input in ["{,}", r#"{, "a": 1}"#] {
+        let err = parse_to_serde_value::<ZeroEntryObject>(input, opts).unwrap_err();
+        assert!(
+          matches!(err.kind(), ParseErrorKind::UnexpectedTokenInObject),
+          "input: {input}, got: {err}"
+        );
+        assert_eq!(err.to_string(), "Unexpected token in object on line 1 column 2");
+      }
+
+      let err = parse_to_serde_value::<ZeroEntryObject>("{", opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::UnterminatedObject), "got: {err}");
+      assert_eq!(err.to_string(), "Unterminated object on line 1 column 2");
+    }
+
+    assert_eq!(
+      parse_to_serde_value::<ZeroEntryObject>(r#"{"a": 1 "b": 2}"#, &default_opts).unwrap(),
+      ZeroEntryObject
+    );
+    let err = parse_to_serde_value::<ZeroEntryObject>(r#"{"a": 1 "b": 2}"#, &strict_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedComma), "got: {err}");
+    assert_eq!(err.to_string(), "Expected comma on line 1 column 8");
+
+    assert_eq!(
+      parse_to_serde_value::<ZeroEntryObject>(r#"{"a": 1,}"#, &default_opts).unwrap(),
+      ZeroEntryObject
+    );
+    let err = parse_to_serde_value::<ZeroEntryObject>(r#"{"a": 1,}"#, &strict_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::TrailingCommasNotAllowed),
+      "got: {err}"
+    );
+    assert_eq!(err.to_string(), "Trailing commas are not allowed on line 1 column 8");
+
+    // key-only early-returning visitor (calls next_key without next_value)
+    for opts in [&default_opts, &strict_opts] {
+      assert_eq!(
+        parse_to_serde_value::<KeyOnlyObject>(r#"{"a": 1}"#, opts).unwrap(),
+        KeyOnlyObject(Some("a".to_string()))
+      );
+      assert_eq!(
+        parse_to_serde_value::<KeyOnlyObject>(r#"{"a": {"nested": [1, 2]}, "b": 3}"#, opts).unwrap(),
+        KeyOnlyObject(Some("a".to_string()))
+      );
+      assert_eq!(
+        parse_to_serde_value::<KeyOnlyObject>("{}", opts).unwrap(),
+        KeyOnlyObject(None)
+      );
+      assert_eq!(
+        parse_to_serde_value::<Vec<KeyOnlyObject>>(r#"[{"a": 1}, {"b": 2}]"#, opts).unwrap(),
+        vec![
+          KeyOnlyObject(Some("a".to_string())),
+          KeyOnlyObject(Some("b".to_string())),
+        ]
+      );
+
+      let err = parse_to_serde_value::<KeyOnlyObject>(r#"{"a""#, opts).unwrap_err();
+      assert!(
+        matches!(err.kind(), ParseErrorKind::ExpectedColonAfterObjectKey),
+        "got: {err}"
+      );
+      assert_eq!(
+        err.to_string(),
+        "Expected colon after the string or word in object property on line 1 column 5"
+      );
+
+      let err = parse_to_serde_value::<KeyOnlyObject>(r#"{"a": }"#, opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::UnexpectedCloseBrace), "got: {err}");
+      assert_eq!(err.to_string(), "Unexpected close brace on line 1 column 7");
+
+      let err = parse_to_serde_value::<KeyOnlyObject>(r#"{"a": 1"#, opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::UnterminatedObject), "got: {err}");
+      assert_eq!(err.to_string(), "Unterminated object on line 1 column 8");
+    }
+
+    assert_eq!(
+      parse_to_serde_value::<KeyOnlyObject>(r#"{"a": 1 "b": 2}"#, &default_opts).unwrap(),
+      KeyOnlyObject(Some("a".to_string()))
+    );
+    let err = parse_to_serde_value::<KeyOnlyObject>(r#"{"a": 1 "b": 2}"#, &strict_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedComma), "got: {err}");
+    assert_eq!(err.to_string(), "Expected comma on line 1 column 8");
+
+    assert_eq!(
+      parse_to_serde_value::<KeyOnlyObject>(r#"{"a": 1,}"#, &default_opts).unwrap(),
+      KeyOnlyObject(Some("a".to_string()))
+    );
+    let err = parse_to_serde_value::<KeyOnlyObject>(r#"{"a": 1,}"#, &strict_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::TrailingCommasNotAllowed),
+      "got: {err}"
+    );
+    assert_eq!(err.to_string(), "Trailing commas are not allowed on line 1 column 8");
+
+    // calling next_key again after None stays fused at Finished without scanning past `}`
+    #[derive(Debug, PartialEq)]
+    struct FusedEmptyObject;
+
+    impl<'de> ::serde::Deserialize<'de> for FusedEmptyObject {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FusedVisitor;
+
+        impl<'de> Visitor<'de> for FusedVisitor {
+          type Value = FusedEmptyObject;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an empty object")
+          }
+
+          fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            assert_eq!(map.next_key::<String>()?, None);
+            assert_eq!(map.next_key::<String>()?, None);
+            Ok(FusedEmptyObject)
+          }
+        }
+
+        deserializer.deserialize_map(FusedVisitor)
+      }
+    }
+
+    assert_eq!(
+      parse_to_serde_value::<Vec<FusedEmptyObject>>("[{}, {}]", &strict_opts).unwrap(),
+      vec![FusedEmptyObject, FusedEmptyObject]
+    );
+
+    // a visitor calling next_key repeatedly without next_value drains each unread value
+    #[derive(Debug, PartialEq)]
+    struct KeysOnly(Vec<String>);
+
+    impl<'de> ::serde::Deserialize<'de> for KeysOnly {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeysOnlyVisitor;
+
+        impl<'de> Visitor<'de> for KeysOnlyVisitor {
+          type Value = KeysOnly;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an object")
+          }
+
+          fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut keys = Vec::new();
+            while let Some(key) = map.next_key::<String>()? {
+              keys.push(key);
+            }
+            Ok(KeysOnly(keys))
+          }
+        }
+
+        deserializer.deserialize_map(KeysOnlyVisitor)
+      }
+    }
+
+    for opts in [&default_opts, &strict_opts] {
+      assert_eq!(
+        parse_to_serde_value::<KeysOnly>(r#"{"a": 1, "b": {"c": [2, 3]}}"#, opts).unwrap(),
+        KeysOnly(vec!["a".to_string(), "b".to_string()])
+      );
+
+      let err = parse_to_serde_value::<KeysOnly>(r#"{"a"}"#, opts).unwrap_err();
+      assert!(
+        matches!(err.kind(), ParseErrorKind::ExpectedColonAfterObjectKey),
+        "got: {err}"
+      );
+      assert_eq!(
+        err.to_string(),
+        "Expected colon after the string or word in object property on line 1 column 5"
+      );
+
+      let err = parse_to_serde_value::<KeysOnly>(r#"{"a", "b"}"#, opts).unwrap_err();
+      assert!(
+        matches!(err.kind(), ParseErrorKind::ExpectedColonAfterObjectKey),
+        "got: {err}"
+      );
+      assert_eq!(
+        err.to_string(),
+        "Expected colon after the string or word in object property on line 1 column 5"
+      );
+    }
+
+    let err = parse_to_serde_value::<KeysOnly>(r#"{"a": 1 "b": 2}"#, &strict_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedComma), "got: {err}");
+    assert_eq!(err.to_string(), "Expected comma on line 1 column 8");
+
+    let err = parse_to_serde_value::<KeysOnly>(r#"{"a": 1,}"#, &strict_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::TrailingCommasNotAllowed),
+      "got: {err}"
+    );
+    assert_eq!(err.to_string(), "Trailing commas are not allowed on line 1 column 8");
+
+    // container depth is tracked and unwound on every drain path
+    let mut seq_json = String::from("[");
+    for i in 0..600 {
+      if i > 0 {
+        seq_json += ",";
+      }
+      seq_json += r#"{"a":1,"b":2}"#;
+    }
+    seq_json += "]";
+    let values = parse_to_serde_value::<Vec<FirstEntryValue>>(&seq_json, &default_opts).unwrap();
+    assert_eq!(values.len(), 600);
+
+    let deep_drained = format!(r#"{{"a":1,"b":{}{}}}"#, "[".repeat(512), "]".repeat(512));
+    let err = parse_to_serde_value::<FirstEntryValue>(&deep_drained, &default_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::NestingDepthExceeded), "got: {err}");
+    assert_depth_zero_after_enum_err::<FirstEntryValue>(&deep_drained, &default_opts);
+
+    assert_depth_zero_after_enum_err::<FirstEntryValue>(r#"{"a": 1"#, &default_opts);
+    assert_depth_zero_after_enum_err::<FirstEntryValue>(r#"{"a": 1,}"#, &strict_opts);
+    assert_depth_zero_after_enum_err::<Wrapper>(r#"{"Wrap": {"a": 1}"#, &default_opts);
+    assert_depth_zero_after_enum_err::<ZeroEntryObject>("{,}", &strict_opts);
+    assert_depth_zero_after_enum_err::<KeyOnlyObject>(r#"{"a""#, &default_opts);
   }
 
   #[test]
