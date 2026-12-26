@@ -116,6 +116,7 @@ struct Context<'a> {
   allow_trailing_commas: bool,
   allow_missing_commas: bool,
   allow_loose_object_property_names: bool,
+  nesting_depth: usize,
   maximum_nesting_depth: usize,
 }
 
@@ -161,6 +162,18 @@ impl<'a> Context<'a> {
       .expect("Range was popped from the stack, but the stack was empty.");
     range.end = self.scanner.token_end();
     range
+  }
+
+  pub fn enter_container(&mut self) -> Result<(), ParseError> {
+    if self.nesting_depth >= self.maximum_nesting_depth {
+      return Err(self.create_error(ParseErrorKind::NestingDepthExceeded));
+    }
+    self.nesting_depth += 1;
+    Ok(())
+  }
+
+  pub fn exit_container(&mut self) {
+    self.nesting_depth -= 1;
   }
 
   pub fn create_range_from_last_token(&self) -> Range {
@@ -277,6 +290,7 @@ pub fn parse_to_ast<'a>(
     allow_trailing_commas: parse_options.allow_trailing_commas,
     allow_missing_commas: parse_options.allow_missing_commas,
     allow_loose_object_property_names: parse_options.allow_loose_object_property_names,
+    nesting_depth: 0,
     maximum_nesting_depth: 512,
   };
   context.scan()?;
@@ -287,6 +301,7 @@ pub fn parse_to_ast<'a>(
   }
 
   debug_assert!(context.range_stack.is_empty());
+  debug_assert_eq!(context.nesting_depth, 0);
 
   Ok(ParseResult {
     comments: context.comments,
@@ -295,98 +310,62 @@ pub fn parse_to_ast<'a>(
   })
 }
 
+// keep non-recursive work in helpers so debug stack frames stay small at depth 512
 fn parse_value<'a>(context: &mut Context<'a>) -> Result<Option<Value<'a>>, ParseError> {
-  if context.range_stack.len() > context.maximum_nesting_depth {
-    return Err(context.create_error_for_current_range(ParseErrorKind::NestingDepthExceeded));
-  }
-
   match context.token() {
     None => Ok(None),
-    Some(token) => match token {
-      Token::OpenBrace => Ok(Some(Value::Object(parse_object(context)?))),
-      Token::OpenBracket => Ok(Some(Value::Array(parse_array(context)?))),
-      Token::String(value) => Ok(Some(Value::StringLit(create_string_lit(context, value)))),
-      Token::Boolean(value) => Ok(Some(Value::BooleanLit(create_boolean_lit(context, value)))),
-      Token::Number(value) => Ok(Some(Value::NumberLit(create_number_lit(context, value)))),
-      Token::Null => Ok(Some(Value::NullKeyword(create_null_keyword(context)))),
-      Token::CloseBracket => Err(context.create_error(ParseErrorKind::UnexpectedCloseBracket)),
-      Token::CloseBrace => Err(context.create_error(ParseErrorKind::UnexpectedCloseBrace)),
-      Token::Comma => Err(context.create_error(ParseErrorKind::UnexpectedComma)),
-      Token::Colon => Err(context.create_error(ParseErrorKind::UnexpectedColon)),
-      Token::Word(_) => Err(context.create_error(ParseErrorKind::UnexpectedWord)),
-      Token::CommentLine(_) => unreachable!(),
-      Token::CommentBlock(_) => unreachable!(),
-    },
+    Some(Token::OpenBrace) => parse_object(context),
+    Some(Token::OpenBracket) => parse_array(context),
+    Some(token) => parse_non_container_value(context, token),
   }
 }
 
-fn parse_object<'a>(context: &mut Context<'a>) -> Result<Object<'a>, ParseError> {
+fn parse_object<'a>(context: &mut Context<'a>) -> Result<Option<Value<'a>>, ParseError> {
   debug_assert!(context.token() == Some(Token::OpenBrace));
+  context.enter_container()?;
   let mut properties = Vec::new();
 
   context.start_range();
   context.scan()?;
 
-  loop {
-    match context.token() {
-      Some(Token::CloseBrace) => break,
-      Some(Token::String(prop_name)) => {
-        properties.push(parse_object_property(context, PropName::String(prop_name))?);
-      }
-      None => return Err(context.create_error_for_current_range(ParseErrorKind::UnterminatedObject)),
-      Some(token) => match token.as_loose_property_name() {
-        Some(prop_name) => properties.push(parse_object_property(context, PropName::Word(prop_name))?),
-        None => return Err(context.create_error(ParseErrorKind::UnexpectedTokenInObject)),
-      },
-    }
-
-    // skip the comma
-    let after_value_end = context.last_token_end;
-    match context.scan()? {
-      Some(Token::Comma) => {
-        let comma_range = context.create_range_from_last_token();
-        if let Some(Token::CloseBrace) = context.scan()?
-          && !context.allow_trailing_commas
-        {
-          return Err(context.create_error_for_range(comma_range, ParseErrorKind::TrailingCommasNotAllowed));
-        }
-      }
-      Some(Token::String(_) | Token::Word(_) | Token::Number(_) | Token::Boolean(_) | Token::Null)
-        if !context.allow_missing_commas =>
-      {
-        let range = Range {
-          start: after_value_end,
-          end: after_value_end,
-        };
-        return Err(context.create_error_for_range(range, ParseErrorKind::ExpectedComma));
-      }
-      _ => {}
-    }
+  while let Some(name) = parse_object_property_name_and_colon(context)? {
+    let value = match parse_value(context)? {
+      Some(value) => value,
+      None => return Err(context.create_error(ParseErrorKind::ExpectedObjectValue)),
+    };
+    properties.push(ObjectProp {
+      range: context.end_range(),
+      name,
+      value,
+    });
+    scan_object_comma(context)?;
   }
 
-  Ok(Object {
+  context.exit_container();
+  Ok(Some(Value::Object(Object {
     range: context.end_range(),
     properties,
-  })
+  })))
 }
 
-enum PropName<'a> {
-  String(Cow<'a, str>),
-  Word(&'a str),
-}
-
-fn parse_object_property<'a>(context: &mut Context<'a>, prop_name: PropName<'a>) -> Result<ObjectProp<'a>, ParseError> {
-  context.start_range();
-
-  let name = match prop_name {
-    PropName::String(prop_name) => ObjectPropName::String(create_string_lit(context, prop_name)),
-    PropName::Word(prop_name) => {
-      if context.allow_loose_object_property_names {
-        ObjectPropName::Word(create_word(context, prop_name))
-      } else {
-        return Err(context.create_error(ParseErrorKind::ExpectedStringObjectProperty));
-      }
+fn parse_object_property_name_and_colon<'a>(
+  context: &mut Context<'a>,
+) -> Result<Option<ObjectPropName<'a>>, ParseError> {
+  let name = match context.token() {
+    Some(Token::CloseBrace) => return Ok(None),
+    Some(Token::String(prop_name)) => {
+      context.start_range();
+      ObjectPropName::String(create_string_lit(context, prop_name))
     }
+    None => return Err(context.create_error_for_current_range(ParseErrorKind::UnterminatedObject)),
+    Some(token) => match token.as_loose_property_name() {
+      Some(prop_name) if context.allow_loose_object_property_names => {
+        context.start_range();
+        ObjectPropName::Word(create_word(context, prop_name))
+      }
+      Some(_) => return Err(context.create_error(ParseErrorKind::ExpectedStringObjectProperty)),
+      None => return Err(context.create_error(ParseErrorKind::UnexpectedTokenInObject)),
+    },
   };
 
   match context.scan()? {
@@ -395,20 +374,37 @@ fn parse_object_property<'a>(context: &mut Context<'a>, prop_name: PropName<'a>)
   }
 
   context.scan()?;
-  let value = parse_value(context)?;
-
-  match value {
-    Some(value) => Ok(ObjectProp {
-      range: context.end_range(),
-      name,
-      value,
-    }),
-    None => Err(context.create_error(ParseErrorKind::ExpectedObjectValue)),
-  }
+  Ok(Some(name))
 }
 
-fn parse_array<'a>(context: &mut Context<'a>) -> Result<Array<'a>, ParseError> {
+fn scan_object_comma(context: &mut Context) -> Result<(), ParseError> {
+  let after_value_end = context.last_token_end;
+  match context.scan()? {
+    Some(Token::Comma) => {
+      let comma_range = context.create_range_from_last_token();
+      if let Some(Token::CloseBrace) = context.scan()?
+        && !context.allow_trailing_commas
+      {
+        return Err(context.create_error_for_range(comma_range, ParseErrorKind::TrailingCommasNotAllowed));
+      }
+    }
+    Some(Token::String(_) | Token::Word(_) | Token::Number(_) | Token::Boolean(_) | Token::Null)
+      if !context.allow_missing_commas =>
+    {
+      let range = Range {
+        start: after_value_end,
+        end: after_value_end,
+      };
+      return Err(context.create_error_for_range(range, ParseErrorKind::ExpectedComma));
+    }
+    _ => {}
+  }
+  Ok(())
+}
+
+fn parse_array<'a>(context: &mut Context<'a>) -> Result<Option<Value<'a>>, ParseError> {
   debug_assert!(context.token() == Some(Token::OpenBracket));
+  context.enter_container()?;
   let mut elements = Vec::new();
 
   context.start_range();
@@ -423,33 +419,52 @@ fn parse_array<'a>(context: &mut Context<'a>) -> Result<Array<'a>, ParseError> {
         None => return Err(context.create_error_for_current_range(ParseErrorKind::UnterminatedArray)),
       },
     }
-
-    // skip the comma
-    let after_value_end = context.last_token_end;
-    match context.scan()? {
-      Some(Token::Comma) => {
-        let comma_range = context.create_range_from_last_token();
-        if let Some(Token::CloseBracket) = context.scan()?
-          && !context.allow_trailing_commas
-        {
-          return Err(context.create_error_for_range(comma_range, ParseErrorKind::TrailingCommasNotAllowed));
-        }
-      }
-      Some(token) if !context.allow_missing_commas && token.is_value_start() => {
-        let range = Range {
-          start: after_value_end,
-          end: after_value_end,
-        };
-        return Err(context.create_error_for_range(range, ParseErrorKind::ExpectedComma));
-      }
-      _ => {}
-    }
+    scan_array_comma(context)?;
   }
 
-  Ok(Array {
+  context.exit_container();
+  Ok(Some(Value::Array(Array {
     range: context.end_range(),
     elements,
-  })
+  })))
+}
+
+fn scan_array_comma(context: &mut Context) -> Result<(), ParseError> {
+  let after_value_end = context.last_token_end;
+  match context.scan()? {
+    Some(Token::Comma) => {
+      let comma_range = context.create_range_from_last_token();
+      if let Some(Token::CloseBracket) = context.scan()?
+        && !context.allow_trailing_commas
+      {
+        return Err(context.create_error_for_range(comma_range, ParseErrorKind::TrailingCommasNotAllowed));
+      }
+    }
+    Some(token) if !context.allow_missing_commas && token.is_value_start() => {
+      let range = Range {
+        start: after_value_end,
+        end: after_value_end,
+      };
+      return Err(context.create_error_for_range(range, ParseErrorKind::ExpectedComma));
+    }
+    _ => {}
+  }
+  Ok(())
+}
+
+fn parse_non_container_value<'a>(context: &Context<'a>, token: Token<'a>) -> Result<Option<Value<'a>>, ParseError> {
+  match token {
+    Token::String(value) => Ok(Some(Value::StringLit(create_string_lit(context, value)))),
+    Token::Boolean(value) => Ok(Some(Value::BooleanLit(create_boolean_lit(context, value)))),
+    Token::Number(value) => Ok(Some(Value::NumberLit(create_number_lit(context, value)))),
+    Token::Null => Ok(Some(Value::NullKeyword(create_null_keyword(context)))),
+    Token::CloseBracket => Err(context.create_error(ParseErrorKind::UnexpectedCloseBracket)),
+    Token::CloseBrace => Err(context.create_error(ParseErrorKind::UnexpectedCloseBrace)),
+    Token::Comma => Err(context.create_error(ParseErrorKind::UnexpectedComma)),
+    Token::Colon => Err(context.create_error(ParseErrorKind::UnexpectedColon)),
+    Token::Word(_) => Err(context.create_error(ParseErrorKind::UnexpectedWord)),
+    Token::OpenBrace | Token::OpenBracket | Token::CommentLine(_) | Token::CommentBlock(_) => unreachable!(),
+  }
 }
 
 // factory functions
@@ -970,7 +985,89 @@ mod tests {
 
     match result {
       Ok(_) => panic!("Expected error, but did not find one."),
-      Err(err) => assert_eq!(err.to_string(), "Maximum nesting depth exceeded on line 1 column 1282"),
+      Err(err) => assert_eq!(err.to_string(), "Maximum nesting depth exceeded on line 1 column 2561"),
+    }
+  }
+
+  #[test]
+  fn it_should_enforce_nesting_depth_boundary_for_arrays_and_objects() {
+    let valid_cases = [
+      format!("{}{}", "[".repeat(512), "]".repeat(512)),
+      format!("{}1{}", "[".repeat(512), "]".repeat(512)),
+      format!("{}{{}}{}", "{\"q\":".repeat(511), "}".repeat(511)),
+      format!("{}1{}", "{\"q\":".repeat(512), "}".repeat(512)),
+      format!("{}1{}", "{\"q\":[".repeat(256), "]}".repeat(256)),
+      format!(
+        "[{}{},{}{}]",
+        "[".repeat(511),
+        "]".repeat(511),
+        "[".repeat(511),
+        "]".repeat(511)
+      ),
+    ];
+
+    for json in &valid_cases {
+      assert!(parse_to_ast(json, &Default::default(), &ParseOptions::default()).is_ok());
+      assert!(crate::parse_to_value(json, &ParseOptions::default()).is_ok());
+      #[cfg(feature = "serde")]
+      assert!(crate::parse_to_serde_value::<serde_json::Value>(json, &ParseOptions::default()).is_ok());
+    }
+
+    let error_cases = [
+      (
+        format!("{}{}", "[".repeat(513), "]".repeat(513)),
+        Range::new(512, 513),
+        "Maximum nesting depth exceeded on line 1 column 513",
+      ),
+      (
+        format!("{}1{}", "[".repeat(513), "]".repeat(513)),
+        Range::new(512, 513),
+        "Maximum nesting depth exceeded on line 1 column 513",
+      ),
+      (
+        format!("{}{{}}{}", "{\"q\":".repeat(512), "}".repeat(512)),
+        Range::new(2560, 2561),
+        "Maximum nesting depth exceeded on line 1 column 2561",
+      ),
+      (
+        format!("{}1{}", "{\"q\":".repeat(513), "}".repeat(513)),
+        Range::new(2560, 2561),
+        "Maximum nesting depth exceeded on line 1 column 2561",
+      ),
+      (
+        format!("{}{{}}{}", "{\"q\":[".repeat(256), "]}".repeat(256)),
+        Range::new(1536, 1537),
+        "Maximum nesting depth exceeded on line 1 column 1537",
+      ),
+      (
+        format!("{}[]{}", "{\"q\":[".repeat(256), "]}".repeat(256)),
+        Range::new(1536, 1537),
+        "Maximum nesting depth exceeded on line 1 column 1537",
+      ),
+    ];
+
+    for (json, expected_range, expected_msg) in &error_cases {
+      let ast_err = parse_to_ast(json, &Default::default(), &ParseOptions::default())
+        .err()
+        .unwrap();
+      assert!(matches!(ast_err.kind(), ParseErrorKind::NestingDepthExceeded));
+      assert_eq!(ast_err.range(), *expected_range);
+      assert_eq!(ast_err.to_string(), *expected_msg);
+
+      let value_err = crate::parse_to_value(json, &ParseOptions::default()).err().unwrap();
+      assert!(matches!(value_err.kind(), ParseErrorKind::NestingDepthExceeded));
+      assert_eq!(value_err.range(), *expected_range);
+      assert_eq!(value_err.to_string(), *expected_msg);
+
+      #[cfg(feature = "serde")]
+      {
+        let serde_err = crate::parse_to_serde_value::<serde_json::Value>(json, &ParseOptions::default())
+          .err()
+          .unwrap();
+        assert!(matches!(serde_err.kind(), ParseErrorKind::NestingDepthExceeded));
+        assert_eq!(serde_err.range(), *expected_range);
+        assert_eq!(serde_err.to_string(), *expected_msg);
+      }
     }
   }
 

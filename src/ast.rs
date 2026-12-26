@@ -359,7 +359,7 @@ impl<'a> ObjectPropName<'a> {
   }
 
   /// Gets the object property name as a string reference.
-  pub fn as_str(&'a self) -> &'a str {
+  pub fn as_str(&self) -> &str {
     match self {
       ObjectPropName::String(lit) => lit.value.as_ref(),
       ObjectPropName::Word(lit) => lit.value,
@@ -763,5 +763,34 @@ mod test {
         "yyyk": 6
       })
     );
+  }
+
+  #[test]
+  fn it_should_borrow_object_prop_name_as_str_with_shorter_lifetime() {
+    fn collect_names<'a, 'b>(names: &'b [ObjectPropName<'a>]) -> Vec<&'b str> {
+      names.iter().map(ObjectPropName::as_str).collect()
+    }
+
+    let ast = parse_to_ast(
+      r#"{ "ab": 1, "c\nd": 2, word: 3 }"#,
+      &Default::default(),
+      &ParseOptions::default(),
+    )
+    .unwrap();
+    let names: Vec<ObjectPropName<'static>> = ast
+      .value
+      .unwrap()
+      .as_object()
+      .unwrap()
+      .properties
+      .iter()
+      .map(|p| p.name.clone())
+      .collect();
+
+    assert_eq!(
+      names.iter().map(ObjectPropName::as_str).collect::<Vec<&str>>(),
+      vec!["ab", "c\nd", "word"]
+    );
+    assert_eq!(collect_names(&names), vec!["ab", "c\nd", "word"]);
   }
 }
