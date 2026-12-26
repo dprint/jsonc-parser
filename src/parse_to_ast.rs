@@ -322,31 +322,23 @@ fn parse_value<'a>(context: &mut Context<'a>) -> Result<Option<Value<'a>>, Parse
 }
 
 fn parse_object<'a>(context: &mut Context<'a>) -> Result<Option<Value<'a>>, ParseError> {
-  debug_assert!(context.token() == Some(Token::OpenBrace));
-  context.enter_container()?;
+  start_object(context)?;
   let mut properties = Vec::new();
 
-  context.start_range();
-  context.scan()?;
-
   while let Some(name) = parse_object_property_name_and_colon(context)? {
-    let value = match parse_value(context)? {
-      Some(value) => value,
-      None => return Err(context.create_error(ParseErrorKind::ExpectedObjectValue)),
-    };
-    properties.push(ObjectProp {
-      range: context.end_range(),
-      name,
-      value,
-    });
-    scan_object_comma(context)?;
+    let value = parse_value(context)?;
+    finish_object_property(context, &mut properties, name, value)?;
   }
 
-  context.exit_container();
-  Ok(Some(Value::Object(Object {
-    range: context.end_range(),
-    properties,
-  })))
+  Ok(finish_object(context, properties))
+}
+
+fn start_object(context: &mut Context) -> Result<(), ParseError> {
+  debug_assert!(context.token() == Some(Token::OpenBrace));
+  context.enter_container()?;
+  context.start_range();
+  context.scan()?;
+  Ok(())
 }
 
 fn parse_object_property_name_and_colon<'a>(
@@ -378,6 +370,24 @@ fn parse_object_property_name_and_colon<'a>(
   Ok(Some(name))
 }
 
+fn finish_object_property<'a>(
+  context: &mut Context<'a>,
+  properties: &mut Vec<ObjectProp<'a>>,
+  name: ObjectPropName<'a>,
+  value: Option<Value<'a>>,
+) -> Result<(), ParseError> {
+  let value = match value {
+    Some(value) => value,
+    None => return Err(context.create_error(ParseErrorKind::ExpectedObjectValue)),
+  };
+  properties.push(ObjectProp {
+    range: context.end_range(),
+    name,
+    value,
+  });
+  scan_object_comma(context)
+}
+
 fn scan_object_comma(context: &mut Context) -> Result<(), ParseError> {
   let after_value_end = context.last_token_end;
   match context.scan()? {
@@ -403,31 +413,52 @@ fn scan_object_comma(context: &mut Context) -> Result<(), ParseError> {
   Ok(())
 }
 
+fn finish_object<'a>(context: &mut Context<'a>, properties: Vec<ObjectProp<'a>>) -> Option<Value<'a>> {
+  context.exit_container();
+  Some(Value::Object(Object {
+    range: context.end_range(),
+    properties,
+  }))
+}
+
 fn parse_array<'a>(context: &mut Context<'a>) -> Result<Option<Value<'a>>, ParseError> {
-  debug_assert!(context.token() == Some(Token::OpenBracket));
-  context.enter_container()?;
+  start_array(context)?;
   let mut elements = Vec::new();
 
-  context.start_range();
-  context.scan()?;
-
-  loop {
-    match context.token() {
-      Some(Token::CloseBracket) => break,
-      None => return Err(context.create_error_for_current_range(ParseErrorKind::UnterminatedArray)),
-      _ => match parse_value(context)? {
-        Some(value) => elements.push(value),
-        None => return Err(context.create_error_for_current_range(ParseErrorKind::UnterminatedArray)),
-      },
-    }
-    scan_array_comma(context)?;
+  while !is_array_end(context)? {
+    let value = parse_value(context)?;
+    finish_array_element(context, &mut elements, value)?;
   }
 
-  context.exit_container();
-  Ok(Some(Value::Array(Array {
-    range: context.end_range(),
-    elements,
-  })))
+  Ok(finish_array(context, elements))
+}
+
+fn start_array(context: &mut Context) -> Result<(), ParseError> {
+  debug_assert!(context.token() == Some(Token::OpenBracket));
+  context.enter_container()?;
+  context.start_range();
+  context.scan()?;
+  Ok(())
+}
+
+fn is_array_end(context: &mut Context) -> Result<bool, ParseError> {
+  match context.token() {
+    Some(Token::CloseBracket) => Ok(true),
+    None => Err(context.create_error_for_current_range(ParseErrorKind::UnterminatedArray)),
+    Some(_) => Ok(false),
+  }
+}
+
+fn finish_array_element<'a>(
+  context: &mut Context<'a>,
+  elements: &mut Vec<Value<'a>>,
+  value: Option<Value<'a>>,
+) -> Result<(), ParseError> {
+  match value {
+    Some(value) => elements.push(value),
+    None => return Err(context.create_error_for_current_range(ParseErrorKind::UnterminatedArray)),
+  }
+  scan_array_comma(context)
 }
 
 fn scan_array_comma(context: &mut Context) -> Result<(), ParseError> {
@@ -451,6 +482,14 @@ fn scan_array_comma(context: &mut Context) -> Result<(), ParseError> {
     _ => {}
   }
   Ok(())
+}
+
+fn finish_array<'a>(context: &mut Context<'a>, elements: Vec<Value<'a>>) -> Option<Value<'a>> {
+  context.exit_container();
+  Some(Value::Array(Array {
+    range: context.end_range(),
+    elements,
+  }))
 }
 
 fn parse_non_container_value<'a>(context: &Context<'a>, token: Token<'a>) -> Result<Option<Value<'a>>, ParseError> {
