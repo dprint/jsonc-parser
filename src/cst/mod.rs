@@ -3389,7 +3389,16 @@ fn indent_text(node: &CstNode) -> Option<String> {
       },
     }
   }
-  last_whitespace
+  // a leading BOM at the start of the file is not indentation
+  let text = last_whitespace?;
+  let trimmed = text.trim_start_matches('\u{FEFF}');
+  if trimmed.is_empty() {
+    None
+  } else if trimmed.len() == text.len() {
+    Some(text)
+  } else {
+    Some(trimmed.to_string())
+  }
 }
 
 fn uses_trailing_commas(node: CstNode) -> bool {
@@ -5567,5 +5576,37 @@ value3: true
         .sort_properties()
         .by_key(|prop| prop.decoded_name());
     });
+  }
+
+  #[test]
+  fn byte_order_mark_round_trip_and_edits() {
+    // round-trip with leading and internal BOM
+    let text = "\u{FEFF}{\n  \"a\":\u{FEFF}1\n}";
+    let root = build_cst(text);
+    assert_eq!(root.to_string(), text);
+    assert_eq!(root.object_value().unwrap().indent_text(), None);
+    #[cfg(feature = "serde_json")]
+    assert_eq!(root.to_serde_value().unwrap(), serde_json::json!({ "a": 1 }));
+
+    // appending preserves the leading BOM and existing indentation
+    root.object_value().unwrap().append("b", json!(2));
+    assert_eq!(root.to_string(), "\u{FEFF}{\n  \"a\":\u{FEFF}1,\n  \"b\": 2\n}");
+
+    // a BOM-only document preserves the BOM when setting a root value
+    let bom_only = build_cst("\u{FEFF}");
+    assert!(bom_only.value().is_none());
+    assert_eq!(bom_only.to_string(), "\u{FEFF}");
+    bom_only.set_value(json!({ "a": 1 }));
+    assert_eq!(bom_only.to_string(), "\u{FEFF}{\n  \"a\": 1\n}\n");
+
+    // an indented root after a leading BOM does not include the BOM in indent_text
+    let indented = build_cst("\u{FEFF}  {\n    \"a\": 1\n  }");
+    let root_obj = indented.object_value().unwrap();
+    assert_eq!(root_obj.indent_text().as_deref(), Some("  "));
+    root_obj.get("a").unwrap().set_value(json!({ "nested": true }));
+    assert_eq!(
+      indented.to_string(),
+      "\u{FEFF}  {\n    \"a\": {\n      \"nested\": true\n    }\n  }"
+    );
   }
 }

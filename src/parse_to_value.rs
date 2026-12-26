@@ -663,4 +663,29 @@ mod tests {
     let result = parse_to_value(&json, &ParseOptions::default());
     assert!(result.is_ok());
   }
+
+  #[test]
+  fn it_should_parse_with_byte_order_mark() {
+    let value = parse_to_value("\u{FEFF}{\"a\": 1}", &strict_options())
+      .unwrap()
+      .unwrap();
+    let obj = match &value {
+      JsonValue::Object(o) => o,
+      _ => panic!("Expected object"),
+    };
+    assert_eq!(obj.get_number("a").unwrap(), "1");
+
+    let value = parse_to_value("[1,\u{FEFF}2]", &Default::default()).unwrap().unwrap();
+    assert_eq!(
+      value,
+      JsonValue::Array(vec![JsonValue::Number("1"), JsonValue::Number("2")].into())
+    );
+
+    assert_eq!(parse_to_value("\u{FEFF}", &Default::default()).unwrap(), None);
+
+    let value = parse_to_value("\u{FEFF}\"\u{FEFF}\"", &Default::default())
+      .unwrap()
+      .unwrap();
+    assert_eq!(value, JsonValue::String(Cow::Borrowed("\u{FEFF}")));
+  }
 }
