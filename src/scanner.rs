@@ -1175,9 +1175,17 @@ mod tests {
     }
 
     assert_has_tokens(
-      "\"\\0\", \"a\\\nb\", \"a\\\rb\", \"a\\\r\nb\"",
+      "\"\\0\", \"\\v\\x00\\x1f\\a\\'\\\"\", \"\\ \\\u{007F}\", \"a\\\nb\", \"a\\\rb\", \"a\\\r\nb\", \"a\\\u{2028}b\", \"a\\\u{2029}b\"",
       vec![
         Token::String(Cow::Borrowed("\0")),
+        Token::Comma,
+        Token::String(Cow::Borrowed("\u{0B}\0\x1fa'\"")),
+        Token::Comma,
+        Token::String(Cow::Borrowed(" \u{007F}")),
+        Token::Comma,
+        Token::String(Cow::Borrowed("ab")),
+        Token::Comma,
+        Token::String(Cow::Borrowed("ab")),
         Token::Comma,
         Token::String(Cow::Borrowed("ab")),
         Token::Comma,
@@ -1186,6 +1194,95 @@ mod tests {
         Token::String(Cow::Borrowed("ab")),
       ],
     );
+  }
+
+  #[test]
+  fn it_errors_on_backslash_escaped_control_characters_in_strings() {
+    let mut checked = 0;
+    for byte in 0x00u8..=0x1Fu8 {
+      if matches!(byte, b'\n' | b'\r') {
+        continue;
+      }
+      checked += 1;
+      let ctrl = byte as char;
+      for (input, expected_range, expected_col) in [
+        (format!("\"\\{ctrl}\""), Range::new(2, 3), 3),
+        (format!("'\\{ctrl}'"), Range::new(2, 3), 3),
+        (format!("\"a\\{ctrl}b\""), Range::new(3, 4), 4),
+        (format!("'a\\{ctrl}b'"), Range::new(3, 4), 4),
+        (format!("\"ñ\\{ctrl}b\""), Range::new(4, 5), 4),
+        (format!("'ñ\\{ctrl}b'"), Range::new(4, 5), 4),
+      ] {
+        let mut scanner = Scanner::new(&input, &Default::default());
+        let err = scanner.scan().unwrap_err();
+        assert!(
+          matches!(
+            err.kind(),
+            ParseErrorKind::String(ParseStringErrorKind::UnexpectedControlCharacter)
+          ),
+          "byte=0x{byte:02x}, input={input:?}, err={err:?}",
+        );
+        assert_eq!(err.range(), expected_range, "byte=0x{byte:02x}, input={input:?}");
+        assert_eq!(err.line_display(), 1, "byte=0x{byte:02x}, input={input:?}");
+        assert_eq!(err.column_display(), expected_col, "byte=0x{byte:02x}, input={input:?}");
+      }
+    }
+    assert_eq!(checked, 30);
+
+    for (input, expected_range, expected_msg) in [
+      (
+        "\"\\\x00",
+        Range::new(2, 3),
+        "Unexpected control character in string literal on line 1 column 3",
+      ),
+      (
+        "'\\\t",
+        Range::new(2, 3),
+        "Unexpected control character in string literal on line 1 column 3",
+      ),
+      (
+        "\"\\\\\\\x00\"",
+        Range::new(4, 5),
+        "Unexpected control character in string literal on line 1 column 5",
+      ),
+      (
+        "\"a\\\n\\\tb\"",
+        Range::new(5, 6),
+        "Unexpected control character in string literal on line 2 column 2",
+      ),
+      (
+        "\"a\\\r\n\\\x00b\"",
+        Range::new(6, 7),
+        "Unexpected control character in string literal on line 2 column 2",
+      ),
+      (
+        "\"a\\\r\\\x1fb\"",
+        Range::new(5, 6),
+        "Unexpected control character in string literal on line 2 column 2",
+      ),
+      (
+        "'a\\\u{2028}\\\tb'",
+        Range::new(7, 8),
+        "Unexpected control character in string literal on line 1 column 6",
+      ),
+      (
+        "'a\\\u{2029}\\\x07b'",
+        Range::new(7, 8),
+        "Unexpected control character in string literal on line 1 column 6",
+      ),
+    ] {
+      let mut scanner = Scanner::new(input, &Default::default());
+      let err = scanner.scan().unwrap_err();
+      assert!(
+        matches!(
+          err.kind(),
+          ParseErrorKind::String(ParseStringErrorKind::UnexpectedControlCharacter)
+        ),
+        "input={input:?}, err={err:?}",
+      );
+      assert_eq!(err.range(), expected_range, "input={input:?}");
+      assert_eq!(err.to_string(), expected_msg, "input={input:?}");
+    }
   }
 
   #[test]
