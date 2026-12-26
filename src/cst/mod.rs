@@ -38,10 +38,11 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::fmt::Debug;
 use std::fmt::Display;
+use std::fmt::Write;
 use std::ops::Range;
 use std::rc::Rc;
-use std::rc::Weak;
 
 use super::common::Ranged;
 use crate::ParseOptions;
@@ -61,13 +62,13 @@ macro_rules! add_root_node_method {
     /// Returns `None` if this node has become disconnected from
     /// the tree by being removed.
     pub fn root_node(&self) -> Option<CstRootNode> {
-      self
-        .ancestors()
-        .filter_map(|parent| match parent {
-          CstContainerNode::Root(node) => Some(node),
-          _ => None,
-        })
-        .next()
+      let arena_ref = self.arena();
+      let arena = arena_ref.borrow();
+      if arena.is_connected_to_root(self.id()) {
+        Some(CstRootNode(Rc::clone(arena_ref)))
+      } else {
+        None
+      }
     }
   };
 }
@@ -79,7 +80,10 @@ macro_rules! add_parent_info_methods {
     /// Returns `None` if this node has become disconnected from
     /// the tree by being removed.
     pub fn parent(&self) -> Option<CstContainerNode> {
-      self.parent_info().map(|p| p.parent.as_container_node())
+      let arena_ref = self.arena();
+      let arena = arena_ref.borrow();
+      let parent_info = arena.nodes[self.id().0].parent?;
+      Some(arena.container_node(arena_ref, parent_info.parent))
     }
 
     /// An iterator of ancestors of this node.
@@ -90,19 +94,22 @@ macro_rules! add_parent_info_methods {
     /// Current child index of the node within the children of the
     /// parent node.
     pub fn child_index(&self) -> usize {
-      self.parent_info().map(|p| p.child_index).unwrap_or(0)
+      self.arena().borrow().nodes[self.id().0]
+        .parent
+        .map(|p| p.child_index)
+        .unwrap_or(0)
     }
 
     /// Node that comes before this one that shares the same parent.
     pub fn previous_sibling(&self) -> Option<CstNode> {
-      let parent_info = self.parent_info()?;
+      let arena_ref = self.arena();
+      let arena = arena_ref.borrow();
+      let parent_info = arena.nodes[self.id().0].parent?;
       if parent_info.child_index == 0 {
         return None;
       }
-      parent_info
-        .parent
-        .as_container_node()
-        .child_at_index(parent_info.child_index - 1)
+      let prev_id = *arena.children(parent_info.parent).get(parent_info.child_index - 1)?;
+      Some(arena.node(arena_ref, prev_id))
     }
 
     /// Siblings coming before this node. This does not
@@ -113,11 +120,11 @@ macro_rules! add_parent_info_methods {
 
     /// Node that comes after this one that shares the same parent.
     pub fn next_sibling(&self) -> Option<CstNode> {
-      let parent_info = self.parent_info()?;
-      parent_info
-        .parent
-        .as_container_node()
-        .child_at_index(parent_info.child_index + 1)
+      let arena_ref = self.arena();
+      let arena = arena_ref.borrow();
+      let parent_info = arena.nodes[self.id().0].parent?;
+      let next_id = *arena.children(parent_info.parent).get(parent_info.child_index + 1)?;
+      Some(arena.node(arena_ref, next_id))
     }
 
     /// Siblings coming after this node. This does not
@@ -182,16 +189,28 @@ fn find_trailing_comma(node: &CstNode) -> Option<CstToken> {
   None
 }
 
-macro_rules! add_parent_methods {
-  () => {
-    add_parent_info_methods!();
+macro_rules! impl_node_handle_traits {
+  ($node_name:ident) => {
+    impl $node_name {
+      fn arena(&self) -> &ArenaRef {
+        &self.0.arena
+      }
 
-    fn parent_info(&self) -> Option<ParentInfo> {
-      self.0.borrow().parent.clone()
+      fn id(&self) -> NodeId {
+        self.0.id
+      }
     }
 
-    fn set_parent(&self, parent: Option<ParentInfo>) {
-      self.0.borrow_mut().parent = parent;
+    impl Debug for $node_name {
+      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_handle_debug(&self.0.arena, self.0.id, stringify!($node_name), f)
+      }
+    }
+
+    impl Display for $node_name {
+      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.arena.borrow().fmt_node(self.0.id, f)
+      }
     }
   };
 }
@@ -217,45 +236,40 @@ macro_rules! impl_container_methods {
     impl_from_leaf_or_container!($node_name, $variant, CstContainerNode, Container);
 
     impl $node_name {
-      add_parent_methods!();
+      add_parent_info_methods!();
 
       /// Children of the current node.
       pub fn children(&self) -> Vec<CstNode> {
-        self.0.borrow().value.clone()
+        let arena_ref = self.arena();
+        let arena = arena_ref.borrow();
+        arena
+          .children(self.id())
+          .iter()
+          .map(|&id| arena.node(arena_ref, id))
+          .collect()
       }
 
       /// Children of the current node excluding comments, whitespace, newlines, and tokens.
       pub fn children_exclude_trivia_and_tokens(&self) -> Vec<CstNode> {
-        self
-          .0
-          .borrow()
-          .value
+        let arena_ref = self.arena();
+        let arena = arena_ref.borrow();
+        arena
+          .children(self.id())
           .iter()
-          .filter(|n| !n.is_trivia() && !n.is_token())
-          .cloned()
+          .copied()
+          .filter(|&id| !arena.is_trivia(id) && !arena.is_token(id))
+          .map(|id| arena.node(arena_ref, id))
           .collect()
       }
 
       /// Gets the child at the specified index.
       pub fn child_at_index(&self, index: usize) -> Option<CstNode> {
-        self.0.borrow().value.get(index).cloned()
-      }
-
-      fn remove_child_set_no_parent(&self, index: usize) {
-        let mut inner = self.0.borrow_mut();
-        if index < inner.value.len() {
-          let container = self.clone().into();
-          let child = inner.value.remove(index);
-          child.set_parent(None);
-
-          // update the index of the remaining children
-          for index in index..inner.value.len() {
-            inner.value[index].set_parent(Some(ParentInfo {
-              parent: WeakParent::from_container(&container),
-              child_index: index,
-            }));
-          }
-        }
+        let arena_ref = self.arena();
+        let arena = arena_ref.borrow();
+        arena
+          .children(self.id())
+          .get(index)
+          .map(|&id| arena.node(arena_ref, id))
       }
     }
   };
@@ -264,94 +278,13 @@ macro_rules! impl_container_methods {
 macro_rules! impl_leaf_methods {
   ($node_name:ident, $variant:ident) => {
     impl_from_leaf_or_container!($node_name, $variant, CstLeafNode, Leaf);
+    impl_node_handle_traits!($node_name);
 
     impl $node_name {
-      add_parent_methods!();
+      add_parent_info_methods!();
       add_root_node_method!();
     }
   };
-}
-
-#[derive(Debug, Clone)]
-enum WeakParent {
-  Root(Weak<CstRootNodeInner>),
-  Object(Weak<CstObjectInner>),
-  ObjectProp(Weak<CstObjectPropInner>),
-  Array(Weak<CstArrayInner>),
-}
-
-impl WeakParent {
-  pub fn from_container(container: &CstContainerNode) -> Self {
-    match container {
-      CstContainerNode::Root(node) => WeakParent::Root(Rc::downgrade(&node.0)),
-      CstContainerNode::Object(node) => WeakParent::Object(Rc::downgrade(&node.0)),
-      CstContainerNode::ObjectProp(node) => WeakParent::ObjectProp(Rc::downgrade(&node.0)),
-      CstContainerNode::Array(node) => WeakParent::Array(Rc::downgrade(&node.0)),
-    }
-  }
-
-  pub fn as_container_node(&self) -> CstContainerNode {
-    // It's much better to panic here to let the developer know an ancestor has been
-    // lost due to being dropped because if we did something like returning None then
-    // it might create strange bugs that are hard to track down.
-    const PANIC_MSG: &str = "Programming error. Ensure you keep around the RootNode for the duration of using the CST.";
-    match self {
-      WeakParent::Root(weak) => CstRootNode(weak.upgrade().expect(PANIC_MSG)).into(),
-      WeakParent::Object(weak) => CstObject(weak.upgrade().expect(PANIC_MSG)).into(),
-      WeakParent::ObjectProp(weak) => CstObjectProp(weak.upgrade().expect(PANIC_MSG)).into(),
-      WeakParent::Array(weak) => CstArray(weak.upgrade().expect(PANIC_MSG)).into(),
-    }
-  }
-}
-
-#[derive(Clone, Debug)]
-struct ParentInfo {
-  pub parent: WeakParent,
-  pub child_index: usize,
-}
-
-#[derive(Debug)]
-struct CstValueInner<T> {
-  parent: Option<ParentInfo>,
-  value: T,
-}
-
-impl<T> CstValueInner<T> {
-  fn new(value: T) -> Rc<RefCell<Self>> {
-    Rc::new(RefCell::new(CstValueInner { parent: None, value }))
-  }
-}
-
-#[derive(Debug)]
-struct CstChildrenInner {
-  parent: Option<ParentInfo>,
-  value: Vec<CstNode>,
-}
-
-impl CstChildrenInner {
-  fn new() -> Rc<RefCell<Self>> {
-    Rc::new(RefCell::new(Self {
-      parent: None,
-      value: Vec::new(),
-    }))
-  }
-}
-
-impl Drop for CstChildrenInner {
-  fn drop(&mut self) {
-    if self.value.is_empty() {
-      return;
-    }
-    // drain iteratively so dropping a deeply nested CST does not overflow the stack
-    let mut stack = std::mem::take(&mut self.value);
-    while let Some(node) = stack.pop() {
-      if let CstNode::Container(container) = node
-        && let Ok(cell) = Rc::try_unwrap(container.into_inner())
-      {
-        stack.append(&mut cell.into_inner().value);
-      }
-    }
-  }
 }
 
 /// All the different kinds of nodes that can appear in the CST.
@@ -517,9 +450,16 @@ impl CstNode {
   ///
   /// Returns `None` when the parent is not an array.
   pub fn element_index(&self) -> Option<usize> {
-    let child_index = self.child_index();
-    let array = self.parent()?.as_array()?;
-    array.elements().iter().position(|p| p.child_index() == child_index)
+    let arena = self.arena().borrow();
+    let parent_info = arena.nodes[self.id().0].parent?;
+    if !matches!(arena.nodes[parent_info.parent.0].data, NodeData::Array(_)) {
+      return None;
+    }
+    arena
+      .children(parent_info.parent)
+      .iter()
+      .filter(|&&child_id| arena.is_element(child_id))
+      .position(|&child_id| child_id == self.id())
   }
 
   /// Node if it's the root node.
@@ -637,29 +577,27 @@ impl CstNode {
     }
   }
 
-  fn parent_info(&self) -> Option<ParentInfo> {
+  fn arena(&self) -> &ArenaRef {
     match self {
-      CstNode::Container(node) => node.parent_info(),
-      CstNode::Leaf(node) => node.parent_info(),
+      CstNode::Container(node) => node.arena(),
+      CstNode::Leaf(node) => node.arena(),
     }
   }
 
-  fn set_parent(&self, parent: Option<ParentInfo>) {
+  fn id(&self) -> NodeId {
     match self {
-      CstNode::Container(node) => node.set_parent(parent),
-      CstNode::Leaf(node) => node.set_parent(parent),
+      CstNode::Container(node) => node.id(),
+      CstNode::Leaf(node) => node.id(),
     }
   }
 
   /// Removes the node from the tree without making adjustments to any siblings.
   fn remove_raw(self) {
-    let Some(parent_info) = self.parent_info() else {
+    let mut arena = self.arena().borrow_mut();
+    let Some(parent_info) = arena.nodes[self.id().0].parent else {
       return; // already removed
     };
-    parent_info
-      .parent
-      .as_container_node()
-      .remove_child_set_no_parent(parent_info.child_index);
+    arena.remove_child_set_no_parent(parent_info.parent, parent_info.child_index);
   }
 
   /// Converts a CST node to a `serde_json::Value`.
@@ -687,16 +625,13 @@ impl CstNode {
   /// ```
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    cst_node_to_serde_value(self.clone())
+    self.arena().borrow().to_serde_value(self.id())
   }
 }
 
 impl Display for CstNode {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match self {
-      CstNode::Container(node) => fmt_container_inner(node.inner(), f),
-      CstNode::Leaf(node) => node.fmt(f),
-    }
+    self.arena().borrow().fmt_node(self.id(), f)
   }
 }
 
@@ -814,12 +749,7 @@ impl CstContainerNode {
   }
 
   fn remove_child_set_no_parent(&self, index: usize) {
-    match self {
-      CstContainerNode::Root(n) => n.remove_child_set_no_parent(index),
-      CstContainerNode::Object(n) => n.remove_child_set_no_parent(index),
-      CstContainerNode::ObjectProp(n) => n.remove_child_set_no_parent(index),
-      CstContainerNode::Array(n) => n.remove_child_set_no_parent(index),
-    }
+    self.arena().borrow_mut().remove_child_set_no_parent(self.id(), index);
   }
 
   /// Removes the node from the JSON.
@@ -832,39 +762,21 @@ impl CstContainerNode {
     }
   }
 
-  fn parent_info(&self) -> Option<ParentInfo> {
+  fn arena(&self) -> &ArenaRef {
     match self {
-      CstContainerNode::Root(node) => node.parent_info(),
-      CstContainerNode::Object(node) => node.parent_info(),
-      CstContainerNode::ObjectProp(node) => node.parent_info(),
-      CstContainerNode::Array(node) => node.parent_info(),
+      CstContainerNode::Root(node) => node.arena(),
+      CstContainerNode::Object(node) => node.arena(),
+      CstContainerNode::ObjectProp(node) => node.arena(),
+      CstContainerNode::Array(node) => node.arena(),
     }
   }
 
-  fn set_parent(&self, parent: Option<ParentInfo>) {
+  fn id(&self) -> NodeId {
     match self {
-      CstContainerNode::Root(node) => node.set_parent(parent),
-      CstContainerNode::Object(node) => node.set_parent(parent),
-      CstContainerNode::ObjectProp(node) => node.set_parent(parent),
-      CstContainerNode::Array(node) => node.set_parent(parent),
-    }
-  }
-
-  fn inner(&self) -> &Rc<RefCell<CstChildrenInner>> {
-    match self {
-      CstContainerNode::Root(node) => &node.0,
-      CstContainerNode::Object(node) => &node.0,
-      CstContainerNode::ObjectProp(node) => &node.0,
-      CstContainerNode::Array(node) => &node.0,
-    }
-  }
-
-  fn into_inner(self) -> Rc<RefCell<CstChildrenInner>> {
-    match self {
-      CstContainerNode::Root(node) => node.0,
-      CstContainerNode::Object(node) => node.0,
-      CstContainerNode::ObjectProp(node) => node.0,
-      CstContainerNode::Array(node) => node.0,
+      CstContainerNode::Root(node) => node.id(),
+      CstContainerNode::Object(node) => node.id(),
+      CstContainerNode::ObjectProp(node) => node.id(),
+      CstContainerNode::Array(node) => node.id(),
     }
   }
 
@@ -873,33 +785,20 @@ impl CstContainerNode {
   }
 
   fn raw_insert_child(&self, index: Option<&mut usize>, child: CstNode) {
-    self.raw_insert_children(index, vec![child]);
-  }
-
-  fn raw_append_children(&self, children: Vec<CstNode>) {
-    self.raw_insert_children(None, children);
+    debug_assert!(Rc::ptr_eq(self.arena(), child.arena()));
+    self.arena().borrow_mut().insert_child(self.id(), index, child.id());
   }
 
   /// Replaces every child of this container, reparenting the new children.
   fn raw_set_children(&self, children: Vec<CstNode>) {
-    let weak_parent = WeakParent::from_container(self);
-    let mut container = match self {
-      CstContainerNode::Root(node) => node.0.borrow_mut(),
-      CstContainerNode::Object(node) => node.0.borrow_mut(),
-      CstContainerNode::ObjectProp(node) => node.0.borrow_mut(),
-      CstContainerNode::Array(node) => node.0.borrow_mut(),
-    };
-    // a child that isn't in the new list has left the tree, so it loses its parent
-    for child in &container.value {
-      child.set_parent(None);
-    }
-    container.value = children;
-    for (i, child) in container.value.iter().enumerate() {
-      child.set_parent(Some(ParentInfo {
-        parent: weak_parent.clone(),
-        child_index: i,
-      }));
-    }
+    let child_ids = children
+      .into_iter()
+      .map(|child| {
+        debug_assert!(Rc::ptr_eq(self.arena(), child.arena()));
+        child.id()
+      })
+      .collect();
+    self.arena().borrow_mut().set_children(self.id(), child_ids);
   }
 
   fn raw_insert_children(&self, index: Option<&mut usize>, children: Vec<CstNode>) {
@@ -907,26 +806,14 @@ impl CstContainerNode {
       return;
     }
 
-    let weak_parent = WeakParent::from_container(self);
-    let mut container = match self {
-      CstContainerNode::Root(node) => node.0.borrow_mut(),
-      CstContainerNode::Object(node) => node.0.borrow_mut(),
-      CstContainerNode::ObjectProp(node) => node.0.borrow_mut(),
-      CstContainerNode::Array(node) => node.0.borrow_mut(),
-    };
-    let insert_index = index.as_ref().map(|i| **i).unwrap_or(container.value.len());
-    if let Some(i) = index {
-      *i += children.len();
-    }
-    container.value.splice(insert_index..insert_index, children);
-
-    // update the child index of all the nodes
-    for (i, child) in container.value.iter().enumerate().skip(insert_index) {
-      child.set_parent(Some(ParentInfo {
-        parent: weak_parent.clone(),
-        child_index: i,
-      }));
-    }
+    let child_ids = children
+      .into_iter()
+      .map(|child| {
+        debug_assert!(Rc::ptr_eq(self.arena(), child.arena()));
+        child.id()
+      })
+      .collect();
+    self.arena().borrow_mut().insert_children(self.id(), index, child_ids);
   }
 
   fn raw_insert_value_with_internal_indent(
@@ -936,104 +823,10 @@ impl CstContainerNode {
     style_info: &StyleInfo,
     indents: &Indents,
   ) {
-    match value {
-      InsertValue::Value(value) => {
-        let is_multiline = value.force_multiline();
-        match value {
-          CstInputValue::Null => {
-            self.raw_insert_child(insert_index, CstLeafNode::NullKeyword(CstNullKeyword::new()).into());
-          }
-          CstInputValue::Bool(value) => {
-            self.raw_insert_child(insert_index, CstLeafNode::BooleanLit(CstBooleanLit::new(value)).into());
-          }
-          CstInputValue::Number(value) => {
-            self.raw_insert_child(insert_index, CstLeafNode::NumberLit(CstNumberLit::new(value)).into());
-          }
-          CstInputValue::String(value) => {
-            self.raw_insert_child(
-              insert_index,
-              CstLeafNode::StringLit(CstStringLit::new_escaped(&value)).into(),
-            );
-          }
-          CstInputValue::Array(elements) => {
-            let array_node: CstContainerNode = CstArray::new_no_tokens().into();
-            self.raw_insert_child(insert_index, array_node.clone().into());
-
-            array_node.raw_append_child(CstToken::new('[').into());
-            if !elements.is_empty() {
-              let indents = indents.indent();
-              let mut elements = elements.into_iter().peekable();
-              while let Some(value) = elements.next() {
-                if is_multiline {
-                  array_node.raw_append_children(newline_and_indent(style_info.newline_kind, &indents.current_indent));
-                }
-
-                array_node.raw_insert_value_with_internal_indent(None, InsertValue::Value(value), style_info, &indents);
-
-                if style_info.uses_trailing_commas && is_multiline || elements.peek().is_some() {
-                  if is_multiline {
-                    array_node.raw_append_child(CstToken::new(',').into());
-                  } else {
-                    array_node.raw_insert_children(
-                      None,
-                      vec![CstToken::new(',').into(), CstWhitespace::new(" ".to_string()).into()],
-                    );
-                  }
-                }
-              }
-            }
-
-            if is_multiline {
-              array_node.raw_append_children(newline_and_indent(style_info.newline_kind, &indents.current_indent));
-            }
-
-            array_node.raw_append_child(CstToken::new(']').into());
-          }
-          CstInputValue::Object(properties) => {
-            let object_node: CstContainerNode = CstObject::new_no_tokens().into();
-            self.raw_insert_child(insert_index, object_node.clone().into());
-
-            object_node.raw_append_child(CstToken::new('{').into());
-
-            if !properties.is_empty() {
-              {
-                let indents = indents.indent();
-                let mut properties = properties.into_iter().peekable();
-                while let Some((prop_name, value)) = properties.next() {
-                  object_node.raw_append_children(newline_and_indent(style_info.newline_kind, &indents.current_indent));
-                  object_node.raw_insert_value_with_internal_indent(
-                    None,
-                    InsertValue::Property(&prop_name, value),
-                    style_info,
-                    &indents,
-                  );
-                  if style_info.uses_trailing_commas || properties.peek().is_some() {
-                    object_node.raw_append_child(CstToken::new(',').into());
-                  }
-                }
-              }
-
-              object_node.raw_append_children(newline_and_indent(style_info.newline_kind, &indents.current_indent));
-            }
-
-            object_node.raw_append_child(CstToken::new('}').into());
-          }
-        }
-      }
-      InsertValue::Property(prop_name, value) => {
-        let prop = CstContainerNode::ObjectProp(CstObjectProp::new());
-        self.raw_insert_child(insert_index, prop.clone().into());
-        prop.raw_insert_children(
-          None,
-          vec![
-            CstStringLit::new_escaped(prop_name).into(),
-            CstToken::new(':').into(),
-            CstWhitespace::new(" ".to_string()).into(),
-          ],
-        );
-        prop.raw_insert_value_with_internal_indent(None, InsertValue::Value(value), style_info, indents);
-      }
-    }
+    self
+      .arena()
+      .borrow_mut()
+      .insert_value_with_internal_indent(self.id(), insert_index, value, style_info, indents);
   }
 
   /// Converts a CST container node to a `serde_json::Value`.
@@ -1043,7 +836,7 @@ impl CstContainerNode {
   /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    cst_node_to_serde_value(self.clone().into())
+    self.arena().borrow().to_serde_value(self.id())
   }
 }
 
@@ -1055,7 +848,7 @@ impl From<CstContainerNode> for CstNode {
 
 impl Display for CstContainerNode {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    fmt_container_inner(self.inner(), f)
+    self.arena().borrow().fmt_node(self.id(), f)
   }
 }
 
@@ -1092,31 +885,31 @@ impl CstLeafNode {
     }
   }
 
-  fn parent_info(&self) -> Option<ParentInfo> {
+  fn arena(&self) -> &ArenaRef {
     match self {
-      CstLeafNode::BooleanLit(node) => node.parent_info(),
-      CstLeafNode::NullKeyword(node) => node.parent_info(),
-      CstLeafNode::NumberLit(node) => node.parent_info(),
-      CstLeafNode::StringLit(node) => node.parent_info(),
-      CstLeafNode::WordLit(node) => node.parent_info(),
-      CstLeafNode::Token(node) => node.parent_info(),
-      CstLeafNode::Whitespace(node) => node.parent_info(),
-      CstLeafNode::Newline(node) => node.parent_info(),
-      CstLeafNode::Comment(node) => node.parent_info(),
+      CstLeafNode::BooleanLit(node) => node.arena(),
+      CstLeafNode::NullKeyword(node) => node.arena(),
+      CstLeafNode::NumberLit(node) => node.arena(),
+      CstLeafNode::StringLit(node) => node.arena(),
+      CstLeafNode::WordLit(node) => node.arena(),
+      CstLeafNode::Token(node) => node.arena(),
+      CstLeafNode::Whitespace(node) => node.arena(),
+      CstLeafNode::Newline(node) => node.arena(),
+      CstLeafNode::Comment(node) => node.arena(),
     }
   }
 
-  fn set_parent(&self, parent: Option<ParentInfo>) {
+  fn id(&self) -> NodeId {
     match self {
-      CstLeafNode::BooleanLit(node) => node.set_parent(parent),
-      CstLeafNode::NullKeyword(node) => node.set_parent(parent),
-      CstLeafNode::NumberLit(node) => node.set_parent(parent),
-      CstLeafNode::StringLit(node) => node.set_parent(parent),
-      CstLeafNode::WordLit(node) => node.set_parent(parent),
-      CstLeafNode::Token(node) => node.set_parent(parent),
-      CstLeafNode::Whitespace(node) => node.set_parent(parent),
-      CstLeafNode::Newline(node) => node.set_parent(parent),
-      CstLeafNode::Comment(node) => node.set_parent(parent),
+      CstLeafNode::BooleanLit(node) => node.id(),
+      CstLeafNode::NullKeyword(node) => node.id(),
+      CstLeafNode::NumberLit(node) => node.id(),
+      CstLeafNode::StringLit(node) => node.id(),
+      CstLeafNode::WordLit(node) => node.id(),
+      CstLeafNode::Token(node) => node.id(),
+      CstLeafNode::Whitespace(node) => node.id(),
+      CstLeafNode::Newline(node) => node.id(),
+      CstLeafNode::Comment(node) => node.id(),
     }
   }
 
@@ -1143,17 +936,7 @@ impl CstLeafNode {
 
 impl Display for CstLeafNode {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match self {
-      CstLeafNode::BooleanLit(node) => node.fmt(f),
-      CstLeafNode::NullKeyword(node) => node.fmt(f),
-      CstLeafNode::NumberLit(node) => node.fmt(f),
-      CstLeafNode::StringLit(node) => node.fmt(f),
-      CstLeafNode::WordLit(node) => node.fmt(f),
-      CstLeafNode::Token(node) => node.fmt(f),
-      CstLeafNode::Whitespace(node) => node.fmt(f),
-      CstLeafNode::Newline(node) => node.fmt(f),
-      CstLeafNode::Comment(node) => node.fmt(f),
-    }
+    self.arena().borrow().fmt_node(self.id(), f)
   }
 }
 
@@ -1173,24 +956,19 @@ pub enum TrailingCommaMode {
   IfMultiline,
 }
 
-type CstRootNodeInner = RefCell<CstChildrenInner>;
-
 /// Root node in the file.
 ///
 /// The root node contains one value, whitespace, and comments.
-#[derive(Debug, Clone)]
-pub struct CstRootNode(Rc<CstRootNodeInner>);
+#[derive(Clone)]
+pub struct CstRootNode(ArenaRef);
 
 impl_container_methods!(CstRootNode, Root);
 
 impl CstRootNode {
   /// Parses the text into a CST.
   ///
-  /// WARNING: You MUST not drop the root node for the duration of using the CST
-  /// or a panic could occur in certain scenarios. This is because the CST uses weak
-  /// references for ancestors and if the root node is dropped then the weak reference
-  /// will be lost and the CST will panic to prevent bugs when a descendant node
-  /// attempts to access an ancestor that was dropped.
+  /// Every node handle keeps the underlying CST alive, so child nodes remain valid
+  /// even after the root node is dropped.
   ///
   /// ```
   /// use jsonc_parser::cst::CstRootNode;
@@ -1228,13 +1006,9 @@ impl CstRootNode {
       parse_options,
     )?;
 
-    Ok(
-      CstBuilder {
-        text,
-        tokens: parse_result.tokens.unwrap().into_iter().collect(),
-      }
-      .build(parse_result.value),
-    )
+    let tokens = VecDeque::from(parse_result.tokens.unwrap());
+    let arena = CstArena::with_capacity(tokens.len().saturating_mul(2).max(1));
+    Ok(CstBuilder { text, tokens, arena }.build(parse_result.value))
   }
 
   /// Computes the single indentation text of the file.
@@ -1254,13 +1028,16 @@ impl CstRootNode {
 
   /// Newline kind used within the JSON text.
   pub fn newline_kind(&self) -> CstNewlineKind {
-    let mut current_children: VecDeque<CstContainerNode> = VecDeque::from([self.clone().into()]);
-    while let Some(child) = current_children.pop_front() {
-      for child in child.children() {
-        if let CstNode::Container(child) = child {
-          current_children.push_back(child);
-        } else if let CstNode::Leaf(CstLeafNode::Newline(node)) = child {
-          return node.kind();
+    let arena = self.0.borrow();
+    let mut current_children: VecDeque<NodeId> = VecDeque::from([ROOT_NODE_ID]);
+    while let Some(container_id) = current_children.pop_front() {
+      for &child_id in arena.children(container_id) {
+        match &arena.nodes[child_id.0].data {
+          NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
+            current_children.push_back(child_id);
+          }
+          NodeData::Newline(kind) => return *kind,
+          _ => {}
         }
       }
     }
@@ -1269,12 +1046,8 @@ impl CstRootNode {
 
   /// Gets the root value found in the file.
   pub fn value(&self) -> Option<CstNode> {
-    for child in &self.0.borrow().value {
-      if !child.is_trivia() {
-        return Some(child.clone());
-      }
-    }
-    None
+    let arena = self.0.borrow();
+    arena.root_value_id().map(|id| arena.node(&self.0, id))
   }
 
   /// Sets potentially replacing the root value found in the JSON document.
@@ -1298,11 +1071,17 @@ impl CstRootNode {
       let previous_node = if index == 0 { None } else { children.get(index - 1) };
       if let Some(CstNode::Leaf(CstLeafNode::Comment(_))) = previous_node {
         // insert a newline if the last node before is a comment
-        container.raw_insert_child(Some(&mut index), CstNewline::new(style_info.newline_kind).into());
+        container.raw_insert_child(
+          Some(&mut index),
+          CstNewline::new(&self.0, style_info.newline_kind).into(),
+        );
       }
       if self.child_at_index(index).is_none() {
         // insert a trailing newline
-        container.raw_insert_child(Some(&mut index), CstNewline::new(style_info.newline_kind).into());
+        container.raw_insert_child(
+          Some(&mut index),
+          CstNewline::new(&self.0, style_info.newline_kind).into(),
+        );
         index -= 1;
       }
       if let Some(line_indent) = indent_text_from_siblings(self.children()[..index].iter().rev().cloned(), true) {
@@ -1401,10 +1180,7 @@ impl CstRootNode {
 
   /// Clears all the children from the root node making it empty.
   pub fn clear_children(&self) {
-    let children = std::mem::take(&mut self.0.borrow_mut().value);
-    for child in children {
-      child.set_parent(None);
-    }
+    self.0.borrow_mut().clear_children(ROOT_NODE_ID);
   }
 
   /// Converts the root CST node to a `serde_json::Value`.
@@ -1414,63 +1190,63 @@ impl CstRootNode {
   /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    cst_node_to_serde_value(self.clone().into())
+    self.0.borrow().to_serde_value(ROOT_NODE_ID)
+  }
+
+  fn arena(&self) -> &ArenaRef {
+    &self.0
+  }
+
+  fn id(&self) -> NodeId {
+    ROOT_NODE_ID
+  }
+}
+
+impl Debug for CstRootNode {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fmt_handle_debug(&self.0, ROOT_NODE_ID, "CstRootNode", f)
   }
 }
 
 impl Display for CstRootNode {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    fmt_container_inner(&self.0, f)
+    self.0.borrow().fmt_node(ROOT_NODE_ID, f)
   }
 }
 
 /// Text surrounded in double or single quotes (ex. `"my string"`, `'my string'`).
-#[derive(Debug, Clone)]
-pub struct CstStringLit(Rc<RefCell<CstValueInner<String>>>);
+#[derive(Clone)]
+pub struct CstStringLit(NodeHandle);
 
 impl_leaf_methods!(CstStringLit, StringLit);
 
 impl CstStringLit {
-  fn new(value: String) -> Self {
-    Self(CstValueInner::new(value))
-  }
-
-  fn new_escaped(value: &str) -> Self {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('"');
-    for ch in value.chars() {
-      match ch {
-        '"' => escaped.push_str("\\\""),
-        '\\' => escaped.push_str("\\\\"),
-        '\u{08}' => escaped.push_str("\\b"),
-        '\u{0c}' => escaped.push_str("\\f"),
-        '\n' => escaped.push_str("\\n"),
-        '\r' => escaped.push_str("\\r"),
-        '\t' => escaped.push_str("\\t"),
-        c if c.is_control() => {
-          escaped.push_str(&format!("\\u{:04x}", c as u32));
-        }
-        c => escaped.push(c),
-      }
-    }
-    escaped.push('"');
-    Self::new(escaped)
-  }
-
   /// Sets the raw value of the string INCLUDING SURROUNDING QUOTES.
   pub fn set_raw_value(&self, value: String) {
-    self.0.borrow_mut().value = value;
+    let mut arena = self.0.arena.borrow_mut();
+    match &mut arena.nodes[self.0.id.0].data {
+      NodeData::StringLit(v) => *v = value,
+      _ => unreachable!(),
+    }
   }
 
   /// Gets the raw unescaped value including quotes.
   pub fn raw_value(&self) -> String {
-    self.0.borrow().value.clone()
+    let arena = self.0.arena.borrow();
+    match &arena.nodes[self.0.id.0].data {
+      NodeData::StringLit(v) => v.clone(),
+      _ => unreachable!(),
+    }
   }
 
   /// Gets the decoded string value.
   pub fn decoded_value(&self) -> Result<String, ParseStringErrorKind> {
-    let inner = self.0.borrow();
-    crate::string::parse_string(&inner.value)
+    let arena = self.0.arena.borrow();
+    let raw = match &arena.nodes[self.0.id.0].data {
+      NodeData::StringLit(v) => v,
+      _ => unreachable!(),
+    };
+    crate::string::parse_string(raw)
       .map(|value| value.into_owned())
       .map_err(|err| err.kind)
   }
@@ -1494,26 +1270,26 @@ impl CstStringLit {
   }
 }
 
-impl Display for CstStringLit {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}", self.0.borrow().value)
-  }
-}
-
 /// Property key that is missing quotes (ex. `prop: 4`).
-#[derive(Debug, Clone)]
-pub struct CstWordLit(Rc<RefCell<CstValueInner<String>>>);
+#[derive(Clone)]
+pub struct CstWordLit(NodeHandle);
 
 impl_leaf_methods!(CstWordLit, WordLit);
 
 impl CstWordLit {
-  fn new(value: String) -> Self {
-    Self(CstValueInner::new(value))
+  #[cfg(test)]
+  fn new(arena: &ArenaRef, value: String) -> Self {
+    let id = arena.borrow_mut().alloc(NodeData::WordLit(value));
+    Self(NodeHandle::new(arena, id))
   }
 
   /// Sets the raw value of the word literal.
   pub fn set_raw_value(&self, value: String) {
-    self.0.borrow_mut().value = value;
+    let mut arena = self.0.arena.borrow_mut();
+    match &mut arena.nodes[self.0.id.0].data {
+      NodeData::WordLit(v) => *v = value,
+      _ => unreachable!(),
+    }
   }
 
   /// Replaces this node with a new value.
@@ -1527,25 +1303,25 @@ impl CstWordLit {
   }
 }
 
-impl Display for CstWordLit {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}", self.0.borrow().value)
-  }
-}
-
-#[derive(Debug, Clone)]
-pub struct CstNumberLit(Rc<RefCell<CstValueInner<String>>>);
+#[derive(Clone)]
+pub struct CstNumberLit(NodeHandle);
 
 impl_leaf_methods!(CstNumberLit, NumberLit);
 
 impl CstNumberLit {
-  fn new(value: String) -> Self {
-    Self(CstValueInner::new(value))
+  #[cfg(test)]
+  fn new(arena: &ArenaRef, value: String) -> Self {
+    let id = arena.borrow_mut().alloc(NodeData::NumberLit(value));
+    Self(NodeHandle::new(arena, id))
   }
 
   /// Sets the raw string value of the number literal.
   pub fn set_raw_value(&self, value: String) {
-    self.0.borrow_mut().value = value;
+    let mut arena = self.0.arena.borrow_mut();
+    match &mut arena.nodes[self.0.id.0].data {
+      NodeData::NumberLit(v) => *v = value,
+      _ => unreachable!(),
+    }
   }
 
   /// Replaces this node with a new value.
@@ -1563,35 +1339,38 @@ impl CstNumberLit {
   /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    Some(crate::common::number_str_to_serde_value(&self.0.borrow().value))
-  }
-}
-
-impl Display for CstNumberLit {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}", self.0.borrow().value)
+    let arena = self.0.arena.borrow();
+    let raw = match &arena.nodes[self.0.id.0].data {
+      NodeData::NumberLit(v) => v,
+      _ => unreachable!(),
+    };
+    Some(crate::common::number_str_to_serde_value(raw))
   }
 }
 
 /// Boolean (`true` or `false`).
-#[derive(Debug, Clone)]
-pub struct CstBooleanLit(Rc<RefCell<CstValueInner<bool>>>);
+#[derive(Clone)]
+pub struct CstBooleanLit(NodeHandle);
 
 impl_leaf_methods!(CstBooleanLit, BooleanLit);
 
 impl CstBooleanLit {
-  fn new(value: bool) -> Self {
-    Self(CstValueInner::new(value))
-  }
-
   /// Gets the value of the boolean literal.
   pub fn value(&self) -> bool {
-    self.0.borrow().value
+    let arena = self.0.arena.borrow();
+    match arena.nodes[self.0.id.0].data {
+      NodeData::BooleanLit(v) => v,
+      _ => unreachable!(),
+    }
   }
 
   /// Sets the value of the boolean literal.
   pub fn set_value(&self, value: bool) {
-    self.0.borrow_mut().value = value;
+    let mut arena = self.0.arena.borrow_mut();
+    match &mut arena.nodes[self.0.id.0].data {
+      NodeData::BooleanLit(v) => *v = value,
+      _ => unreachable!(),
+    }
   }
 
   /// Replaces this node with a new value.
@@ -1613,25 +1392,11 @@ impl CstBooleanLit {
   }
 }
 
-impl Display for CstBooleanLit {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    if self.0.borrow().value {
-      write!(f, "true")
-    } else {
-      write!(f, "false")
-    }
-  }
-}
-
 /// Null keyword (`null`).
-#[derive(Debug, Clone)]
-pub struct CstNullKeyword(Rc<RefCell<CstValueInner<()>>>);
+#[derive(Clone)]
+pub struct CstNullKeyword(NodeHandle);
 
 impl CstNullKeyword {
-  fn new() -> Self {
-    Self(CstValueInner::new(()))
-  }
-
   /// Replaces this node with a new value.
   pub fn replace_with(self, replacement: CstInputValue) -> Option<CstNode> {
     replace_with(self.into(), InsertValue::Value(replacement))
@@ -1653,32 +1418,26 @@ impl CstNullKeyword {
 
 impl_leaf_methods!(CstNullKeyword, NullKeyword);
 
-impl Display for CstNullKeyword {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "null")
-  }
-}
-
-type CstObjectInner = RefCell<CstChildrenInner>;
-
 /// Object literal that may contain properties (ex. `{}`, `{ "prop": 4 }`).
-#[derive(Debug, Clone)]
-pub struct CstObject(Rc<CstObjectInner>);
+#[derive(Clone)]
+pub struct CstObject(NodeHandle);
 
+impl_node_handle_traits!(CstObject);
 impl_container_methods!(CstObject, Object);
 
 impl CstObject {
   add_root_node_method!();
 
-  fn new_no_tokens() -> Self {
-    Self(CstChildrenInner::new())
-  }
-
-  fn new_with_tokens() -> Self {
-    let object = CstObject::new_no_tokens();
-    let container: CstContainerNode = object.clone().into();
-    container.raw_append_children(vec![CstToken::new('{').into(), CstToken::new('}').into()]);
-    object
+  fn new_with_tokens(arena: &ArenaRef) -> Self {
+    let id = {
+      let mut arena = arena.borrow_mut();
+      let open = arena.alloc(NodeData::Token('{'));
+      let close = arena.alloc(NodeData::Token('}'));
+      let id = arena.alloc(NodeData::Object(vec![open, close]));
+      arena.reindex_children_from(id, 0);
+      id
+    };
+    Self(NodeHandle::new(arena, id))
   }
 
   /// Array property by name.
@@ -1771,17 +1530,10 @@ impl CstObject {
   ///
   /// Returns `None` if the property doesn't exist.
   pub fn get(&self, name: &str) -> Option<CstObjectProp> {
-    for child in &self.0.borrow().value {
-      if let CstNode::Container(CstContainerNode::ObjectProp(prop)) = child {
-        let Some(prop_name) = prop.name() else {
-          continue;
-        };
-        let Ok(prop_name_str) = prop_name.decoded_value() else {
-          continue;
-        };
-        if prop_name_str == name {
-          return Some(prop.clone());
-        }
+    let arena = self.0.arena.borrow();
+    for &child_id in arena.children(self.0.id) {
+      if matches!(arena.nodes[child_id.0].data, NodeData::ObjectProp(_)) && arena.prop_has_name(child_id, name) {
+        return Some(CstObjectProp(NodeHandle::new(&self.0.arena, child_id)));
       }
     }
     None
@@ -1789,15 +1541,13 @@ impl CstObject {
 
   /// Properties of the object.
   pub fn properties(&self) -> Vec<CstObjectProp> {
-    self
-      .0
-      .borrow()
-      .value
+    let arena = self.0.arena.borrow();
+    arena
+      .children(self.0.id)
       .iter()
-      .filter_map(|child| match child {
-        CstNode::Container(CstContainerNode::ObjectProp(prop)) => Some(prop.clone()),
-        _ => None,
-      })
+      .copied()
+      .filter(|&id| matches!(arena.nodes[id.0].data, NodeData::ObjectProp(_)))
+      .map(|id| CstObjectProp(NodeHandle::new(&self.0.arena, id)))
       .collect()
   }
 
@@ -1827,7 +1577,7 @@ impl CstObject {
       && last_prop.trailing_comma().is_none()
     {
       let mut comma_index = last_prop.child_index() + 1;
-      container.raw_insert_child(Some(&mut comma_index), CstToken::new(',').into());
+      container.raw_insert_child(Some(&mut comma_index), CstToken::new(self.arena(), ',').into());
     }
     insert_or_append_to_container(
       &container,
@@ -1909,67 +1659,59 @@ impl CstObject {
   /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    cst_node_to_serde_value(self.clone().into())
+    self.0.arena.borrow().to_serde_value(self.0.id)
   }
 }
-
-impl Display for CstObject {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    fmt_container_inner(&self.0, f)
-  }
-}
-
-type CstObjectPropInner = RefCell<CstChildrenInner>;
 
 /// Property in an object (ex. `"prop": 5`).
-#[derive(Debug, Clone)]
-pub struct CstObjectProp(Rc<CstObjectPropInner>);
+#[derive(Clone)]
+pub struct CstObjectProp(NodeHandle);
 
+impl_node_handle_traits!(CstObjectProp);
 impl_container_methods!(CstObjectProp, ObjectProp);
 
 impl CstObjectProp {
   add_root_node_method!();
 
-  fn new() -> Self {
-    Self(CstChildrenInner::new())
-  }
-
   /// Name of the object property.
   ///
   /// Returns `None` if the name doesn't exist.
   pub fn name(&self) -> Option<ObjectPropName> {
-    for child in &self.0.borrow().value {
-      match child {
-        CstNode::Leaf(CstLeafNode::StringLit(node)) => return Some(ObjectPropName::String(node.clone())),
-        CstNode::Leaf(CstLeafNode::WordLit(node)) => return Some(ObjectPropName::Word(node.clone())),
-        CstNode::Leaf(CstLeafNode::Token(token)) if token.value() == ':' => return None,
-        _ => {
-          // someone may have manipulated this object such that this is no longer there
-        }
-      }
+    let arena = self.0.arena.borrow();
+    let name_id = arena.prop_name_id(self.0.id)?;
+    match &arena.nodes[name_id.0].data {
+      NodeData::StringLit(_) => Some(ObjectPropName::String(CstStringLit(NodeHandle::new(
+        &self.0.arena,
+        name_id,
+      )))),
+      NodeData::WordLit(_) => Some(ObjectPropName::Word(CstWordLit(NodeHandle::new(
+        &self.0.arena,
+        name_id,
+      )))),
+      _ => None,
     }
-    None
   }
 
   /// Name of the object property with any escapes in it resolved.
   ///
   /// Returns `None` if the name doesn't exist or can't be decoded.
   pub fn decoded_name(&self) -> Option<String> {
-    match self.name()? {
-      ObjectPropName::String(s) => s.decoded_value().ok(),
-      ObjectPropName::Word(w) => Some(w.0.borrow().value.clone()),
-    }
+    self.0.arena.borrow().prop_decoded_name(self.0.id)
   }
 
   pub fn property_index(&self) -> usize {
-    let child_index = self.child_index();
-    let Some(parent) = self.parent().and_then(|p| p.as_object()) else {
+    let arena = self.0.arena.borrow();
+    let Some(parent_info) = arena.nodes[self.0.id.0].parent else {
       return 0;
     };
-    parent
-      .properties()
+    if !matches!(arena.nodes[parent_info.parent.0].data, NodeData::Object(_)) {
+      return 0;
+    }
+    arena
+      .children(parent_info.parent)
       .iter()
-      .position(|p| p.child_index() == child_index)
+      .filter(|&&child_id| matches!(arena.nodes[child_id.0].data, NodeData::ObjectProp(_)))
+      .position(|&child_id| child_id == self.0.id)
       .unwrap_or(0)
   }
 
@@ -1985,7 +1727,7 @@ impl CstObjectProp {
       newline_kind: container.root_node().map(|v| v.newline_kind()).unwrap_or_default(),
       uses_trailing_commas: uses_trailing_commas(maybe_value.unwrap_or_else(|| container.clone().into())),
     };
-    self.remove_child_set_no_parent(value_index);
+    container.remove_child_set_no_parent(value_index);
     container.raw_insert_value_with_internal_indent(
       Some(&mut value_index),
       InsertValue::Value(replacement),
@@ -1998,41 +1740,8 @@ impl CstObjectProp {
   ///
   /// Returns `None` if the value doesn't exist.
   pub fn value(&self) -> Option<CstNode> {
-    let name = self.name()?;
-    let parent_info = name.parent_info()?;
-    let children = &self.0.borrow().value;
-    let mut children = children[parent_info.child_index + 1..].iter();
-
-    // first, skip over the colon token
-    for child in children.by_ref() {
-      if let CstNode::Leaf(CstLeafNode::Token(token)) = child
-        && token.value() == ':'
-      {
-        break;
-      }
-    }
-
-    // now find the value
-    for child in children {
-      match child {
-        CstNode::Leaf(leaf) => match leaf {
-          CstLeafNode::BooleanLit(_)
-          | CstLeafNode::NullKeyword(_)
-          | CstLeafNode::NumberLit(_)
-          | CstLeafNode::StringLit(_)
-          | CstLeafNode::WordLit(_) => return Some(child.clone()),
-          CstLeafNode::Token(_) | CstLeafNode::Whitespace(_) | CstLeafNode::Newline(_) | CstLeafNode::Comment(_) => {
-            // ignore
-          }
-        },
-        CstNode::Container(container) => match container {
-          CstContainerNode::Object(_) | CstContainerNode::Array(_) => return Some(child.clone()),
-          CstContainerNode::Root(_) | CstContainerNode::ObjectProp(_) => return None,
-        },
-      }
-    }
-
-    None
+    let arena = self.0.arena.borrow();
+    arena.prop_value_id(self.0.id).map(|id| arena.node(&self.0.arena, id))
   }
 
   /// Gets the value if its an object.
@@ -2045,7 +1754,7 @@ impl CstObjectProp {
     match self.value() {
       Some(CstNode::Container(CstContainerNode::Object(node))) => node,
       existing => {
-        let object = CstObject::new_with_tokens();
+        let object = CstObject::new_with_tokens(self.arena());
         self.replace_value_node(existing, object.clone().into());
         object
       }
@@ -2062,7 +1771,7 @@ impl CstObjectProp {
     match self.value() {
       Some(CstNode::Container(CstContainerNode::Array(node))) => node,
       existing => {
-        let array = CstArray::new_with_tokens();
+        let array = CstArray::new_with_tokens(self.arena());
         self.replace_value_node(existing, array.clone().into());
         array
       }
@@ -2106,7 +1815,7 @@ impl CstObjectProp {
   /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    cst_node_to_serde_value(self.clone().into())
+    self.0.arena.borrow().to_serde_value(self.0.id)
   }
 
   fn replace_value_node(&self, existing: Option<CstNode>, replacement: CstNode) {
@@ -2121,12 +1830,6 @@ impl CstObjectProp {
         container.raw_append_child(replacement);
       }
     }
-  }
-}
-
-impl Display for CstObjectProp {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    fmt_container_inner(&self.0, f)
   }
 }
 
@@ -2161,14 +1864,27 @@ impl ObjectPropName {
   pub fn decoded_value(&self) -> Result<String, ParseStringErrorKind> {
     match self {
       ObjectPropName::String(n) => n.decoded_value(),
-      ObjectPropName::Word(n) => Ok(n.0.borrow().value.clone()),
+      ObjectPropName::Word(n) => {
+        let arena = n.0.arena.borrow();
+        match &arena.nodes[n.0.id.0].data {
+          NodeData::WordLit(v) => Ok(v.clone()),
+          _ => unreachable!(),
+        }
+      }
     }
   }
 
-  fn parent_info(&self) -> Option<ParentInfo> {
+  fn arena(&self) -> &ArenaRef {
     match self {
-      ObjectPropName::String(n) => n.parent_info(),
-      ObjectPropName::Word(n) => n.parent_info(),
+      ObjectPropName::String(n) => n.arena(),
+      ObjectPropName::Word(n) => n.arena(),
+    }
+  }
+
+  fn id(&self) -> NodeId {
+    match self {
+      ObjectPropName::String(n) => n.id(),
+      ObjectPropName::Word(n) => n.id(),
     }
   }
 }
@@ -2182,49 +1898,37 @@ impl From<ObjectPropName> for CstNode {
   }
 }
 
-type CstArrayInner = RefCell<CstChildrenInner>;
-
 /// Represents an array that may contain elements (ex. `[]`, `[1, 2, 3]`).
-#[derive(Debug, Clone)]
-pub struct CstArray(Rc<CstArrayInner>);
+#[derive(Clone)]
+pub struct CstArray(NodeHandle);
 
+impl_node_handle_traits!(CstArray);
 impl_container_methods!(CstArray, Array);
 
 impl CstArray {
   add_root_node_method!();
 
-  fn new_no_tokens() -> Self {
-    Self(CstChildrenInner::new())
-  }
-
-  fn new_with_tokens() -> Self {
-    let array = CstArray::new_no_tokens();
-    let container: CstContainerNode = array.clone().into();
-    container.raw_append_children(vec![CstToken::new('[').into(), CstToken::new(']').into()]);
-    array
+  fn new_with_tokens(arena: &ArenaRef) -> Self {
+    let id = {
+      let mut arena = arena.borrow_mut();
+      let open = arena.alloc(NodeData::Token('['));
+      let close = arena.alloc(NodeData::Token(']'));
+      let id = arena.alloc(NodeData::Array(vec![open, close]));
+      arena.reindex_children_from(id, 0);
+      id
+    };
+    Self(NodeHandle::new(arena, id))
   }
 
   /// Elements of the array.
   pub fn elements(&self) -> Vec<CstNode> {
-    self
-      .0
-      .borrow()
-      .value
+    let arena = self.0.arena.borrow();
+    arena
+      .children(self.0.id)
       .iter()
-      .filter(|child| match child {
-        CstNode::Container(_) => true,
-        CstNode::Leaf(leaf) => match leaf {
-          CstLeafNode::BooleanLit(_)
-          | CstLeafNode::NullKeyword(_)
-          | CstLeafNode::NumberLit(_)
-          | CstLeafNode::StringLit(_)
-          | CstLeafNode::WordLit(_) => true,
-          CstLeafNode::Token(_) | CstLeafNode::Whitespace(_) | CstLeafNode::Newline(_) | CstLeafNode::Comment(_) => {
-            false
-          }
-        },
-      })
-      .cloned()
+      .copied()
+      .filter(|&id| arena.is_element(id))
+      .map(|id| arena.node(&self.0.arena, id))
       .collect()
   }
 
@@ -2316,79 +2020,79 @@ impl CstArray {
   /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    cst_node_to_serde_value(self.clone().into())
-  }
-}
-
-impl Display for CstArray {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    fmt_container_inner(&self.0, f)
+    self.0.arena.borrow().to_serde_value(self.0.id)
   }
 }
 
 /// Insignificant token found in the file (ex. colon, comma, brace, etc.).
-#[derive(Debug, Clone)]
-pub struct CstToken(Rc<RefCell<CstValueInner<char>>>);
+#[derive(Clone)]
+pub struct CstToken(NodeHandle);
 
 impl_leaf_methods!(CstToken, Token);
 
 impl CstToken {
-  fn new(value: char) -> Self {
-    Self(CstValueInner::new(value))
+  fn new(arena: &ArenaRef, value: char) -> Self {
+    let id = arena.borrow_mut().alloc(NodeData::Token(value));
+    Self(NodeHandle::new(arena, id))
   }
 
   /// Sets the char value of the token.
   pub fn set_value(&self, value: char) {
-    self.0.borrow_mut().value = value;
+    let mut arena = self.0.arena.borrow_mut();
+    match &mut arena.nodes[self.0.id.0].data {
+      NodeData::Token(v) => *v = value,
+      _ => unreachable!(),
+    }
   }
 
   /// Char value of the token.
   pub fn value(&self) -> char {
-    self.0.borrow().value
+    let arena = self.0.arena.borrow();
+    match arena.nodes[self.0.id.0].data {
+      NodeData::Token(v) => v,
+      _ => unreachable!(),
+    }
   }
 
   /// Removes the node from the JSON.
   pub fn remove(self) {
     Into::<CstNode>::into(self).remove_raw()
-  }
-}
-
-impl Display for CstToken {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}", self.0.borrow().value)
   }
 }
 
 /// Blank space excluding newlines.
-#[derive(Debug, Clone)]
-pub struct CstWhitespace(Rc<RefCell<CstValueInner<String>>>);
+#[derive(Clone)]
+pub struct CstWhitespace(NodeHandle);
 
 impl_leaf_methods!(CstWhitespace, Whitespace);
 
 impl CstWhitespace {
-  fn new(value: String) -> Self {
-    Self(CstValueInner::new(value))
+  fn new(arena: &ArenaRef, value: String) -> Self {
+    let id = arena.borrow_mut().alloc(NodeData::Whitespace(value));
+    Self(NodeHandle::new(arena, id))
   }
 
   /// Sets the whitespace value.
   pub fn set_value(&self, value: String) {
-    self.0.borrow_mut().value = value;
+    let mut arena = self.0.arena.borrow_mut();
+    match &mut arena.nodes[self.0.id.0].data {
+      NodeData::Whitespace(v) => *v = value,
+      _ => unreachable!(),
+    }
   }
 
   /// Whitespace value of the node.
   pub fn value(&self) -> String {
-    self.0.borrow().value.clone()
+    let arena = self.0.arena.borrow();
+    match &arena.nodes[self.0.id.0].data {
+      NodeData::Whitespace(v) => v.clone(),
+      _ => unreachable!(),
+    }
   }
 
   /// Removes the node from the JSON.
   pub fn remove(self) {
     Into::<CstNode>::into(self).remove_raw()
-  }
-}
-
-impl Display for CstWhitespace {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}", self.0.borrow().value)
   }
 }
 
@@ -2401,25 +2105,44 @@ pub enum CstNewlineKind {
   CarriageReturn,
 }
 
+impl CstNewlineKind {
+  fn as_str(self) -> &'static str {
+    match self {
+      CstNewlineKind::LineFeed => "\n",
+      CstNewlineKind::CarriageReturnLineFeed => "\r\n",
+      CstNewlineKind::CarriageReturn => "\r",
+    }
+  }
+}
+
 /// Newline character (Lf, crlf, or cr).
-#[derive(Debug, Clone)]
-pub struct CstNewline(Rc<RefCell<CstValueInner<CstNewlineKind>>>);
+#[derive(Clone)]
+pub struct CstNewline(NodeHandle);
 
 impl_leaf_methods!(CstNewline, Newline);
 
 impl CstNewline {
-  fn new(kind: CstNewlineKind) -> Self {
-    Self(CstValueInner::new(kind))
+  fn new(arena: &ArenaRef, kind: CstNewlineKind) -> Self {
+    let id = arena.borrow_mut().alloc(NodeData::Newline(kind));
+    Self(NodeHandle::new(arena, id))
   }
 
   /// Whether this is a line feed (LF), carriage return line feed (CRLF), or carriage return (CR).
   pub fn kind(&self) -> CstNewlineKind {
-    self.0.borrow().value
+    let arena = self.0.arena.borrow();
+    match arena.nodes[self.0.id.0].data {
+      NodeData::Newline(k) => k,
+      _ => unreachable!(),
+    }
   }
 
   /// Sets the newline kind.
   pub fn set_kind(&self, kind: CstNewlineKind) {
-    self.0.borrow_mut().value = kind;
+    let mut arena = self.0.arena.borrow_mut();
+    match &mut arena.nodes[self.0.id.0].data {
+      NodeData::Newline(k) => *k = kind,
+      _ => unreachable!(),
+    }
   }
 
   /// Removes the node from the JSON.
@@ -2428,30 +2151,19 @@ impl CstNewline {
   }
 }
 
-impl Display for CstNewline {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match self.0.borrow().value {
-      #[allow(clippy::write_with_newline)] // better to be explicit
-      CstNewlineKind::LineFeed => write!(f, "\n"),
-      CstNewlineKind::CarriageReturnLineFeed => write!(f, "\r\n"),
-      CstNewlineKind::CarriageReturn => write!(f, "\r"),
-    }
-  }
-}
-
-#[derive(Debug, Clone)]
-pub struct CstComment(Rc<RefCell<CstValueInner<String>>>);
+#[derive(Clone)]
+pub struct CstComment(NodeHandle);
 
 impl_leaf_methods!(CstComment, Comment);
 
 impl CstComment {
-  fn new(value: String) -> Self {
-    Self(CstValueInner::new(value))
-  }
-
   /// Whether this is a line comment.
   pub fn is_line_comment(&self) -> bool {
-    self.0.borrow().value.starts_with("//")
+    let arena = self.0.arena.borrow();
+    match &arena.nodes[self.0.id.0].data {
+      NodeData::Comment(v) => v.starts_with("//"),
+      _ => unreachable!(),
+    }
   }
 
   /// Sets the raw value of the comment.
@@ -2459,12 +2171,20 @@ impl CstComment {
   /// This SHOULD include `//` or be surrounded in `/* ... */` or
   /// else you'll be inserting a syntax error.
   pub fn set_raw_value(&self, value: String) {
-    self.0.borrow_mut().value = value;
+    let mut arena = self.0.arena.borrow_mut();
+    match &mut arena.nodes[self.0.id.0].data {
+      NodeData::Comment(v) => *v = value,
+      _ => unreachable!(),
+    }
   }
 
   /// Raw value of the comment including `//` or `/* ... */`.
   pub fn raw_value(&self) -> String {
-    self.0.borrow().value.clone()
+    let arena = self.0.arena.borrow();
+    match &arena.nodes[self.0.id.0].data {
+      NodeData::Comment(v) => v.clone(),
+      _ => unreachable!(),
+    }
   }
 
   /// Removes the node from the JSON.
@@ -2507,37 +2227,27 @@ impl CstComment {
   }
 }
 
-impl Display for CstComment {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}", self.0.borrow().value)
-  }
-}
-
 struct CstBuilder<'a> {
-  pub text: &'a str,
-  pub tokens: VecDeque<crate::tokens::TokenAndRange<'a>>,
+  text: &'a str,
+  tokens: VecDeque<crate::tokens::TokenAndRange<'a>>,
+  arena: CstArena,
 }
 
 impl<'a> CstBuilder<'a> {
-  pub fn build(&mut self, ast_value: Option<crate::ast::Value<'a>>) -> CstRootNode {
-    let root_node = CstContainerNode::Root(CstRootNode(CstChildrenInner::new()));
-
+  fn build(mut self, ast_value: Option<crate::ast::Value<'a>>) -> CstRootNode {
     if let Some(ast_value) = ast_value {
       let range = ast_value.range();
-      self.scan_from_to(&root_node, 0, range.start);
-      self.build_value(&root_node, ast_value);
-      self.scan_from_to(&root_node, range.end, self.text.len());
+      self.scan_from_to(ROOT_NODE_ID, 0, range.start);
+      self.build_value(ROOT_NODE_ID, ast_value);
+      self.scan_from_to(ROOT_NODE_ID, range.end, self.text.len());
     } else {
-      self.scan_from_to(&root_node, 0, self.text.len());
+      self.scan_from_to(ROOT_NODE_ID, 0, self.text.len());
     }
 
-    match root_node {
-      CstContainerNode::Root(node) => node,
-      _ => unreachable!(),
-    }
+    CstRootNode(Rc::new(RefCell::new(self.arena)))
   }
 
-  fn scan_from_to(&mut self, container: &CstContainerNode, from: usize, to: usize) {
+  fn scan_from_to(&mut self, container: NodeId, from: usize, to: usize) {
     if from == to {
       return;
     }
@@ -2569,8 +2279,10 @@ impl<'a> CstBuilder<'a> {
             token.token, from, to
           ),
           crate::tokens::Token::CommentLine(_) | crate::tokens::Token::CommentBlock(_) => {
-            container
-              .raw_append_child(CstComment::new(self.text[token.range.start..token.range.end].to_string()).into());
+            let id = self.arena.alloc(NodeData::Comment(
+              self.text[token.range.start..token.range.end].to_string(),
+            ));
+            self.arena.append_child(container, id);
           }
         }
         last_from = token.range.end;
@@ -2584,7 +2296,7 @@ impl<'a> CstBuilder<'a> {
     }
   }
 
-  fn build_value(&mut self, container: &CstContainerNode, ast_value: ast::Value<'a>) {
+  fn build_value(&mut self, container: NodeId, ast_value: ast::Value<'a>) {
     let mut stack = Vec::new();
     if let Some(frame) = self.append_value(container, ast_value) {
       stack.push(frame);
@@ -2598,12 +2310,16 @@ impl<'a> CstBuilder<'a> {
           last_range_end,
           end,
         } => {
+          let container = *container;
           if let Some(prop) = properties.next() {
-            self.scan_from_to(container, *last_range_end, prop.range.start);
+            let last = *last_range_end;
             *last_range_end = prop.range.end;
+            self.scan_from_to(container, last, prop.range.start);
             self.append_object_prop(container, prop)
           } else {
-            self.scan_from_to(container, *last_range_end, *end);
+            let last = *last_range_end;
+            let end = *end;
+            self.scan_from_to(container, last, end);
             stack.pop();
             continue;
           }
@@ -2614,13 +2330,17 @@ impl<'a> CstBuilder<'a> {
           last_range_end,
           end,
         } => {
+          let container = *container;
           if let Some(element) = elements.next() {
             let element_range = element.range();
-            self.scan_from_to(container, *last_range_end, element_range.start);
+            let last = *last_range_end;
             *last_range_end = element_range.end;
+            self.scan_from_to(container, last, element_range.start);
             self.append_value(container, element)
           } else {
-            self.scan_from_to(container, *last_range_end, *end);
+            let last = *last_range_end;
+            let end = *end;
+            self.scan_from_to(container, last, end);
             stack.pop();
             continue;
           }
@@ -2633,117 +2353,131 @@ impl<'a> CstBuilder<'a> {
     }
   }
 
-  fn append_value(&self, container: &CstContainerNode, ast_value: ast::Value<'a>) -> Option<BuildFrame<'a>> {
+  fn append_value(&mut self, container: NodeId, ast_value: ast::Value<'a>) -> Option<BuildFrame<'a>> {
     match ast_value {
       ast::Value::StringLit(string_lit) => {
         self.build_string_lit(container, string_lit);
         None
       }
       ast::Value::NumberLit(number_lit) => {
-        container.raw_append_child(CstNumberLit::new(number_lit.value.to_string()).into());
+        let id = self.arena.alloc(NodeData::NumberLit(number_lit.value.to_string()));
+        self.arena.append_child(container, id);
         None
       }
       ast::Value::BooleanLit(boolean_lit) => {
-        container.raw_append_child(CstBooleanLit::new(boolean_lit.value).into());
+        let id = self.arena.alloc(NodeData::BooleanLit(boolean_lit.value));
+        self.arena.append_child(container, id);
         None
       }
       ast::Value::Object(object) => {
-        let object_container = CstContainerNode::Object(CstObject::new_no_tokens());
-        container.raw_append_child(object_container.clone().into());
+        let object_id = self.arena.alloc(NodeData::Object(Vec::new()));
+        self.arena.append_child(container, object_id);
         Some(BuildFrame::Object {
-          container: object_container,
+          container: object_id,
           properties: object.properties.into_iter(),
           last_range_end: object.range.start,
           end: object.range.end,
         })
       }
       ast::Value::Array(array) => {
-        let array_container = CstContainerNode::Array(CstArray::new_no_tokens());
-        container.raw_append_child(array_container.clone().into());
+        let array_id = self.arena.alloc(NodeData::Array(Vec::new()));
+        self.arena.append_child(container, array_id);
         Some(BuildFrame::Array {
-          container: array_container,
+          container: array_id,
           elements: array.elements.into_iter(),
           last_range_end: array.range.start,
           end: array.range.end,
         })
       }
       ast::Value::NullKeyword(_) => {
-        container.raw_append_child(CstNullKeyword::new().into());
+        let id = self.arena.alloc(NodeData::NullKeyword);
+        self.arena.append_child(container, id);
         None
       }
     }
   }
 
-  fn append_object_prop(&mut self, parent: &CstContainerNode, prop: ast::ObjectProp<'a>) -> Option<BuildFrame<'a>> {
-    let container = CstContainerNode::ObjectProp(CstObjectProp::new());
-    parent.raw_append_child(CstNode::Container(container.clone()));
+  fn append_object_prop(&mut self, parent: NodeId, prop: ast::ObjectProp<'a>) -> Option<BuildFrame<'a>> {
+    let container = self.arena.alloc(NodeData::ObjectProp(Vec::new()));
+    self.arena.append_child(parent, container);
 
     let name_range = prop.name.range();
     let value_range = prop.value.range();
     match prop.name {
       ast::ObjectPropName::String(string_lit) => {
-        self.build_string_lit(&container, string_lit);
+        self.build_string_lit(container, string_lit);
       }
       ast::ObjectPropName::Word(word_lit) => {
-        container.raw_append_child(CstWordLit::new(word_lit.value.to_string()).into());
+        let id = self.arena.alloc(NodeData::WordLit(word_lit.value.to_string()));
+        self.arena.append_child(container, id);
       }
     }
 
-    self.scan_from_to(&container, name_range.end, value_range.start);
-    self.append_value(&container, prop.value)
+    self.scan_from_to(container, name_range.end, value_range.start);
+    self.append_value(container, prop.value)
   }
 
-  fn build_token(&self, container: &CstContainerNode, value: char) {
-    container.raw_append_child(CstToken::new(value).into());
+  fn build_token(&mut self, container: NodeId, value: char) {
+    let id = self.arena.alloc(NodeData::Token(value));
+    self.arena.append_child(container, id);
   }
 
-  fn build_whitespace(&self, container: &CstContainerNode, value: &str) {
+  fn build_whitespace(&mut self, container: NodeId, value: &str) {
     if value.is_empty() {
       return;
     }
 
     let mut last_found_index = 0;
     let mut chars = value.char_indices().peekable();
-    let maybe_add_previous_text = |from: usize, to: usize| {
+    let push_whitespace = |arena: &mut CstArena, from: usize, to: usize| {
       let text = &value[from..to];
       if !text.is_empty() {
-        container.raw_append_child(CstWhitespace::new(text.to_string()).into());
+        let id = arena.alloc(NodeData::Whitespace(text.to_string()));
+        arena.append_child(container, id);
       }
     };
     while let Some((i, c)) = chars.next() {
       if c == '\r' && chars.peek().map(|(_, c)| *c) == Some('\n') {
-        maybe_add_previous_text(last_found_index, i);
-        container.raw_append_child(CstNewline::new(CstNewlineKind::CarriageReturnLineFeed).into());
+        push_whitespace(&mut self.arena, last_found_index, i);
+        let id = self
+          .arena
+          .alloc(NodeData::Newline(CstNewlineKind::CarriageReturnLineFeed));
+        self.arena.append_child(container, id);
         last_found_index = i + 2;
         chars.next(); // move past the \n
       } else if c == '\r' {
-        maybe_add_previous_text(last_found_index, i);
-        container.raw_append_child(CstNewline::new(CstNewlineKind::CarriageReturn).into());
+        push_whitespace(&mut self.arena, last_found_index, i);
+        let id = self.arena.alloc(NodeData::Newline(CstNewlineKind::CarriageReturn));
+        self.arena.append_child(container, id);
         last_found_index = i + 1;
       } else if c == '\n' {
-        maybe_add_previous_text(last_found_index, i);
-        container.raw_append_child(CstNewline::new(CstNewlineKind::LineFeed).into());
+        push_whitespace(&mut self.arena, last_found_index, i);
+        let id = self.arena.alloc(NodeData::Newline(CstNewlineKind::LineFeed));
+        self.arena.append_child(container, id);
         last_found_index = i + 1;
       }
     }
 
-    maybe_add_previous_text(last_found_index, value.len());
+    push_whitespace(&mut self.arena, last_found_index, value.len());
   }
 
-  fn build_string_lit(&self, container: &CstContainerNode, lit: ast::StringLit<'_>) {
-    container.raw_append_child(CstStringLit::new(self.text[lit.range.start..lit.range.end].to_string()).into());
+  fn build_string_lit(&mut self, container: NodeId, lit: ast::StringLit<'_>) {
+    let id = self.arena.alloc(NodeData::StringLit(
+      self.text[lit.range.start..lit.range.end].to_string(),
+    ));
+    self.arena.append_child(container, id);
   }
 }
 
 enum BuildFrame<'a> {
   Object {
-    container: CstContainerNode,
+    container: NodeId,
     properties: std::vec::IntoIter<ast::ObjectProp<'a>>,
     last_range_end: usize,
     end: usize,
   },
   Array {
-    container: CstContainerNode,
+    container: NodeId,
     elements: std::vec::IntoIter<ast::Value<'a>>,
     last_range_end: usize,
     end: usize,
@@ -3108,12 +2842,16 @@ fn sort_comma_separated_children(
   }
   // Changing the container while the sort runs would leave the ranges worked out above pointing
   // at children that have moved, so writing them back would undo the change and detach whatever
-  // the caller is holding. A child that was removed or replaced no longer answers to its slot.
-  let unchanged = container.children().len() == children.len()
-    && children
-      .iter()
-      .enumerate()
-      .all(|(index, child)| child.parent_info().map(|info| info.child_index) == Some(index));
+  // the caller is holding.
+  let unchanged = {
+    let arena = container.arena().borrow();
+    let current = arena.children(container.id());
+    current.len() == children.len()
+      && current
+        .iter()
+        .zip(&children)
+        .all(|(&current_id, child)| current_id == child.id())
+  };
   if !unchanged {
     return;
   }
@@ -3136,6 +2874,7 @@ fn sort_comma_separated_children(
     .root_node()
     .map(|root| root.newline_kind())
     .unwrap_or(CstNewlineKind::LineFeed);
+  let arena = container.arena();
   let last_index = groups.len() - 1;
   let mut new_children = Vec::with_capacity(children.len());
   new_children.push(children[0].clone());
@@ -3144,13 +2883,13 @@ fn sort_comma_separated_children(
       // an inline slot cannot hold full-line leading trivia on the previous line, so break onto a
       // new line and copy the element's own line indentation as fresh whitespace nodes (the
       // original nodes belong to the element's original slot separator)
-      new_children.push(CstNewline::new(newline_kind).into());
+      new_children.push(CstNewline::new(arena, newline_kind).into());
       new_children.extend_from_slice(&region[group.leading_lines]);
       for node in &region[group.original_indent] {
         if let CstNode::Leaf(CstLeafNode::Whitespace(ws)) = node {
           let value = ws.value();
           if !value.is_empty() {
-            new_children.push(CstWhitespace::new(value).into());
+            new_children.push(CstWhitespace::new(arena, value).into());
           }
         }
       }
@@ -3162,11 +2901,18 @@ fn sort_comma_separated_children(
     new_children.extend_from_slice(&region[group.inline_leading]);
     new_children.push(group.element);
     let wants_comma = position < last_index || ends_with_comma;
-    push_trailing(&mut new_children, region, group.trailing, group.comma, wants_comma);
+    push_trailing(
+      arena,
+      &mut new_children,
+      region,
+      group.trailing,
+      group.comma,
+      wants_comma,
+    );
   }
   new_children.extend_from_slice(&region[tail]);
   new_children.push(children[children.len() - 1].clone());
-  restore_line_comment_line_ends(&mut new_children, newline_kind);
+  restore_line_comment_line_ends(arena, &mut new_children, newline_kind);
   container.raw_set_children(new_children);
 }
 
@@ -3374,6 +3120,7 @@ fn rest_of_line_is_trivia(region: &[CstNode], start: usize) -> bool {
 
 /// Writes out what followed the element, with its comma added or dropped to suit its new position.
 fn push_trailing(
+  arena: &ArenaRef,
   out: &mut Vec<CstNode>,
   region: &[CstNode],
   trailing: Range<usize>,
@@ -3408,7 +3155,7 @@ fn push_trailing(
       out.extend_from_slice(&region[after_start..trailing.end]);
     }
     None if wants_comma => {
-      out.push(CstToken::new(',').into());
+      out.push(CstToken::new(arena, ',').into());
       out.extend_from_slice(&region[trailing]);
     }
     _ => out.extend_from_slice(&region[trailing]),
@@ -3419,7 +3166,7 @@ fn push_trailing(
 ///
 /// A line comment runs to the end of its line, so moving one can leave it in front of what used to
 /// come earlier, commenting out the next element or the closing token.
-fn restore_line_comment_line_ends(children: &mut Vec<CstNode>, newline_kind: CstNewlineKind) {
+fn restore_line_comment_line_ends(arena: &ArenaRef, children: &mut Vec<CstNode>, newline_kind: CstNewlineKind) {
   let mut insert_after = Vec::new();
   let mut next_is_non_newline = false;
   for (index, node) in children.iter().enumerate().rev() {
@@ -3441,7 +3188,7 @@ fn restore_line_comment_line_ends(children: &mut Vec<CstNode>, newline_kind: Cst
   for (index, node) in children.drain(..).enumerate() {
     rebuilt.push(node);
     if next_insert == Some(index) {
-      rebuilt.push(CstNewline::new(newline_kind).into());
+      rebuilt.push(CstNewline::new(arena, newline_kind).into());
       next_insert = insert_after.pop();
     }
   }
@@ -3453,7 +3200,11 @@ fn is_line_comment(node: &CstNode) -> bool {
 }
 
 fn comment_has_newline(comment: &CstComment) -> bool {
-  comment.0.borrow().value.contains(['\n', '\r'])
+  let arena = comment.0.arena.borrow();
+  match &arena.nodes[comment.0.id.0].data {
+    NodeData::Comment(v) => v.contains(['\n', '\r']),
+    _ => unreachable!(),
+  }
 }
 
 fn is_multiline_comment(node: &CstNode) -> bool {
@@ -3596,7 +3347,10 @@ fn remove_comma_separated(node: CstNode) {
     && let Some(parent) = &parent
   {
     let mut index = node.child_index();
-    parent.raw_insert_child(Some(&mut index), CstWhitespace::new(" ".to_string()).into());
+    parent.raw_insert_child(
+      Some(&mut index),
+      CstWhitespace::new(parent.arena(), " ".to_string()).into(),
+    );
   }
 
   node.remove_raw();
@@ -3784,12 +3538,13 @@ fn insert_or_append_to_container(
       InsertValue::Value(v) => v.force_multiline(),
       InsertValue::Property(..) => true,
     };
+  let arena = container.arena();
   let mut insert_index: usize;
   let inserted_node: CstNode;
   if let Some(previous_node) = previous_node {
     if previous_node.trailing_comma().is_none() {
       let mut index = previous_node.child_index() + 1;
-      container.raw_insert_child(Some(&mut index), CstToken::new(',').into());
+      container.raw_insert_child(Some(&mut index), CstToken::new(arena, ',').into());
     }
 
     let trailing_comma: CstNode = previous_node.trailing_comma().unwrap().into();
@@ -3797,12 +3552,15 @@ fn insert_or_append_to_container(
     if force_multiline {
       container.raw_insert_children(
         Some(&mut insert_index),
-        newline_and_indent(style_info.newline_kind, &child_indents.current_indent),
+        newline_and_indent(arena, style_info.newline_kind, &child_indents.current_indent),
       );
       container.raw_insert_value_with_internal_indent(Some(&mut insert_index), value, &style_info, &child_indents);
       inserted_node = container.child_at_index(insert_index - 1).unwrap();
     } else {
-      container.raw_insert_child(Some(&mut insert_index), CstWhitespace::new(" ".to_string()).into());
+      container.raw_insert_child(
+        Some(&mut insert_index),
+        CstWhitespace::new(arena, " ".to_string()).into(),
+      );
       container.raw_insert_value_with_internal_indent(Some(&mut insert_index), value, &style_info, &child_indents);
       inserted_node = container.child_at_index(insert_index - 1).unwrap();
     }
@@ -3837,7 +3595,7 @@ fn insert_or_append_to_container(
     if force_multiline {
       container.raw_insert_children(
         Some(&mut insert_index),
-        newline_and_indent(style_info.newline_kind, &child_indents.current_indent),
+        newline_and_indent(arena, style_info.newline_kind, &child_indents.current_indent),
       );
       container.raw_insert_value_with_internal_indent(Some(&mut insert_index), value, &style_info, &child_indents);
       inserted_node = container.child_at_index(insert_index - 1).unwrap();
@@ -3848,7 +3606,7 @@ fn insert_or_append_to_container(
   }
 
   if next_node.is_some() {
-    container.raw_insert_children(Some(&mut insert_index), vec![CstToken::new(',').into()]);
+    container.raw_insert_child(Some(&mut insert_index), CstToken::new(arena, ',').into());
 
     if force_multiline {
       let comma_token = container.child_at_index(insert_index - 1).unwrap();
@@ -3860,18 +3618,21 @@ fn insert_or_append_to_container(
         }
         container.raw_insert_children(
           Some(&mut insert_index),
-          newline_and_indent(style_info.newline_kind, &child_indents.current_indent),
+          newline_and_indent(arena, style_info.newline_kind, &child_indents.current_indent),
         );
       }
     } else if !container
       .child_at_index(insert_index)
       .is_some_and(|n| n.is_whitespace())
     {
-      container.raw_insert_child(Some(&mut insert_index), CstWhitespace::new(" ".to_string()).into());
+      container.raw_insert_child(
+        Some(&mut insert_index),
+        CstWhitespace::new(arena, " ".to_string()).into(),
+      );
     }
   } else {
     if style_info.uses_trailing_commas && force_multiline {
-      container.raw_insert_children(Some(&mut insert_index), vec![CstToken::new(',').into()]);
+      container.raw_insert_child(Some(&mut insert_index), CstToken::new(arena, ',').into());
     }
     if elements.is_empty() && force_multiline {
       while let Some(next) = container.child_at_index(insert_index)
@@ -3882,188 +3643,13 @@ fn insert_or_append_to_container(
       if !has_separating_newline(container.child_at_index(insert_index - 1).unwrap().next_siblings()) {
         container.raw_insert_children(
           Some(&mut insert_index),
-          newline_and_indent(style_info.newline_kind, &indents.current_indent),
+          newline_and_indent(arena, style_info.newline_kind, &indents.current_indent),
         );
       }
     }
   }
 
   inserted_node
-}
-
-fn fmt_container_inner(root: &Rc<RefCell<CstChildrenInner>>, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-  let mut stack = vec![(Rc::clone(root), 0usize)];
-  while let Some((container, index)) = stack.last_mut() {
-    let next_container = {
-      let borrowed = container.borrow();
-      let children = &borrowed.value;
-      let mut next = None;
-      while *index < children.len() {
-        let child = &children[*index];
-        *index += 1;
-        match child {
-          CstNode::Leaf(leaf) => leaf.fmt(f)?,
-          CstNode::Container(child_container) => {
-            next = Some(Rc::clone(child_container.inner()));
-            break;
-          }
-        }
-      }
-      next
-    };
-    if let Some(child_inner) = next_container {
-      stack.push((child_inner, 0));
-    } else {
-      stack.pop();
-    }
-  }
-  Ok(())
-}
-
-#[cfg(feature = "serde_json")]
-fn cst_node_to_serde_value(node: CstNode) -> Option<serde_json::Value> {
-  enum SerdeFrame {
-    Object {
-      map: serde_json::map::Map<String, serde_json::Value>,
-      properties: std::vec::IntoIter<CstObjectProp>,
-      pending_key: Option<String>,
-    },
-    Array {
-      elements: Vec<serde_json::Value>,
-      remaining: std::vec::IntoIter<CstNode>,
-    },
-  }
-
-  fn resolve_node(mut node: CstNode) -> Option<Result<serde_json::Value, SerdeFrame>> {
-    loop {
-      match node {
-        CstNode::Leaf(leaf) => return leaf.to_serde_value().map(Ok),
-        CstNode::Container(CstContainerNode::Root(root)) => node = root.value()?,
-        CstNode::Container(CstContainerNode::ObjectProp(prop)) => node = prop.value()?,
-        CstNode::Container(CstContainerNode::Object(obj)) => {
-          return Some(Err(SerdeFrame::Object {
-            map: serde_json::map::Map::new(),
-            properties: obj.properties().into_iter(),
-            pending_key: None,
-          }));
-        }
-        CstNode::Container(CstContainerNode::Array(arr)) => {
-          let remaining = arr.elements();
-          let capacity = remaining.len();
-          return Some(Err(SerdeFrame::Array {
-            elements: Vec::with_capacity(capacity),
-            remaining: remaining.into_iter(),
-          }));
-        }
-      }
-    }
-  }
-
-  let mut stack = Vec::new();
-  let mut completed: Option<Option<serde_json::Value>> = match resolve_node(node) {
-    None => return None,
-    Some(Ok(value)) => return Some(value),
-    Some(Err(frame)) => {
-      stack.push(frame);
-      None
-    }
-  };
-
-  loop {
-    if let Some(child_result) = completed.take() {
-      let Some(parent) = stack.last_mut() else {
-        return child_result;
-      };
-      match parent {
-        SerdeFrame::Object { map, pending_key, .. } => {
-          let key = pending_key.take().unwrap();
-          if let Some(value) = child_result {
-            map.insert(key, value);
-          }
-        }
-        SerdeFrame::Array { elements, .. } => {
-          if let Some(value) = child_result {
-            elements.push(value);
-          } else {
-            stack.pop();
-            completed = Some(None);
-            continue;
-          }
-        }
-      }
-    }
-
-    let Some(frame) = stack.last_mut() else {
-      unreachable!();
-    };
-
-    match frame {
-      SerdeFrame::Object {
-        map,
-        properties,
-        pending_key,
-      } => {
-        let mut next_frame = None;
-        for prop in properties.by_ref() {
-          let Some(name) = prop.decoded_name() else {
-            continue;
-          };
-          let Some(value_node) = prop.value() else {
-            continue;
-          };
-          match resolve_node(value_node) {
-            None => continue,
-            Some(Ok(value)) => {
-              map.insert(name, value);
-            }
-            Some(Err(child_frame)) => {
-              *pending_key = Some(name);
-              next_frame = Some(child_frame);
-              break;
-            }
-          }
-        }
-        if let Some(child_frame) = next_frame {
-          stack.push(child_frame);
-        } else {
-          let Some(SerdeFrame::Object { map, .. }) = stack.pop() else {
-            unreachable!();
-          };
-          completed = Some(Some(serde_json::Value::Object(map)));
-        }
-      }
-      SerdeFrame::Array { elements, remaining } => {
-        let mut next_frame = None;
-        let mut failed = false;
-        for elem in remaining.by_ref() {
-          match resolve_node(elem) {
-            None => {
-              failed = true;
-              break;
-            }
-            Some(Ok(value)) => {
-              elements.push(value);
-            }
-            Some(Err(child_frame)) => {
-              next_frame = Some(child_frame);
-              break;
-            }
-          }
-        }
-        if failed {
-          stack.pop();
-          completed = Some(None);
-        } else if let Some(child_frame) = next_frame {
-          stack.push(child_frame);
-        } else {
-          let Some(SerdeFrame::Array { elements, .. }) = stack.pop() else {
-            unreachable!();
-          };
-          completed = Some(Some(serde_json::Value::Array(elements)));
-        }
-      }
-    }
-  }
 }
 
 fn set_trailing_commas(mode: TrailingCommaMode, container: CstContainerNode) {
@@ -4084,7 +3670,7 @@ fn set_trailing_commas(mode: TrailingCommaMode, container: CstContainerNode) {
       if should_have_trailing_comma {
         if last.trailing_comma().is_none() {
           let mut insert_index = last.child_index() + 1;
-          parent.raw_insert_child(Some(&mut insert_index), CstToken::new(',').into());
+          parent.raw_insert_child(Some(&mut insert_index), CstToken::new(parent.arena(), ',').into());
         }
       } else if let Some(trailing_comma) = last.trailing_comma() {
         trailing_comma.remove();
@@ -4188,6 +3774,7 @@ fn ensure_multiline(container: &CstContainerNode) -> bool {
     .map(|r| r.newline_kind())
     .unwrap_or(CstNewlineKind::LineFeed);
 
+  let arena = container.arena();
   let mut new_children = Vec::with_capacity(children.len() * 2 + 2);
   let mut iter = children.into_iter();
   let (Some(open), Some(close)) = (iter.next(), iter.next_back()) else {
@@ -4201,9 +3788,9 @@ fn ensure_multiline(container: &CstContainerNode) -> bool {
       continue;
     }
 
-    new_children.push(CstNewline::new(newline_kind).into());
+    new_children.push(CstNewline::new(arena, newline_kind).into());
     if !child_indents.current_indent.is_empty() {
-      new_children.push(CstWhitespace::new(child_indents.current_indent.clone()).into());
+      new_children.push(CstWhitespace::new(arena, child_indents.current_indent.clone()).into());
     }
     new_children.push(child);
 
@@ -4224,9 +3811,9 @@ fn ensure_multiline(container: &CstContainerNode) -> bool {
   }
 
   // insert the last newline
-  new_children.push(CstNewline::new(newline_kind).into());
+  new_children.push(CstNewline::new(arena, newline_kind).into());
   if !indents.current_indent.is_empty() {
-    new_children.push(CstWhitespace::new(indents.current_indent).into());
+    new_children.push(CstWhitespace::new(arena, indents.current_indent).into());
   }
   new_children.push(close);
 
@@ -4267,13 +3854,13 @@ impl Indents {
   }
 }
 
-fn newline_and_indent(newline_kind: CstNewlineKind, indent: &str) -> Vec<CstNode> {
+fn newline_and_indent(arena: &ArenaRef, newline_kind: CstNewlineKind, indent: &str) -> Vec<CstNode> {
   if indent.is_empty() {
-    vec![CstNewline::new(newline_kind).into()]
+    vec![CstNewline::new(arena, newline_kind).into()]
   } else {
     vec![
-      CstNewline::new(newline_kind).into(),
-      CstWhitespace::new(indent.to_string()).into(),
+      CstNewline::new(arena, newline_kind).into(),
+      CstWhitespace::new(arena, indent.to_string()).into(),
     ]
   }
 }
@@ -4391,9 +3978,7 @@ struct AncestorIterator {
 
 impl AncestorIterator {
   pub fn new(node: CstNode) -> Self {
-    Self {
-      next: node.parent_info().map(|i| i.parent.as_container_node()),
-    }
+    Self { next: node.parent() }
   }
 }
 
@@ -4402,7 +3987,7 @@ impl Iterator for AncestorIterator {
 
   fn next(&mut self) -> Option<Self::Item> {
     let next = self.next.take()?;
-    self.next = next.parent_info().map(|i| i.parent.as_container_node());
+    self.next = next.parent();
     Some(next)
   }
 }
@@ -4453,6 +4038,816 @@ impl Iterator for PreviousSiblingIterator {
     self.previous = previous_sibling.previous_sibling();
     Some(previous_sibling)
   }
+}
+
+const ROOT_NODE_ID: NodeId = NodeId(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NodeId(usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParentInfo {
+  parent: NodeId,
+  child_index: usize,
+}
+
+type ArenaRef = Rc<RefCell<CstArena>>;
+
+#[derive(Clone)]
+struct NodeHandle {
+  arena: ArenaRef,
+  id: NodeId,
+}
+
+impl NodeHandle {
+  fn new(arena: &ArenaRef, id: NodeId) -> Self {
+    Self {
+      arena: Rc::clone(arena),
+      id,
+    }
+  }
+}
+
+struct NodeEntry {
+  parent: Option<ParentInfo>,
+  data: NodeData,
+}
+
+enum NodeData {
+  Root(Vec<NodeId>),
+  Object(Vec<NodeId>),
+  ObjectProp(Vec<NodeId>),
+  Array(Vec<NodeId>),
+  BooleanLit(bool),
+  NullKeyword,
+  NumberLit(String),
+  StringLit(String),
+  WordLit(String),
+  Token(char),
+  Whitespace(String),
+  Newline(CstNewlineKind),
+  Comment(String),
+}
+
+// append-only arena so detached handles remain valid until all handles to the CST drop
+struct CstArena {
+  nodes: Vec<NodeEntry>,
+}
+
+impl CstArena {
+  fn with_capacity(capacity: usize) -> Self {
+    let mut nodes = Vec::with_capacity(capacity.max(1));
+    nodes.push(NodeEntry {
+      parent: None,
+      data: NodeData::Root(Vec::new()),
+    });
+    Self { nodes }
+  }
+
+  fn alloc(&mut self, data: NodeData) -> NodeId {
+    let id = NodeId(self.nodes.len());
+    self.nodes.push(NodeEntry { parent: None, data });
+    id
+  }
+
+  fn children(&self, id: NodeId) -> &[NodeId] {
+    match &self.nodes[id.0].data {
+      NodeData::Root(children)
+      | NodeData::Object(children)
+      | NodeData::ObjectProp(children)
+      | NodeData::Array(children) => children,
+      _ => unreachable!("expected container node"),
+    }
+  }
+
+  fn children_mut(&mut self, id: NodeId) -> &mut Vec<NodeId> {
+    match &mut self.nodes[id.0].data {
+      NodeData::Root(children)
+      | NodeData::Object(children)
+      | NodeData::ObjectProp(children)
+      | NodeData::Array(children) => children,
+      _ => unreachable!("expected container node"),
+    }
+  }
+
+  fn is_trivia(&self, id: NodeId) -> bool {
+    matches!(
+      self.nodes[id.0].data,
+      NodeData::Whitespace(_) | NodeData::Newline(_) | NodeData::Comment(_)
+    )
+  }
+
+  fn is_token(&self, id: NodeId) -> bool {
+    matches!(self.nodes[id.0].data, NodeData::Token(_))
+  }
+
+  fn is_element(&self, id: NodeId) -> bool {
+    !self.is_trivia(id) && !self.is_token(id)
+  }
+
+  fn is_connected_to_root(&self, mut id: NodeId) -> bool {
+    while let Some(info) = self.nodes[id.0].parent {
+      id = info.parent;
+    }
+    id == ROOT_NODE_ID
+  }
+
+  fn node(&self, arena: &ArenaRef, id: NodeId) -> CstNode {
+    match &self.nodes[id.0].data {
+      NodeData::Root(_) => CstNode::Container(CstContainerNode::Root(CstRootNode(Rc::clone(arena)))),
+      NodeData::Object(_) => CstNode::Container(CstContainerNode::Object(CstObject(NodeHandle::new(arena, id)))),
+      NodeData::ObjectProp(_) => {
+        CstNode::Container(CstContainerNode::ObjectProp(CstObjectProp(NodeHandle::new(arena, id))))
+      }
+      NodeData::Array(_) => CstNode::Container(CstContainerNode::Array(CstArray(NodeHandle::new(arena, id)))),
+      NodeData::BooleanLit(_) => CstNode::Leaf(CstLeafNode::BooleanLit(CstBooleanLit(NodeHandle::new(arena, id)))),
+      NodeData::NullKeyword => CstNode::Leaf(CstLeafNode::NullKeyword(CstNullKeyword(NodeHandle::new(arena, id)))),
+      NodeData::NumberLit(_) => CstNode::Leaf(CstLeafNode::NumberLit(CstNumberLit(NodeHandle::new(arena, id)))),
+      NodeData::StringLit(_) => CstNode::Leaf(CstLeafNode::StringLit(CstStringLit(NodeHandle::new(arena, id)))),
+      NodeData::WordLit(_) => CstNode::Leaf(CstLeafNode::WordLit(CstWordLit(NodeHandle::new(arena, id)))),
+      NodeData::Token(_) => CstNode::Leaf(CstLeafNode::Token(CstToken(NodeHandle::new(arena, id)))),
+      NodeData::Whitespace(_) => CstNode::Leaf(CstLeafNode::Whitespace(CstWhitespace(NodeHandle::new(arena, id)))),
+      NodeData::Newline(_) => CstNode::Leaf(CstLeafNode::Newline(CstNewline(NodeHandle::new(arena, id)))),
+      NodeData::Comment(_) => CstNode::Leaf(CstLeafNode::Comment(CstComment(NodeHandle::new(arena, id)))),
+    }
+  }
+
+  fn container_node(&self, arena: &ArenaRef, id: NodeId) -> CstContainerNode {
+    match &self.nodes[id.0].data {
+      NodeData::Root(_) => CstContainerNode::Root(CstRootNode(Rc::clone(arena))),
+      NodeData::Object(_) => CstContainerNode::Object(CstObject(NodeHandle::new(arena, id))),
+      NodeData::ObjectProp(_) => CstContainerNode::ObjectProp(CstObjectProp(NodeHandle::new(arena, id))),
+      NodeData::Array(_) => CstContainerNode::Array(CstArray(NodeHandle::new(arena, id))),
+      _ => unreachable!("parent node must be a container"),
+    }
+  }
+
+  fn root_value_id(&self) -> Option<NodeId> {
+    self
+      .children(ROOT_NODE_ID)
+      .iter()
+      .copied()
+      .find(|&id| !self.is_trivia(id))
+  }
+
+  fn prop_name_index_and_id(&self, prop_id: NodeId) -> Option<(usize, NodeId)> {
+    for (index, &child_id) in self.children(prop_id).iter().enumerate() {
+      match &self.nodes[child_id.0].data {
+        NodeData::StringLit(_) | NodeData::WordLit(_) => return Some((index, child_id)),
+        NodeData::Token(':') => return None,
+        _ => {
+          // someone may have manipulated this object such that this is no longer there
+        }
+      }
+    }
+    None
+  }
+
+  fn prop_name_id(&self, prop_id: NodeId) -> Option<NodeId> {
+    self.prop_name_index_and_id(prop_id).map(|(_, id)| id)
+  }
+
+  fn prop_decoded_name(&self, prop_id: NodeId) -> Option<String> {
+    let name_id = self.prop_name_id(prop_id)?;
+    match &self.nodes[name_id.0].data {
+      NodeData::StringLit(raw) => crate::string::parse_string(raw).ok().map(|s| s.into_owned()),
+      NodeData::WordLit(word) => Some(word.clone()),
+      _ => None,
+    }
+  }
+
+  fn prop_has_name(&self, prop_id: NodeId, name: &str) -> bool {
+    let Some(name_id) = self.prop_name_id(prop_id) else {
+      return false;
+    };
+    match &self.nodes[name_id.0].data {
+      NodeData::StringLit(raw) => crate::string::parse_string(raw).ok().as_deref() == Some(name),
+      NodeData::WordLit(word) => word == name,
+      _ => false,
+    }
+  }
+
+  fn prop_value_id(&self, prop_id: NodeId) -> Option<NodeId> {
+    let (name_index, _) = self.prop_name_index_and_id(prop_id)?;
+    let mut children = self.children(prop_id)[name_index + 1..].iter().copied();
+
+    // first, skip over the colon token
+    for child_id in children.by_ref() {
+      if matches!(self.nodes[child_id.0].data, NodeData::Token(':')) {
+        break;
+      }
+    }
+
+    // now find the value
+    for child_id in children {
+      match &self.nodes[child_id.0].data {
+        NodeData::BooleanLit(_)
+        | NodeData::NullKeyword
+        | NodeData::NumberLit(_)
+        | NodeData::StringLit(_)
+        | NodeData::WordLit(_)
+        | NodeData::Object(_)
+        | NodeData::Array(_) => return Some(child_id),
+        NodeData::Root(_) | NodeData::ObjectProp(_) => return None,
+        NodeData::Token(_) | NodeData::Whitespace(_) | NodeData::Newline(_) | NodeData::Comment(_) => {
+          // ignore
+        }
+      }
+    }
+    None
+  }
+
+  fn reindex_children_from(&mut self, parent_id: NodeId, start: usize) {
+    let len = self.children(parent_id).len();
+    for i in start..len {
+      let child_id = self.children(parent_id)[i];
+      self.nodes[child_id.0].parent = Some(ParentInfo {
+        parent: parent_id,
+        child_index: i,
+      });
+    }
+  }
+
+  fn append_child(&mut self, parent_id: NodeId, child_id: NodeId) {
+    let child_index = {
+      let children = self.children_mut(parent_id);
+      let index = children.len();
+      children.push(child_id);
+      index
+    };
+    self.nodes[child_id.0].parent = Some(ParentInfo {
+      parent: parent_id,
+      child_index,
+    });
+  }
+
+  fn insert_child(&mut self, parent_id: NodeId, index: Option<&mut usize>, child_id: NodeId) {
+    match index {
+      Some(index) => {
+        let insert_index = *index;
+        *index += 1;
+        self.children_mut(parent_id).insert(insert_index, child_id);
+        self.reindex_children_from(parent_id, insert_index);
+      }
+      None => self.append_child(parent_id, child_id),
+    }
+  }
+
+  fn insert_children(&mut self, parent_id: NodeId, index: Option<&mut usize>, child_ids: Vec<NodeId>) {
+    if child_ids.is_empty() {
+      return;
+    }
+
+    let insert_index = {
+      let children = self.children_mut(parent_id);
+      let insert_index = index.as_ref().map(|i| **i).unwrap_or(children.len());
+      if let Some(i) = index {
+        *i += child_ids.len();
+      }
+      children.splice(insert_index..insert_index, child_ids);
+      insert_index
+    };
+
+    self.reindex_children_from(parent_id, insert_index);
+  }
+
+  fn set_children(&mut self, parent_id: NodeId, new_children: Vec<NodeId>) {
+    let old = std::mem::replace(self.children_mut(parent_id), new_children);
+    // a child that isn't in the new list has left the tree, so it loses its parent
+    for old_id in old {
+      self.nodes[old_id.0].parent = None;
+    }
+    self.reindex_children_from(parent_id, 0);
+  }
+
+  fn clear_children(&mut self, parent_id: NodeId) {
+    let children = std::mem::take(self.children_mut(parent_id));
+    for child_id in children {
+      self.nodes[child_id.0].parent = None;
+    }
+  }
+
+  fn remove_child_set_no_parent(&mut self, parent_id: NodeId, index: usize) {
+    let removed = {
+      let children = self.children_mut(parent_id);
+      if index < children.len() {
+        Some(children.remove(index))
+      } else {
+        None
+      }
+    };
+    if let Some(child_id) = removed {
+      self.nodes[child_id.0].parent = None;
+      self.reindex_children_from(parent_id, index);
+    }
+  }
+
+  fn append_newline_and_indent(&mut self, parent_id: NodeId, newline_kind: CstNewlineKind, indent: &str) {
+    let nl = self.alloc(NodeData::Newline(newline_kind));
+    self.append_child(parent_id, nl);
+    if !indent.is_empty() {
+      let ws = self.alloc(NodeData::Whitespace(indent.to_string()));
+      self.append_child(parent_id, ws);
+    }
+  }
+
+  fn insert_value_with_internal_indent(
+    &mut self,
+    parent_id: NodeId,
+    insert_index: Option<&mut usize>,
+    value: InsertValue,
+    style_info: &StyleInfo,
+    indents: &Indents,
+  ) {
+    let mut stack = Vec::new();
+    let initial_frame = match value {
+      InsertValue::Value(value) => self.push_input_value(parent_id, insert_index, value, style_info, indents),
+      InsertValue::Property(prop_name, value) => {
+        self.push_input_property(parent_id, insert_index, prop_name, value, style_info, indents)
+      }
+    };
+    if let Some(frame) = initial_frame {
+      stack.push(frame);
+    }
+
+    while let Some(frame) = stack.last_mut() {
+      let next_frame = match frame {
+        InsertFrame::Array {
+          array_id,
+          elements,
+          is_multiline,
+          outer_indent,
+          child_indents,
+        } => {
+          let array_id = *array_id;
+          let is_multiline = *is_multiline;
+          if let Some(elem) = elements.next() {
+            if is_multiline {
+              self.append_newline_and_indent(array_id, style_info.newline_kind, &child_indents.current_indent);
+            }
+            let next_frame = self.push_input_value(array_id, None, elem, style_info, child_indents);
+            if style_info.uses_trailing_commas && is_multiline || elements.peek().is_some() {
+              let comma = self.alloc(NodeData::Token(','));
+              self.append_child(array_id, comma);
+              if !is_multiline {
+                let space = self.alloc(NodeData::Whitespace(" ".to_string()));
+                self.append_child(array_id, space);
+              }
+            }
+            next_frame
+          } else {
+            if is_multiline {
+              self.append_newline_and_indent(array_id, style_info.newline_kind, outer_indent);
+            }
+            let close = self.alloc(NodeData::Token(']'));
+            self.append_child(array_id, close);
+            stack.pop();
+            continue;
+          }
+        }
+        InsertFrame::Object {
+          object_id,
+          properties,
+          outer_indent,
+          child_indents,
+        } => {
+          let object_id = *object_id;
+          if let Some((prop_name, prop_value)) = properties.next() {
+            self.append_newline_and_indent(object_id, style_info.newline_kind, &child_indents.current_indent);
+            let next_frame =
+              self.push_input_property(object_id, None, &prop_name, prop_value, style_info, child_indents);
+            if style_info.uses_trailing_commas || properties.peek().is_some() {
+              let comma = self.alloc(NodeData::Token(','));
+              self.append_child(object_id, comma);
+            }
+            next_frame
+          } else {
+            self.append_newline_and_indent(object_id, style_info.newline_kind, outer_indent);
+            let close = self.alloc(NodeData::Token('}'));
+            self.append_child(object_id, close);
+            stack.pop();
+            continue;
+          }
+        }
+      };
+
+      if let Some(next_frame) = next_frame {
+        stack.push(next_frame);
+      }
+    }
+  }
+
+  fn push_input_value(
+    &mut self,
+    parent_id: NodeId,
+    insert_index: Option<&mut usize>,
+    value: CstInputValue,
+    style_info: &StyleInfo,
+    indents: &Indents,
+  ) -> Option<InsertFrame> {
+    let is_multiline = value.force_multiline();
+    match value {
+      CstInputValue::Null => {
+        let id = self.alloc(NodeData::NullKeyword);
+        self.insert_child(parent_id, insert_index, id);
+        None
+      }
+      CstInputValue::Bool(value) => {
+        let id = self.alloc(NodeData::BooleanLit(value));
+        self.insert_child(parent_id, insert_index, id);
+        None
+      }
+      CstInputValue::Number(value) => {
+        let id = self.alloc(NodeData::NumberLit(value));
+        self.insert_child(parent_id, insert_index, id);
+        None
+      }
+      CstInputValue::String(value) => {
+        let id = self.alloc(NodeData::StringLit(escape_string_lit(&value)));
+        self.insert_child(parent_id, insert_index, id);
+        None
+      }
+      CstInputValue::Array(elements) => {
+        let array_id = self.alloc(NodeData::Array(Vec::new()));
+        self.insert_child(parent_id, insert_index, array_id);
+        let open = self.alloc(NodeData::Token('['));
+        self.append_child(array_id, open);
+        if elements.is_empty() {
+          if is_multiline {
+            self.append_newline_and_indent(array_id, style_info.newline_kind, &indents.current_indent);
+          }
+          let close = self.alloc(NodeData::Token(']'));
+          self.append_child(array_id, close);
+          None
+        } else {
+          Some(InsertFrame::Array {
+            array_id,
+            elements: elements.into_iter().peekable(),
+            is_multiline,
+            outer_indent: indents.current_indent.clone(),
+            child_indents: indents.indent(),
+          })
+        }
+      }
+      CstInputValue::Object(properties) => {
+        let object_id = self.alloc(NodeData::Object(Vec::new()));
+        self.insert_child(parent_id, insert_index, object_id);
+        let open = self.alloc(NodeData::Token('{'));
+        self.append_child(object_id, open);
+        if properties.is_empty() {
+          let close = self.alloc(NodeData::Token('}'));
+          self.append_child(object_id, close);
+          None
+        } else {
+          Some(InsertFrame::Object {
+            object_id,
+            properties: properties.into_iter().peekable(),
+            outer_indent: indents.current_indent.clone(),
+            child_indents: indents.indent(),
+          })
+        }
+      }
+    }
+  }
+
+  fn push_input_property(
+    &mut self,
+    parent_id: NodeId,
+    insert_index: Option<&mut usize>,
+    prop_name: &str,
+    value: CstInputValue,
+    style_info: &StyleInfo,
+    indents: &Indents,
+  ) -> Option<InsertFrame> {
+    let name = self.alloc(NodeData::StringLit(escape_string_lit(prop_name)));
+    let colon = self.alloc(NodeData::Token(':'));
+    let space = self.alloc(NodeData::Whitespace(" ".to_string()));
+    let prop_id = self.alloc(NodeData::ObjectProp(vec![name, colon, space]));
+    self.reindex_children_from(prop_id, 0);
+    self.insert_child(parent_id, insert_index, prop_id);
+    self.push_input_value(prop_id, None, value, style_info, indents)
+  }
+
+  fn fmt_node<W: Write>(&self, id: NodeId, f: &mut W) -> std::fmt::Result {
+    match &self.nodes[id.0].data {
+      NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
+        let mut stack = vec![(id, 0usize)];
+        while let Some((container_id, index)) = stack.last_mut() {
+          let children = self.children(*container_id);
+          let mut next = None;
+          while *index < children.len() {
+            let child_id = children[*index];
+            *index += 1;
+            match &self.nodes[child_id.0].data {
+              NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
+                next = Some(child_id);
+                break;
+              }
+              leaf => write_leaf(leaf, f)?,
+            }
+          }
+          if let Some(child_id) = next {
+            stack.push((child_id, 0));
+          } else {
+            stack.pop();
+          }
+        }
+        Ok(())
+      }
+      leaf => write_leaf(leaf, f),
+    }
+  }
+
+  fn fmt_debug(&self, id: NodeId, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match &self.nodes[id.0].data {
+      NodeData::Root(_) => f
+        .debug_struct("CstRootNode")
+        .field("text", &DebugArenaText(self, id))
+        .finish(),
+      NodeData::Object(_) => f
+        .debug_struct("CstObject")
+        .field("text", &DebugArenaText(self, id))
+        .finish(),
+      NodeData::ObjectProp(_) => f
+        .debug_struct("CstObjectProp")
+        .field("text", &DebugArenaText(self, id))
+        .finish(),
+      NodeData::Array(_) => f
+        .debug_struct("CstArray")
+        .field("text", &DebugArenaText(self, id))
+        .finish(),
+      NodeData::BooleanLit(v) => f.debug_tuple("CstBooleanLit").field(v).finish(),
+      NodeData::NullKeyword => f.write_str("CstNullKeyword"),
+      NodeData::NumberLit(v) => f.debug_tuple("CstNumberLit").field(v).finish(),
+      NodeData::StringLit(v) => f.debug_tuple("CstStringLit").field(v).finish(),
+      NodeData::WordLit(v) => f.debug_tuple("CstWordLit").field(v).finish(),
+      NodeData::Token(c) => f.debug_tuple("CstToken").field(c).finish(),
+      NodeData::Whitespace(v) => f.debug_tuple("CstWhitespace").field(v).finish(),
+      NodeData::Newline(k) => f.debug_tuple("CstNewline").field(k).finish(),
+      NodeData::Comment(v) => f.debug_tuple("CstComment").field(v).finish(),
+    }
+  }
+
+  #[cfg(feature = "serde_json")]
+  fn to_serde_value(&self, root_id: NodeId) -> Option<serde_json::Value> {
+    enum SerdeFrame<'a> {
+      Object {
+        map: serde_json::map::Map<String, serde_json::Value>,
+        children: std::slice::Iter<'a, NodeId>,
+        pending_key: Option<String>,
+      },
+      Array {
+        elements: Vec<serde_json::Value>,
+        children: std::slice::Iter<'a, NodeId>,
+      },
+    }
+
+    fn resolve_node<'a>(arena: &'a CstArena, mut id: NodeId) -> Option<Result<serde_json::Value, SerdeFrame<'a>>> {
+      loop {
+        match &arena.nodes[id.0].data {
+          NodeData::BooleanLit(v) => return Some(Ok(serde_json::Value::Bool(*v))),
+          NodeData::NullKeyword => return Some(Ok(serde_json::Value::Null)),
+          NodeData::NumberLit(raw) => return Some(Ok(crate::common::number_str_to_serde_value(raw))),
+          NodeData::StringLit(raw) => {
+            return crate::string::parse_string(raw)
+              .ok()
+              .map(|s| Ok(serde_json::Value::String(s.into_owned())));
+          }
+          NodeData::WordLit(_)
+          | NodeData::Token(_)
+          | NodeData::Whitespace(_)
+          | NodeData::Newline(_)
+          | NodeData::Comment(_) => return None,
+          NodeData::Root(_) => id = arena.root_value_id()?,
+          NodeData::ObjectProp(_) => id = arena.prop_value_id(id)?,
+          NodeData::Object(children) => {
+            return Some(Err(SerdeFrame::Object {
+              map: serde_json::map::Map::new(),
+              children: children.iter(),
+              pending_key: None,
+            }));
+          }
+          NodeData::Array(children) => {
+            let capacity = children.iter().filter(|&&cid| arena.is_element(cid)).count();
+            return Some(Err(SerdeFrame::Array {
+              elements: Vec::with_capacity(capacity),
+              children: children.iter(),
+            }));
+          }
+        }
+      }
+    }
+
+    let mut stack = Vec::new();
+    let mut completed: Option<Option<serde_json::Value>> = match resolve_node(self, root_id) {
+      None => return None,
+      Some(Ok(value)) => return Some(value),
+      Some(Err(frame)) => {
+        stack.push(frame);
+        None
+      }
+    };
+
+    loop {
+      if let Some(child_result) = completed.take() {
+        let Some(parent) = stack.last_mut() else {
+          return child_result;
+        };
+        match parent {
+          SerdeFrame::Object { map, pending_key, .. } => {
+            let key = pending_key.take().unwrap();
+            if let Some(value) = child_result {
+              map.insert(key, value);
+            }
+          }
+          SerdeFrame::Array { elements, .. } => {
+            if let Some(value) = child_result {
+              elements.push(value);
+            } else {
+              stack.pop();
+              completed = Some(None);
+              continue;
+            }
+          }
+        }
+      }
+
+      let Some(frame) = stack.last_mut() else {
+        unreachable!();
+      };
+
+      match frame {
+        SerdeFrame::Object {
+          map,
+          children,
+          pending_key,
+        } => {
+          let mut next_frame = None;
+          for &child_id in children.by_ref() {
+            if !matches!(self.nodes[child_id.0].data, NodeData::ObjectProp(_)) {
+              continue;
+            }
+            let Some(name) = self.prop_decoded_name(child_id) else {
+              continue;
+            };
+            let Some(value_id) = self.prop_value_id(child_id) else {
+              continue;
+            };
+            match resolve_node(self, value_id) {
+              None => continue,
+              Some(Ok(value)) => {
+                map.insert(name, value);
+              }
+              Some(Err(child_frame)) => {
+                *pending_key = Some(name);
+                next_frame = Some(child_frame);
+                break;
+              }
+            }
+          }
+          if let Some(child_frame) = next_frame {
+            stack.push(child_frame);
+          } else {
+            let Some(SerdeFrame::Object { map, .. }) = stack.pop() else {
+              unreachable!();
+            };
+            completed = Some(Some(serde_json::Value::Object(map)));
+          }
+        }
+        SerdeFrame::Array { elements, children } => {
+          let mut next_frame = None;
+          let mut failed = false;
+          for &child_id in children.by_ref() {
+            if !self.is_element(child_id) {
+              continue;
+            }
+            match resolve_node(self, child_id) {
+              None => {
+                failed = true;
+                break;
+              }
+              Some(Ok(value)) => {
+                elements.push(value);
+              }
+              Some(Err(child_frame)) => {
+                next_frame = Some(child_frame);
+                break;
+              }
+            }
+          }
+          if failed {
+            stack.pop();
+            completed = Some(None);
+          } else if let Some(child_frame) = next_frame {
+            stack.push(child_frame);
+          } else {
+            let Some(SerdeFrame::Array { elements, .. }) = stack.pop() else {
+              unreachable!();
+            };
+            completed = Some(Some(serde_json::Value::Array(elements)));
+          }
+        }
+      }
+    }
+  }
+}
+
+enum InsertFrame {
+  Array {
+    array_id: NodeId,
+    elements: std::iter::Peekable<std::vec::IntoIter<CstInputValue>>,
+    is_multiline: bool,
+    outer_indent: String,
+    child_indents: Indents,
+  },
+  Object {
+    object_id: NodeId,
+    properties: std::iter::Peekable<std::vec::IntoIter<(String, CstInputValue)>>,
+    outer_indent: String,
+    child_indents: Indents,
+  },
+}
+
+fn write_leaf<W: Write>(data: &NodeData, f: &mut W) -> std::fmt::Result {
+  match data {
+    NodeData::BooleanLit(v) => f.write_str(if *v { "true" } else { "false" }),
+    NodeData::NullKeyword => f.write_str("null"),
+    NodeData::NumberLit(v)
+    | NodeData::StringLit(v)
+    | NodeData::WordLit(v)
+    | NodeData::Whitespace(v)
+    | NodeData::Comment(v) => f.write_str(v),
+    NodeData::Token(c) => f.write_char(*c),
+    NodeData::Newline(k) => f.write_str(k.as_str()),
+    NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
+      unreachable!("expected leaf node")
+    }
+  }
+}
+
+fn fmt_handle_debug(
+  arena: &ArenaRef,
+  id: NodeId,
+  type_name: &str,
+  f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+  match arena.try_borrow() {
+    Ok(arena) => arena.fmt_debug(id, f),
+    Err(_) => f.debug_struct(type_name).field("id", &id.0).finish_non_exhaustive(),
+  }
+}
+
+struct DebugArenaText<'a>(&'a CstArena, NodeId);
+
+impl Debug for DebugArenaText<'_> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_char('"')?;
+    self.0.fmt_node(self.1, &mut EscapedWriter(f))?;
+    f.write_char('"')
+  }
+}
+
+struct EscapedWriter<'a, 'b>(&'a mut std::fmt::Formatter<'b>);
+
+impl Write for EscapedWriter<'_, '_> {
+  fn write_str(&mut self, s: &str) -> std::fmt::Result {
+    for ch in s.chars() {
+      self.write_char(ch)?;
+    }
+    Ok(())
+  }
+
+  fn write_char(&mut self, ch: char) -> std::fmt::Result {
+    if ch == '\'' {
+      return self.0.write_char('\'');
+    }
+    for escaped in ch.escape_debug() {
+      self.0.write_char(escaped)?;
+    }
+    Ok(())
+  }
+}
+
+fn escape_string_lit(value: &str) -> String {
+  let mut escaped = String::with_capacity(value.len() + 2);
+  escaped.push('"');
+  for ch in value.chars() {
+    match ch {
+      '"' => escaped.push_str("\\\""),
+      '\\' => escaped.push_str("\\\\"),
+      '\u{08}' => escaped.push_str("\\b"),
+      '\u{0c}' => escaped.push_str("\\f"),
+      '\n' => escaped.push_str("\\n"),
+      '\r' => escaped.push_str("\\r"),
+      '\t' => escaped.push_str("\\t"),
+      c if c.is_control() => {
+        let _ = write!(escaped, "\\u{:04x}", c as u32);
+      }
+      c => escaped.push(c),
+    }
+  }
+  escaped.push('"');
+  escaped
 }
 
 #[cfg(test)]
@@ -6108,9 +6503,16 @@ value3: true
       // insert non-property children at multiple positions so sorting exercises transitivity
       for (pos, value) in [(1usize, "901"), (10, "902"), (25, "903")] {
         let mut insert_at = pos;
-        container.raw_insert_child(Some(&mut insert_at), super::CstNumberLit::new(value.to_string()).into());
-        container.raw_insert_child(Some(&mut insert_at), super::CstToken::new(',').into());
-        container.raw_insert_child(Some(&mut insert_at), super::CstWhitespace::new(" ".to_string()).into());
+        let arena = container.arena();
+        container.raw_insert_child(
+          Some(&mut insert_at),
+          super::CstNumberLit::new(arena, value.to_string()).into(),
+        );
+        container.raw_insert_child(Some(&mut insert_at), super::CstToken::new(arena, ',').into());
+        container.raw_insert_child(
+          Some(&mut insert_at),
+          super::CstWhitespace::new(arena, " ".to_string()).into(),
+        );
       }
       (cst, obj)
     }
@@ -7069,7 +7471,7 @@ value3: true
       let prop = obj.get("a").unwrap();
       prop.value().unwrap().remove();
       let prop_container: super::CstContainerNode = prop.clone().into();
-      prop_container.raw_append_child(super::CstWordLit::new("word".to_string()).into());
+      prop_container.raw_append_child(super::CstWordLit::new(prop_container.arena(), "word".to_string()).into());
       prop.name().unwrap().as_string_lit().unwrap().remove();
       assert!(prop.name().is_none());
       assert_eq!(prop.decoded_name(), None);
@@ -8601,6 +9003,22 @@ value3: true
             assert_eq!(arr.to_string(), *json);
           }
 
+          assert_eq!(root.newline_kind(), CstNewlineKind::LineFeed);
+          let mut deepest = value_node.clone();
+          for _ in 0..512 {
+            deepest = if let Some(obj) = deepest.as_object() {
+              obj.get("q").unwrap().value().unwrap()
+            } else if let Some(arr) = deepest.as_array() {
+              arr.elements().into_iter().next().unwrap()
+            } else {
+              panic!("expected container at depth");
+            };
+          }
+          assert_eq!(deepest.to_string(), "1");
+          assert!(deepest.root_node().is_some());
+          let expected_ancestors = if root.object_value().is_some() { 1025 } else { 513 };
+          assert_eq!(deepest.ancestors().count(), expected_ancestors);
+
           root.set_trailing_commas(TrailingCommaMode::IfMultiline);
           let with_commas = root.to_string();
           if json.contains('\n') {
@@ -8631,7 +9049,7 @@ value3: true
           drop(root);
         }
 
-        // dropping a root while retaining an inner subtree keeps that subtree intact
+        // dropping a root while retaining an inner subtree keeps the whole CST alive
         {
           let json = format!("{}1{}", "{\"q\":".repeat(512), "}".repeat(512));
           let root = CstRootNode::parse(&json, &crate::ParseOptions::default()).unwrap();
@@ -8641,7 +9059,43 @@ value3: true
             inner.to_string(),
             format!("{}1{}", "{\"q\":".repeat(511), "}".repeat(511))
           );
+          assert_eq!(inner.root_node().unwrap().to_string(), json);
+          assert!(format!("{inner:?}").contains("CstObject"));
           drop(inner);
+        }
+
+        // inserting a depth-512 CstInputValue fits in 1 MB stack iteratively
+        {
+          let mut nested_obj = CstInputValue::Number("1".to_string());
+          for _ in 0..512 {
+            nested_obj = CstInputValue::Object(vec![("q".to_string(), nested_obj)]);
+          }
+          let root = build_cst("");
+          root.set_value(nested_obj);
+          let mut cursor = root.value().unwrap();
+          for _ in 0..512 {
+            cursor = cursor.as_object().unwrap().get("q").unwrap().value().unwrap();
+          }
+          assert_eq!(cursor.to_string(), "1");
+          assert_eq!(cursor.ancestors().count(), 1025);
+          drop(cursor);
+          drop(root);
+        }
+        {
+          let mut nested_arr = CstInputValue::Number("1".to_string());
+          for _ in 0..512 {
+            nested_arr = CstInputValue::Array(vec![nested_arr]);
+          }
+          let root = build_cst("");
+          root.set_value(nested_arr);
+          let mut cursor = root.value().unwrap();
+          for _ in 0..512 {
+            cursor = cursor.as_array().unwrap().elements().into_iter().next().unwrap();
+          }
+          assert_eq!(cursor.to_string(), "1");
+          assert_eq!(cursor.ancestors().count(), 513);
+          drop(cursor);
+          drop(root);
         }
 
         let too_deep_cases = [
@@ -8710,5 +9164,425 @@ value3: true
       cst.object_value().unwrap().append("b", json!(2));
       assert_eq!(cst.to_string(), "{\n  \"a\": 1,\n  \"b\": 2\n}");
     }
+  }
+
+  #[test]
+  fn dropping_root_keeps_tree_alive_for_descendant_handles() {
+    // direct child keeps root alive and preserves CRLF, 4-space indent, and trailing commas
+    {
+      let obj = build_cst("// header\r\n{\r\n    \"a\": 1,\r\n}\r\n")
+        .object_value()
+        .unwrap();
+      assert!(obj.parent().unwrap().is_root());
+      assert!(obj.previous_sibling().is_some());
+      assert!(obj.next_sibling().is_some());
+      obj.append("b", json!(2));
+      assert_eq!(
+        obj.root_node().unwrap().to_string(),
+        "// header\r\n{\r\n    \"a\": 1,\r\n    \"b\": 2,\r\n}\r\n"
+      );
+    }
+
+    // deeply nested leaf handle keeps every ancestor and root alive without intermediate handles
+    {
+      let val = build_cst("{\r\n\t\"nested\": {\r\n\t\t\"items\": [10, 20],\r\n\t},\r\n}")
+        .object_value()
+        .unwrap()
+        .object_value("nested")
+        .unwrap()
+        .array_value("items")
+        .unwrap()
+        .elements()[1]
+        .as_number_lit()
+        .unwrap();
+
+      let ancestors = val.ancestors().collect::<Vec<_>>();
+      assert_eq!(ancestors.len(), 6);
+      assert!(ancestors.last().unwrap().is_root());
+      assert_eq!(super::CstNode::from(val.clone()).element_index(), Some(1));
+
+      let replaced = val.replace_with(json!({ "ok": true })).unwrap();
+      assert_eq!(
+        replaced.root_node().unwrap().to_string(),
+        "{\r\n\t\"nested\": {\r\n\t\t\"items\": [10, {\r\n\t\t\t\t\"ok\": true,\r\n\t\t\t}],\r\n\t},\r\n}"
+      );
+
+      let prop = replaced.ancestors().find_map(|a| a.as_object_prop()).unwrap();
+      let root = prop.root_node().unwrap();
+      prop.remove();
+      assert_eq!(root.to_string(), "{\r\n\t\"nested\": {},\r\n}");
+    }
+
+    // root leaf and ObjectPropName handles keep root alive
+    {
+      let root = build_cst("/* lead */ 42 /* trail */");
+      let num = root.value().unwrap().as_number_lit().unwrap();
+      drop(root);
+      let new_node = num.replace_with(json!(99)).unwrap();
+      assert_eq!(new_node.root_node().unwrap().to_string(), "/* lead */ 99 /* trail */");
+    }
+    {
+      let root = build_cst("{ \"k\": 1 }");
+      let name = root.object_value().unwrap().get("k").unwrap().name().unwrap();
+      drop(root);
+      name.as_string_lit().unwrap().set_raw_value("\"renamed\"".to_string());
+      assert_eq!(name.root_node().unwrap().to_string(), "{ \"renamed\": 1 }");
+    }
+    {
+      let root = build_cst("{ unquoted: 1 }");
+      let name = root.object_value().unwrap().get("unquoted").unwrap().name().unwrap();
+      drop(root);
+      assert_eq!(name.decoded_value().unwrap(), "unquoted");
+      name.as_word_lit().unwrap().set_raw_value("renamed".to_string());
+      assert_eq!(name.decoded_value().unwrap(), "renamed");
+      assert_eq!(name.root_node().unwrap().to_string(), "{ renamed: 1 }");
+    }
+
+    // sorting after dropping root still inherits CRLF from the root node
+    {
+      let obj = build_cst("{\r\n  \"b\": 2, // about b\r\n  \"a\": 1\r\n}")
+        .object_value()
+        .unwrap();
+      obj.sort_properties().by_key(|p| p.decoded_name());
+      assert_eq!(
+        obj.root_node().unwrap().to_string(),
+        "{\r\n  \"a\": 1,\r\n  \"b\": 2 // about b\r\n}"
+      );
+    }
+  }
+
+  #[test]
+  fn detached_subtrees_after_removal_and_replacement() {
+    // removing a property detaches the property while leaving its internal subtree consistent
+    {
+      let root = build_cst("{\n  \"a\": 1,\n  \"b\": 2\n}");
+      let prop = root.object_value().unwrap().get("a").unwrap();
+      let val = prop.value().unwrap();
+      let name = prop.name().unwrap();
+      prop.clone().remove();
+
+      assert!(prop.parent().is_none());
+      assert!(prop.root_node().is_none());
+      assert_eq!(prop.child_index(), 0);
+      // removing again is a no-op
+      prop.remove();
+
+      assert!(val.parent().unwrap().is_object_prop());
+      assert!(val.root_node().is_none());
+      assert_eq!(val.ancestors().count(), 1);
+      assert!(name.parent().unwrap().is_object_prop());
+      assert!(name.root_node().is_none());
+
+      val.clone().remove();
+      assert!(val.parent().is_none());
+      assert!(val.root_node().is_none());
+      assert_eq!(val.child_index(), 0);
+      assert_eq!(root.to_string(), "{\n  \"b\": 2\n}");
+    }
+
+    // removing an ancestor property without holding intermediate containers
+    {
+      let root = build_cst("{\n  \"a\": {\n    \"b\": 1,\n    \"c\": 2\n  },\n  \"keep\": true\n}");
+      let obj = root.object_value().unwrap();
+      let b_prop = obj.object_value("a").unwrap().get("b").unwrap();
+      obj.get("a").unwrap().remove();
+
+      assert!(b_prop.root_node().is_none());
+      assert!(b_prop.parent().unwrap().is_object());
+      let ancestors = b_prop.ancestors().collect::<Vec<_>>();
+      assert_eq!(ancestors.len(), 2);
+      assert!(ancestors[0].is_object());
+      assert!(ancestors[1].is_object_prop());
+      assert!(ancestors[1].parent().is_none());
+
+      // mutating the detached subtree does not affect the root
+      b_prop.remove();
+      assert_eq!(ancestors[0].to_string(), "{\n    \"c\": 2\n  }");
+      assert_eq!(root.to_string(), "{\n  \"keep\": true\n}");
+    }
+
+    // root.set_value, root.clear_children, prop.set_value, and replace_with detach previous subtrees
+    {
+      let root = build_cst("{\n  \"a\": [1, 2]\n}");
+      let elem = root.object_value().unwrap().array_value("a").unwrap().elements()[0].clone();
+      root.set_value(json!({ "fresh": true }));
+
+      assert!(elem.root_node().is_none());
+      assert!(elem.parent().unwrap().is_array());
+      elem.remove();
+      assert_eq!(root.to_string(), "{\n  \"fresh\": true\n}");
+    }
+    {
+      let root = build_cst("{\n  \"a\": 1\n}");
+      let obj = root.object_value().unwrap();
+      let prop = obj.get("a").unwrap();
+      root.clear_children();
+
+      assert!(obj.parent().is_none());
+      assert!(obj.root_node().is_none());
+      assert!(prop.parent().unwrap().is_object());
+      assert!(prop.root_node().is_none());
+      prop.remove();
+      assert_eq!(obj.to_string(), "{}");
+      assert_eq!(root.to_string(), "");
+    }
+    {
+      let root = build_cst("{\n  \"a\": {\n    \"inner\": [1, 2]\n  }\n}");
+      let prop_a = root.object_value().unwrap().get("a").unwrap();
+      let inner_obj = prop_a.object_value().unwrap();
+      let inner_elem = inner_obj.array_value("inner").unwrap().elements()[0].clone();
+      prop_a.set_value(json!(42));
+
+      assert!(inner_obj.parent().is_none());
+      assert!(inner_obj.root_node().is_none());
+      assert!(inner_elem.root_node().is_none());
+      assert!(inner_elem.parent().unwrap().is_array());
+      inner_elem.remove();
+      assert_eq!(root.to_string(), "{\n  \"a\": 42\n}");
+    }
+    {
+      let root = build_cst("[\n  { \"b\": 2, \"a\": 1 }\n]");
+      let old_obj = root.array_value().unwrap().elements()[0].as_object().unwrap();
+      let old_prop = old_obj.get("b").unwrap();
+      let replaced = old_obj.clone().replace_with(json!("done")).unwrap();
+
+      assert_eq!(replaced.to_string(), "\"done\"");
+      assert!(old_obj.parent().is_none());
+      assert!(old_obj.root_node().is_none());
+      assert!(old_obj.previous_sibling().is_none());
+      assert!(old_obj.next_sibling().is_none());
+      assert_eq!(super::CstNode::from(old_obj.clone()).element_index(), None);
+      assert!(old_obj.clone().replace_with(json!(0)).is_none());
+      assert!(old_prop.root_node().is_none());
+
+      // detached container operations remain safe and isolated from root
+      old_obj.append("c", json!(3));
+      old_obj.insert(0, "z", json!(0));
+      old_obj.sort_properties().by_key(|p| p.decoded_name());
+      assert_eq!(
+        old_obj.to_string(),
+        "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3,\n  \"z\": 0\n}"
+      );
+      #[cfg(feature = "serde_json")]
+      assert_eq!(
+        old_obj.to_serde_value(),
+        Some(serde_json::json!({ "a": 1, "b": 2, "c": 3, "z": 0 }))
+      );
+
+      old_prop.clone().remove();
+      assert_eq!(old_prop.property_index(), 0);
+      assert!(old_prop.previous_sibling().is_none());
+      assert!(old_prop.next_sibling().is_none());
+      assert!(old_prop.replace_with("x", json!(9)).is_none());
+      assert_eq!(root.to_string(), "[\n  \"done\"\n]");
+    }
+    {
+      let root = build_cst("[ [3, 1, 2] ]");
+      let detached_arr = root.array_value().unwrap().elements()[0].as_array().unwrap();
+      detached_arr.clone().remove();
+      detached_arr.sort_elements().by_key(|n| n.to_string());
+      assert_eq!(detached_arr.to_string(), "[1, 2, 3]");
+      assert_eq!(root.to_string(), "[]");
+    }
+  }
+
+  #[test]
+  fn single_refcell_callback_and_iterator_reentrancy() {
+    // mutating descendants inside pin_comment_headers_with and sort_elements does not trigger BorrowMutError
+    {
+      let root = build_cst("{\n  // header\n  \"b\": 2,\n  // note\n  \"a\": 1\n}");
+      let obj = root.object_value().unwrap();
+      obj
+        .sort_properties()
+        .pin_comment_headers_with(|prop, comments| {
+          if let Some(num) = prop.value().and_then(|v| v.as_number_lit()) {
+            num.set_raw_value(format!("{}0", num));
+          }
+          comments.len()
+        })
+        .by_key(|p| p.decoded_name());
+      assert_eq!(
+        root.to_string(),
+        "{\n  // header\n  \"a\": 10,\n  // note\n  \"b\": 20\n}"
+      );
+    }
+    {
+      let root = build_cst("[\n  // c1\n  2,\n  // c2\n  1\n]");
+      let arr = root.array_value().unwrap();
+      arr
+        .sort_elements()
+        .pin_comment_headers_with(|el, _| {
+          if let Some(num) = el.as_number_lit() {
+            num.set_raw_value(format!("{}0", num));
+          }
+          0
+        })
+        .by_key(|el| el.to_string());
+      assert_eq!(root.to_string(), "[\n  // c2\n  10,\n  // c1\n  20\n]");
+    }
+
+    // re-entrant sort inside comparator aborts cleanly without panicking
+    {
+      let root = build_cst("{ \"c\": 3, \"a\": 1, \"b\": 2 }");
+      let obj = root.object_value().unwrap();
+      let mut ran_inner = false;
+      obj.sort_properties().by(|left, right| {
+        if !ran_inner {
+          ran_inner = true;
+          obj.sort_properties().by_key(|p| p.decoded_name());
+        }
+        left.decoded_name().cmp(&right.decoded_name())
+      });
+      assert_eq!(root.to_string(), "{ \"a\": 1, \"b\": 2, \"c\": 3 }");
+    }
+
+    // removing nodes while iterating ancestors, siblings, and leading comments does not conflict
+    {
+      let root = build_cst("{ \"a\": { \"b\": [1, 2, 3] } }");
+      let elem = root
+        .object_value()
+        .unwrap()
+        .object_value("a")
+        .unwrap()
+        .array_value("b")
+        .unwrap()
+        .elements()[0]
+        .clone();
+      for sibling in elem.next_siblings() {
+        if sibling.is_whitespace() {
+          sibling.remove();
+        }
+      }
+      assert_eq!(root.to_string(), "{ \"a\": { \"b\": [1,2,3] } }");
+
+      let leaf = root
+        .object_value()
+        .unwrap()
+        .object_value("a")
+        .unwrap()
+        .array_value("b")
+        .unwrap()
+        .elements()[0]
+        .clone();
+      for ancestor in leaf.ancestors() {
+        if ancestor.is_array() {
+          ancestor.remove();
+        }
+      }
+      assert_eq!(root.to_string(), "{ \"a\": { \"b\": } }");
+    }
+    {
+      let root = build_cst("[/* c1 */ /* c2 */ 1]");
+      let elem = root.array_value().unwrap().elements()[0].clone();
+      for comment in elem.leading_comments_same_line() {
+        comment.remove();
+      }
+      assert_eq!(root.to_string(), "[  1]");
+
+      for prev in elem.previous_siblings() {
+        if prev.is_whitespace() {
+          prev.remove();
+        }
+      }
+      assert_eq!(root.to_string(), "[1]");
+    }
+  }
+
+  #[test]
+  fn arena_frees_without_leaks_when_all_handles_drop() {
+    // dropping root before child keeps arena alive until the child drops
+    {
+      let root = build_cst("{\n  \"a\": [1, 2, 3],\n  \"b\": \"hello\"\n}");
+      let weak = std::rc::Rc::downgrade(&root.0);
+      let elem = root.object_value().unwrap().array_value("a").unwrap().elements()[2].clone();
+      assert_eq!(weak.strong_count(), 2);
+
+      drop(root);
+      assert_eq!(weak.strong_count(), 1);
+      let new_elem = elem.as_number_lit().unwrap().replace_with(json!(99)).unwrap();
+      drop(elem);
+      assert_eq!(weak.strong_count(), 1);
+      assert_eq!(
+        new_elem.root_node().unwrap().to_string(),
+        "{\n  \"a\": [1, 2, 99],\n  \"b\": \"hello\"\n}"
+      );
+
+      drop(new_elem);
+      assert_eq!(weak.strong_count(), 0);
+    }
+
+    // heavy mutations, removals, and sorting still leave zero leaked references
+    {
+      let root = build_cst("{\n  \"z\": 1,\n  \"a\": 2,\n  \"m\": [3, 4]\n}");
+      let weak = std::rc::Rc::downgrade(&root.0);
+      let obj = root.object_value().unwrap();
+      obj.append("b", json!({ "nested": [true, false, null] }));
+      obj.get("z").unwrap().remove();
+      obj.sort_properties().by_key(|p| p.decoded_name());
+      drop(obj);
+      assert_eq!(weak.strong_count(), 1);
+      drop(root);
+      assert_eq!(weak.strong_count(), 0);
+    }
+  }
+
+  #[test]
+  fn debug_formats_only_target_node_and_handles_active_borrow() {
+    let root =
+      build_cst("{\n  // note\n  \"secret\": 1,\n  word: [true, null, 2, 'single'],\n  \"target\": \"hello\"\n}");
+    let obj = root.object_value().unwrap();
+    let target_prop = obj.get("target").unwrap();
+    let target_val = target_prop.value().unwrap();
+    let word_prop = obj.get("word").unwrap();
+    let word_name = word_prop.name().unwrap();
+    let arr = word_prop.array_value().unwrap();
+    let arr_elems = arr.elements();
+
+    let val_debug = format!("{target_val:?}");
+    assert_eq!(val_debug, "Leaf(StringLit(CstStringLit(\"\\\"hello\\\"\")))");
+    assert!(!val_debug.contains("secret"));
+
+    let prop_debug = format!("{target_prop:?}");
+    assert!(prop_debug.contains("CstObjectProp"), "got: {prop_debug}");
+    assert!(prop_debug.contains("target"), "got: {prop_debug}");
+    assert!(!prop_debug.contains("secret"), "got: {prop_debug}");
+
+    // single quotes are not escaped in container Debug output
+    let arr_debug = format!("{arr:?}");
+    assert!(arr_debug.contains("CstArray"), "got: {arr_debug}");
+    assert!(arr_debug.contains("'single'"), "got: {arr_debug}");
+    assert!(!arr_debug.contains("\\'single\\'"), "got: {arr_debug}");
+    assert!(!arr_debug.contains("secret"), "got: {arr_debug}");
+
+    // exercise Debug for remaining leaf and container node types
+    assert_eq!(format!("{word_name:?}"), "Word(CstWordLit(\"word\"))");
+    assert_eq!(format!("{:?}", arr_elems[0]), "Leaf(BooleanLit(CstBooleanLit(true)))");
+    assert_eq!(format!("{:?}", arr_elems[1]), "Leaf(NullKeyword(CstNullKeyword))");
+    assert_eq!(format!("{:?}", arr_elems[2]), "Leaf(NumberLit(CstNumberLit(\"2\")))");
+    let children = obj.children();
+    assert!(format!("{:?}", children[0]).contains("CstToken('{')"));
+    assert!(
+      children
+        .iter()
+        .any(|c| format!("{c:?}").contains("CstNewline(LineFeed)"))
+    );
+    assert!(
+      children
+        .iter()
+        .any(|c| format!("{c:?}").contains("CstWhitespace(\"  \")"))
+    );
+    assert!(
+      children
+        .iter()
+        .any(|c| format!("{c:?}").contains("CstComment(\"// note\")"))
+    );
+    assert!(format!("{obj:?}").contains("CstObject"));
+    assert!(format!("{root:?}").contains("CstRootNode"));
+
+    // Debug does not panic for root or non-root handles even if the arena is mutably borrowed
+    let _guard = root.0.borrow_mut();
+    assert!(format!("{root:?}").contains("CstRootNode"));
+    assert!(format!("{target_prop:?}").contains("CstObjectProp"));
+    assert!(format!("{target_val:?}").contains("CstStringLit"));
   }
 }
