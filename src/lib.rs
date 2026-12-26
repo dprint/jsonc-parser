@@ -91,9 +91,22 @@
 //!
 //! # fn parse_example() -> Result<(), Box<dyn std::error::Error>> {
 //! let config: Config = parse_to_serde_value(r#"{ "test": 5 } // test"#, &Default::default())?;
+//! assert_eq!(config.test, 5);
 //! # Ok(())
 //! # }
+//! # parse_example().unwrap();
 //! # }
+//! ```
+//!
+//! ## Converting to `serde_json::Value`
+//!
+//! Enable the `serde_json` cargo feature to convert parsed AST values ([`ast::Value`]) into
+//! `serde_json::Value` via `From` / `Into`, and (when the `cst` feature is also enabled) to call
+//! `to_serde_value()` on CST nodes:
+//!
+//! ```toml
+//! # in Cargo.toml
+//! jsonc-parser = { version = "...", features = ["serde_json"] }
 //! ```
 //!
 //! ## Parse Strictly as JSON
@@ -129,6 +142,17 @@
 //! which will pull in and use the [unicode-width](https://crates.io/crates/unicode-width) dependency internally.
 //! Otherwise it will use the character count, which isn't as accurate of a number, but will probably be good enough
 //! in most cases.
+//!
+//! ## Preserving object key order
+//!
+//! By default, parsed [`JsonObject`] maps store properties in a standard `HashMap`, so key iteration
+//! order is arbitrary. Enable the `preserve_order` cargo feature to back [`Map`] with
+//! [indexmap](https://crates.io/crates/indexmap) and preserve key insertion order:
+//!
+//! ```toml
+//! # in Cargo.toml
+//! jsonc-parser = { version = "...", features = ["preserve_order"] }
+//! ```
 //!
 //! ## Faster hashing
 //!

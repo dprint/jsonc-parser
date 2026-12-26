@@ -611,6 +611,8 @@ impl CstNode {
   ///
   /// Returns `None` if the node is trivia or cannot be converted to a value.
   ///
+  /// Requires the `serde_json` feature.
+  ///
   /// # Example
   ///
   /// ```
@@ -980,6 +982,8 @@ impl CstContainerNode {
   /// Converts a CST container node to a `serde_json::Value`.
   ///
   /// Returns `None` if the node cannot be converted to a value.
+  ///
+  /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
     match self {
@@ -1072,6 +1076,8 @@ impl CstLeafNode {
   /// Converts a CST leaf node to a `serde_json::Value`.
   ///
   /// Returns `None` if the node is trivia or cannot be converted to a value.
+  ///
+  /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
     match self {
@@ -1369,6 +1375,8 @@ impl CstRootNode {
   /// Converts the root CST node to a `serde_json::Value`.
   ///
   /// Returns `None` if the root has no value node.
+  ///
+  /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
     self.value()?.to_serde_value()
@@ -1446,6 +1454,8 @@ impl CstStringLit {
   }
 
   /// Converts a CST string literal to a `serde_json::Value`.
+  ///
+  /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
     self.decoded_value().ok().map(serde_json::Value::String)
@@ -1517,6 +1527,8 @@ impl CstNumberLit {
   }
 
   /// Converts a CST number literal to a `serde_json::Value`.
+  ///
+  /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
     Some(crate::common::number_str_to_serde_value(&self.0.borrow().value))
@@ -1561,6 +1573,8 @@ impl CstBooleanLit {
   }
 
   /// Converts a CST boolean literal to a `serde_json::Value`.
+  ///
+  /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
     Some(serde_json::Value::Bool(self.value()))
@@ -1597,6 +1611,8 @@ impl CstNullKeyword {
   }
 
   /// Converts a CST null keyword to a `serde_json::Value`.
+  ///
+  /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
     Some(serde_json::Value::Null)
@@ -1852,6 +1868,8 @@ impl CstObject {
   }
 
   /// Converts a CST object to a `serde_json::Value`.
+  ///
+  /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
     let mut map = serde_json::map::Map::new();
@@ -2056,6 +2074,8 @@ impl CstObjectProp {
   /// Converts a CST object property to a `serde_json::Value`.
   ///
   /// Returns the value of the property, or `None` if it has no value.
+  ///
+  /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
     self.value()?.to_serde_value()
@@ -2267,6 +2287,8 @@ impl CstArray {
   /// Converts a CST array to a `serde_json::Value`.
   ///
   /// Returns `None` if any element cannot be converted to a value.
+  ///
+  /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
     self
@@ -5675,9 +5697,10 @@ value3: true
       );
       let value = root.to_serde_value().unwrap();
 
-      let mut hobbies = Vec::new();
-      hobbies.push(SerdeValue::String("reading".to_string()));
-      hobbies.push(SerdeValue::String("gaming".to_string()));
+      let hobbies = vec![
+        SerdeValue::String("reading".to_string()),
+        SerdeValue::String("gaming".to_string()),
+      ];
 
       let mut person_map = serde_json::map::Map::new();
       person_map.insert("name".to_string(), SerdeValue::String("Charlie".to_string()));

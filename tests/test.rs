@@ -49,18 +49,16 @@ fn get_json_file_paths_in_dir(path: &Path) -> Vec<PathBuf> {
   fn read_dir_recursively(dir_path: &Path) -> Vec<PathBuf> {
     let mut result = Vec::new();
 
-    for entry in dir_path.read_dir().expect("read dir failed") {
-      if let Ok(entry) = entry {
-        let entry_path = entry.path();
-        if entry_path.is_file() {
-          if let Some(ext) = entry_path.extension() {
-            if ext == "json" {
-              result.push(entry_path);
-            }
-          }
-        } else {
-          result.extend(read_dir_recursively(&entry_path));
+    for entry in dir_path.read_dir().expect("read dir failed").flatten() {
+      let entry_path = entry.path();
+      if entry_path.is_file() {
+        if let Some(ext) = entry_path.extension()
+          && ext == "json"
+        {
+          result.push(entry_path);
         }
+      } else {
+        result.extend(read_dir_recursively(&entry_path));
       }
     }
 

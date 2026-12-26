@@ -31,18 +31,19 @@ use crate::parser::JsoncParser;
 ///
 /// Parsing to a `serde_json::Value`:
 ///
-/// ```rs
+/// ```
 /// use jsonc_parser::parse_to_serde_value;
 ///
 /// let json_value: serde_json::Value = parse_to_serde_value(
 ///   r#"{ "test": 5 } // test"#,
 ///   &Default::default(),
 /// ).unwrap();
+/// assert_eq!(json_value["test"], 5);
 /// ```
 ///
 /// Or to a concrete type:
 ///
-/// ```rs
+/// ```
 /// use jsonc_parser::parse_to_serde_value;
 ///
 /// #[derive(serde::Deserialize)]
@@ -54,6 +55,7 @@ use crate::parser::JsoncParser;
 ///   r#"{ "test": 5 } // test"#,
 ///   &Default::default(),
 /// ).unwrap();
+/// assert_eq!(config.test, 5);
 /// ```
 ///
 /// Empty or whitespace-only input deserializes as `null`, which means
@@ -894,8 +896,7 @@ mod tests {
       SerdeValue::Object(inner_obj)
     });
     expected_value.insert("b".to_string(), {
-      let mut inner_array = Vec::new();
-      inner_array.push(SerdeValue::Number(serde_json::Number::from_str("0.3e+025").unwrap()));
+      let inner_array = vec![SerdeValue::Number(serde_json::Number::from_str("0.3e+025").unwrap())];
       SerdeValue::Array(inner_array)
     });
     expected_value.insert("c".to_string(), SerdeValue::String("c1".to_string()));
