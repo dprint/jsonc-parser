@@ -5649,4 +5649,13 @@ value3: true
       "\u{FEFF}  {\n    \"a\": {\n      \"nested\": true\n    }\n  }"
     );
   }
+
+  #[test]
+  fn vertical_tab_after_unquoted_property_name_round_trips() {
+    let text = "{a\x0B:\x0B1}";
+    let root = build_cst(text);
+    assert_eq!(root.to_string(), text);
+    #[cfg(feature = "serde_json")]
+    assert_eq!(root.to_serde_value().unwrap(), serde_json::json!({ "a": 1 }));
+  }
 }
