@@ -371,13 +371,11 @@ impl<'a> Scanner<'a> {
   fn skip_whitespace(&mut self) {
     while let Some(&b) = self.bytes.get(self.byte_index) {
       if b <= b' ' {
-        match b {
-          b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C => {
-            self.byte_index += 1;
-            continue;
-          }
-          _ => break,
+        if is_ascii_whitespace(b) {
+          self.byte_index += 1;
+          continue;
         }
+        break;
       } else if b >= 0x80 {
         // handle non-ASCII unicode whitespace
         let c = self.file_text[self.byte_index..].chars().next().unwrap();
@@ -434,7 +432,7 @@ impl<'a> Scanner<'a> {
       let b = self.bytes[self.byte_index];
       if b < 0x80 {
         // ASCII fast path
-        if b.is_ascii_whitespace() || b == b':' {
+        if is_ascii_whitespace(b) || b == b':' {
           break;
         }
         // `$` is valid anywhere in a JSON5 (ECMAScript) identifier
@@ -508,6 +506,12 @@ impl<'a> CharProvider<'a> for Scanner<'a> {
   fn move_to(&mut self, byte_index: usize) {
     self.byte_index = byte_index;
   }
+}
+
+/// ASCII whitespace including vertical tab (`0x0B`), which `u8::is_ascii_whitespace` omits.
+#[inline]
+fn is_ascii_whitespace(b: u8) -> bool {
+  matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
 }
 
 /// Unicode whitespace, plus U+FEFF (the byte order mark), which JSON5 and ECMAScript count as
@@ -897,6 +901,34 @@ mod tests {
       "\"\\uDF06\"",
       "Invalid unicode escape sequence. 'DF06 (unpaired low surrogate)' is not a valid UTF8 character on line 1 column 2",
     );
+  }
+
+  #[test]
+  fn it_ends_word_at_vertical_tab_and_form_feed() {
+    assert_has_tokens(
+      "{a\x0B:\x0B1, b\x0C:\x0C2, café\x0B: 3}",
+      vec![
+        Token::OpenBrace,
+        Token::Word("a"),
+        Token::Colon,
+        Token::Number("1"),
+        Token::Comma,
+        Token::Word("b"),
+        Token::Colon,
+        Token::Number("2"),
+        Token::Comma,
+        Token::Word("café"),
+        Token::Colon,
+        Token::Number("3"),
+        Token::CloseBrace,
+      ],
+    );
+    assert_has_tokens("\x0Ba\x0B", vec![Token::Word("a")]);
+    assert_has_tokens(
+      "[a\x0B]",
+      vec![Token::OpenBracket, Token::Word("a"), Token::CloseBracket],
+    );
+    assert_has_error("{a\x08: 1}", "Unexpected token on line 1 column 2");
   }
 
   fn assert_has_tokens(text: &str, tokens: Vec<Token>) {

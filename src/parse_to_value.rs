@@ -688,4 +688,17 @@ mod tests {
       .unwrap();
     assert_eq!(value, JsonValue::String(Cow::Borrowed("\u{FEFF}")));
   }
+
+  #[test]
+  fn it_should_parse_loose_property_name_followed_by_vertical_tab() {
+    let value = parse_to_value("{a\x0B:\x0B1, b\x0C: 2}", &Default::default())
+      .unwrap()
+      .unwrap();
+    let obj = match &value {
+      JsonValue::Object(o) => o,
+      _ => panic!("Expected object"),
+    };
+    assert_eq!(obj.get_number("a").unwrap(), "1");
+    assert_eq!(obj.get_number("b").unwrap(), "2");
+  }
 }
