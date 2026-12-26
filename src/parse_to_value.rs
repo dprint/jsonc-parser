@@ -653,15 +653,88 @@ mod tests {
   }
 
   #[test]
+  fn it_should_parse_loose_property_names_starting_with_a_keyword_and_hyphen() {
+    let value = parse_to_value(
+      r#"{ true-key: 1, false-key: 2, null-key: 3, true-: 4, Infinity-count: 5, NaN-key: 6, true-Infinity-key: 7 }"#,
+      &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let obj = match &value {
+      JsonValue::Object(o) => o,
+      _ => panic!("Expected object"),
+    };
+    assert_eq!(obj.get_number("true-key").unwrap(), "1");
+    assert_eq!(obj.get_number("false-key").unwrap(), "2");
+    assert_eq!(obj.get_number("null-key").unwrap(), "3");
+    assert_eq!(obj.get_number("true-").unwrap(), "4");
+    assert_eq!(obj.get_number("Infinity-count").unwrap(), "5");
+    assert_eq!(obj.get_number("NaN-key").unwrap(), "6");
+    assert_eq!(obj.get_number("true-Infinity-key").unwrap(), "7");
+
+    // as a value, a hyphenated keyword word is one unexpected word
+    let err = parse_to_value(r#"{ "a": true-key }"#, &Default::default()).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::UnexpectedWord));
+    assert_eq!(err.range(), crate::common::Range::new(7, 15));
+
+    // in strict mode, errors cover the entire word including when non-finite numbers are disabled
+    let err = parse_to_value(r#"{ true-key: 1 }"#, &strict_options()).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedStringObjectProperty));
+    assert_eq!(err.range(), crate::common::Range::new(2, 10));
+
+    let err = parse_to_value(r#"{ true-Infinity: 1 }"#, &strict_options()).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedStringObjectProperty));
+    assert_eq!(err.range(), crate::common::Range::new(2, 15));
+
+    let err = parse_to_value(r#"{ "a": true-Infinity }"#, &strict_options()).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::UnexpectedWord));
+    assert_eq!(err.range(), crate::common::Range::new(7, 20));
+
+    // signed non-finite numbers reject trailing identifier characters consistently
+    for text in [r#"{ "a": -NaN_: 1 }"#, r#"{ "a": -NaN$: 1 }"#] {
+      let err = parse_to_value(text, &Default::default()).unwrap_err();
+      assert!(
+        matches!(err.kind(), ParseErrorKind::ExpectedDigitFollowingNegativeSign),
+        "input: {text}"
+      );
+    }
+  }
+
+  #[test]
   fn it_should_keep_keyword_boundaries_with_missing_commas() {
-    let value = parse_to_value("[true-1]", &Default::default()).unwrap().unwrap();
+    let value = parse_to_value(
+      "[true-1 false-1 null-1 true-.5 Infinity-1 NaN-1 Infinity-.5 true-Infinity Infinity-NaN]",
+      &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
     let arr = match value {
       JsonValue::Array(a) => a,
       _ => panic!("Expected array"),
     };
-    assert_eq!(arr.len(), 2);
-    assert!(matches!(arr.get(0), Some(JsonValue::Boolean(true))));
-    assert!(matches!(arr.get(1), Some(JsonValue::Number("-1"))));
+    assert_eq!(
+      arr.into_iter().collect::<Vec<_>>(),
+      vec![
+        JsonValue::Boolean(true),
+        JsonValue::Number("-1"),
+        JsonValue::Boolean(false),
+        JsonValue::Number("-1"),
+        JsonValue::Null,
+        JsonValue::Number("-1"),
+        JsonValue::Boolean(true),
+        JsonValue::Number("-.5"),
+        JsonValue::Number("Infinity"),
+        JsonValue::Number("-1"),
+        JsonValue::Number("NaN"),
+        JsonValue::Number("-1"),
+        JsonValue::Number("Infinity"),
+        JsonValue::Number("-.5"),
+        JsonValue::Boolean(true),
+        JsonValue::Number("-Infinity"),
+        JsonValue::Number("Infinity"),
+        JsonValue::Number("-NaN"),
+      ]
+    );
   }
 
   #[test]

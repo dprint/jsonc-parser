@@ -770,7 +770,7 @@ mod tests {
   #[test]
   fn it_should_parse_keywords_as_loose_property_names() {
     let result = parse_to_ast(
-      r#"{ true: 1, false: null null: true, true_count: 4, false_flag: 5, null_value: 6 }"#,
+      r#"{ true: 1, false: null null: true, true_count: 4, false_flag: 5, null_value: 6, true-key: 7, false-key: 8, null-key: 9, true-: 10, Infinity-count: 11, NaN-key: 12 }"#,
       &Default::default(),
       &Default::default(),
     )
@@ -785,7 +785,20 @@ mod tests {
       .collect::<Vec<_>>();
     assert_eq!(
       names,
-      vec!["true", "false", "null", "true_count", "false_flag", "null_value"]
+      vec![
+        "true",
+        "false",
+        "null",
+        "true_count",
+        "false_flag",
+        "null_value",
+        "true-key",
+        "false-key",
+        "null-key",
+        "true-",
+        "Infinity-count",
+        "NaN-key",
+      ]
     );
   }
 
