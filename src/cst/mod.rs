@@ -922,13 +922,7 @@ impl CstContainerNode {
               let mut elements = elements.into_iter().peekable();
               while let Some(value) = elements.next() {
                 if is_multiline {
-                  array_node.raw_insert_children(
-                    None,
-                    vec![
-                      CstNewline::new(style_info.newline_kind).into(),
-                      CstWhitespace::new(indents.current_indent.clone()).into(),
-                    ],
-                  );
+                  array_node.raw_append_children(newline_and_indent(style_info.newline_kind, &indents.current_indent));
                 }
 
                 array_node.raw_insert_value_with_internal_indent(None, InsertValue::Value(value), style_info, &indents);
@@ -947,10 +941,7 @@ impl CstContainerNode {
             }
 
             if is_multiline {
-              array_node.raw_append_children(vec![
-                CstNewline::new(style_info.newline_kind).into(),
-                CstWhitespace::new(indents.current_indent.clone()).into(),
-              ]);
+              array_node.raw_append_children(newline_and_indent(style_info.newline_kind, &indents.current_indent));
             }
 
             array_node.raw_append_child(CstToken::new(']').into());
@@ -966,8 +957,7 @@ impl CstContainerNode {
                 let indents = indents.indent();
                 let mut properties = properties.into_iter().peekable();
                 while let Some((prop_name, value)) = properties.next() {
-                  object_node.raw_append_child(CstNewline::new(style_info.newline_kind).into());
-                  object_node.raw_append_child(CstWhitespace::new(indents.current_indent.clone()).into());
+                  object_node.raw_append_children(newline_and_indent(style_info.newline_kind, &indents.current_indent));
                   object_node.raw_insert_value_with_internal_indent(
                     None,
                     InsertValue::Property(&prop_name, value),
@@ -980,10 +970,7 @@ impl CstContainerNode {
                 }
               }
 
-              object_node.raw_append_children(vec![
-                CstNewline::new(style_info.newline_kind).into(),
-                CstWhitespace::new(indents.current_indent.clone()).into(),
-              ]);
+              object_node.raw_append_children(newline_and_indent(style_info.newline_kind, &indents.current_indent));
             }
 
             object_node.raw_append_child(CstToken::new('}').into());
@@ -1220,19 +1207,13 @@ impl CstRootNode {
   /// Computes the single indentation text of the file.
   pub fn single_indent_text(&self) -> Option<String> {
     let root_value = self.value()?;
-    let first_non_trivia_child = root_value.children_exclude_trivia_and_tokens().first()?.clone();
-    let mut last_whitespace = None;
-    for previous_trivia in first_non_trivia_child.previous_siblings() {
-      match previous_trivia {
-        CstNode::Leaf(CstLeafNode::Whitespace(whitespace)) => {
-          last_whitespace = Some(whitespace);
-        }
-        CstNode::Leaf(CstLeafNode::Newline(_)) => {
-          return last_whitespace.map(|whitespace| whitespace.0.borrow().value.clone());
-        }
-        _ => {
-          last_whitespace = None;
-        }
+    let root_indent = root_value.indent_text().unwrap_or_default();
+    for child in root_value.children_exclude_trivia_and_tokens() {
+      if let Some(child_indent) = child.indent_text()
+        && let Some(single_indent) = child_indent.strip_prefix(&root_indent)
+        && !single_indent.is_empty()
+      {
+        return Some(single_indent.to_string());
       }
     }
     None
@@ -1270,7 +1251,7 @@ impl CstRootNode {
       newline_kind: self.newline_kind(),
       uses_trailing_commas: uses_trailing_commas(self.clone().into()),
     };
-    let indents = compute_indents(&self.clone().into());
+    let mut indents = compute_indents(&self.clone().into());
     let mut insert_index = if let Some(root_value) = self.value() {
       let index = root_value.child_index();
       root_value.remove_raw();
@@ -1290,6 +1271,9 @@ impl CstRootNode {
         // insert a trailing newline
         container.raw_insert_child(Some(&mut index), CstNewline::new(style_info.newline_kind).into());
         index -= 1;
+      }
+      if let Some(line_indent) = indent_text_from_siblings(self.children()[..index].iter().rev().cloned(), true) {
+        indents.current_indent = line_indent;
       }
       index
     };
@@ -3109,7 +3093,10 @@ fn sort_comma_separated_children(
       new_children.extend_from_slice(&region[group.leading_lines]);
       for node in &region[group.original_indent] {
         if let CstNode::Leaf(CstLeafNode::Whitespace(ws)) = node {
-          new_children.push(CstWhitespace::new(ws.value()).into());
+          let value = ws.value();
+          if !value.is_empty() {
+            new_children.push(CstWhitespace::new(value).into());
+          }
         }
       }
     } else {
@@ -3543,13 +3530,20 @@ fn remove_comma_separated(node: CstNode) {
 }
 
 fn indent_text(node: &CstNode) -> Option<String> {
+  indent_text_from_siblings(node.previous_siblings(), node.parent().is_none_or(|p| p.is_root()))
+}
+
+fn indent_text_from_siblings(
+  previous_siblings: impl Iterator<Item = CstNode>,
+  allow_start_of_file: bool,
+) -> Option<String> {
   let mut last_whitespace: Option<String> = None;
-  for previous_sibling in node.previous_siblings() {
+  for previous_sibling in previous_siblings {
     match previous_sibling {
       CstNode::Container(_) => return None,
       CstNode::Leaf(leaf) => match leaf {
         CstLeafNode::Newline(_) => {
-          return last_whitespace;
+          return last_whitespace.filter(|s| !s.is_empty());
         }
         CstLeafNode::Whitespace(whitespace) => {
           last_whitespace = match last_whitespace {
@@ -3563,6 +3557,9 @@ fn indent_text(node: &CstNode) -> Option<String> {
         _ => return None,
       },
     }
+  }
+  if !allow_start_of_file {
+    return None;
   }
   // a leading BOM at the start of the file is not indentation
   let text = last_whitespace?;
@@ -3705,10 +3702,7 @@ fn insert_or_append_to_container(
     if force_multiline {
       container.raw_insert_children(
         Some(&mut insert_index),
-        vec![
-          CstNewline::new(style_info.newline_kind).into(),
-          CstWhitespace::new(child_indents.current_indent.clone()).into(),
-        ],
+        newline_and_indent(style_info.newline_kind, &child_indents.current_indent),
       );
       container.raw_insert_value_with_internal_indent(Some(&mut insert_index), value, &style_info, &child_indents);
       inserted_node = container.child_at_index(insert_index - 1).unwrap();
@@ -3748,10 +3742,7 @@ fn insert_or_append_to_container(
     if force_multiline {
       container.raw_insert_children(
         Some(&mut insert_index),
-        vec![
-          CstNewline::new(style_info.newline_kind).into(),
-          CstWhitespace::new(child_indents.current_indent.clone()).into(),
-        ],
+        newline_and_indent(style_info.newline_kind, &child_indents.current_indent),
       );
       container.raw_insert_value_with_internal_indent(Some(&mut insert_index), value, &style_info, &child_indents);
       inserted_node = container.child_at_index(insert_index - 1).unwrap();
@@ -3774,10 +3765,7 @@ fn insert_or_append_to_container(
         }
         container.raw_insert_children(
           Some(&mut insert_index),
-          vec![
-            CstNewline::new(style_info.newline_kind).into(),
-            CstWhitespace::new(child_indents.current_indent.clone()).into(),
-          ],
+          newline_and_indent(style_info.newline_kind, &child_indents.current_indent),
         );
       }
     } else if !container
@@ -3799,10 +3787,7 @@ fn insert_or_append_to_container(
       if !has_separating_newline(container.child_at_index(insert_index - 1).unwrap().next_siblings()) {
         container.raw_insert_children(
           Some(&mut insert_index),
-          vec![
-            CstNewline::new(style_info.newline_kind).into(),
-            CstWhitespace::new(indents.current_indent.clone()).into(),
-          ],
+          newline_and_indent(style_info.newline_kind, &indents.current_indent),
         );
       }
     }
@@ -3916,7 +3901,9 @@ fn ensure_multiline(container: &CstContainerNode) -> bool {
     }
 
     new_children.push(CstNewline::new(newline_kind).into());
-    new_children.push(CstWhitespace::new(child_indents.current_indent.clone()).into());
+    if !child_indents.current_indent.is_empty() {
+      new_children.push(CstWhitespace::new(child_indents.current_indent.clone()).into());
+    }
     new_children.push(child);
 
     // consume the next tokens until the next comma
@@ -3979,9 +3966,26 @@ impl Indents {
   }
 }
 
+fn newline_and_indent(newline_kind: CstNewlineKind, indent: &str) -> Vec<CstNode> {
+  if indent.is_empty() {
+    vec![CstNewline::new(newline_kind).into()]
+  } else {
+    vec![
+      CstNewline::new(newline_kind).into(),
+      CstWhitespace::new(indent.to_string()).into(),
+    ]
+  }
+}
+
 fn compute_indents(node: &CstNode) -> Indents {
   let mut indent_level = 0;
-  let mut stored_last_indent = node.indent_text();
+  let effective_node_indent = node.indent_text().or_else(|| {
+    node
+      .parent()
+      .filter(|p| p.is_object_prop())
+      .and_then(|p| p.indent_text())
+  });
+  let mut stored_last_indent = effective_node_indent.clone();
   let mut ancestors = node.ancestors().peekable();
 
   while ancestors.peek().and_then(|p| p.as_object_prop()).is_some() {
@@ -4002,7 +4006,9 @@ fn compute_indents(node: &CstNode) -> Indents {
     if let Some(indent_text) = ancestor.indent_text() {
       match stored_last_indent {
         Some(last_indent) => {
-          if let Some(single_indent_text) = last_indent.strip_prefix(&indent_text) {
+          if let Some(single_indent_text) = last_indent.strip_prefix(&indent_text)
+            && !single_indent_text.is_empty()
+          {
             return Indents {
               current_indent: format!("{}{}", last_indent, single_indent_text.repeat(indent_level - 1)),
               single_indent: single_indent_text.to_string(),
@@ -4019,33 +4025,61 @@ fn compute_indents(node: &CstNode) -> Indents {
     }
   }
 
+  let root_node = node.root_node();
+  let root_indent = root_node
+    .as_ref()
+    .and_then(|r| r.value())
+    .and_then(|v| v.indent_text())
+    .unwrap_or_default();
+
   if indent_level == 1
-    && let Some(indent_text) = node.indent_text()
+    && let Some(indent_text) = effective_node_indent
   {
+    let single_indent = indent_text
+      .strip_prefix(&root_indent)
+      .filter(|s| !s.is_empty())
+      .map(|s| s.to_string())
+      .or_else(|| discover_root_single_indent(root_node.as_ref(), &root_indent))
+      .unwrap_or_else(|| "  ".to_string());
     return Indents {
-      current_indent: indent_text.clone(),
-      single_indent: indent_text,
+      current_indent: indent_text,
+      single_indent,
     };
   }
 
   // try to discover the single indent level by looking at the root node's children
-  if let Some(root_value) = node.root_node().and_then(|r| r.value()) {
-    for child in root_value.children() {
-      if let Some(single_indent) = child.indent_text() {
-        return Indents {
-          current_indent: single_indent.repeat(indent_level),
-          single_indent,
-        };
-      }
-    }
+  if let Some(single_indent) = discover_root_single_indent(root_node.as_ref(), &root_indent) {
+    return Indents {
+      current_indent: format!("{}{}", root_indent, single_indent.repeat(indent_level)),
+      single_indent,
+    };
   }
 
   // assume two space indentation
   let single_indent = "  ";
   Indents {
-    current_indent: single_indent.repeat(indent_level),
+    current_indent: format!("{}{}", root_indent, single_indent.repeat(indent_level)),
     single_indent: single_indent.to_string(),
   }
+}
+
+fn discover_root_single_indent(root_node: Option<&CstRootNode>, root_indent: &str) -> Option<String> {
+  let root_node = root_node?;
+  if let Some(single_indent) = root_node.single_indent_text() {
+    return Some(single_indent);
+  }
+  // fall back to indented comments in an otherwise empty root container
+  let root_value = root_node.value()?;
+  for child in root_value.children() {
+    if child.is_comment()
+      && let Some(child_indent) = child.indent_text()
+      && let Some(single_indent) = child_indent.strip_prefix(root_indent)
+      && !single_indent.is_empty()
+    {
+      return Some(single_indent.to_string());
+    }
+  }
+  None
 }
 
 struct AncestorIterator {
@@ -7084,6 +7118,104 @@ value3: true
   }
 
   #[test]
+  fn no_empty_whitespace_nodes_and_indent_text_edge_cases() {
+    fn assert_no_empty_whitespace(node: &super::CstNode) {
+      match node {
+        super::CstNode::Leaf(super::CstLeafNode::Whitespace(ws)) => {
+          assert!(!ws.value().is_empty(), "found empty CstWhitespace node");
+        }
+        super::CstNode::Container(container) => {
+          for child in container.children() {
+            assert_no_empty_whitespace(&child);
+          }
+        }
+        super::CstNode::Leaf(_) => {}
+      }
+    }
+
+    // appending, removing, and re-appending inside a comment-only container preserves indentation
+    {
+      let cst = build_cst("[/* c */]");
+      let arr = cst.array_value().unwrap();
+      arr.append(json!({ "a": 1 }));
+      assert_eq!(cst.to_string(), "[/* c */\n  {\n    \"a\": 1\n  }\n]");
+      assert_no_empty_whitespace(&cst.clone().into());
+      arr.elements()[0].clone().remove();
+      arr.append(json!(1));
+      assert_eq!(cst.to_string(), "[/* c */\n  1\n]");
+      assert_no_empty_whitespace(&cst.clone().into());
+    }
+    {
+      let cst = build_cst("{/* c */}");
+      let obj = cst.object_value().unwrap();
+      obj.append("a", json!(1));
+      assert_eq!(cst.to_string(), "{\n  /* c */\n  \"a\": 1\n}");
+      assert_no_empty_whitespace(&cst.clone().into());
+      obj.get("a").unwrap().remove();
+      obj.append("b", json!(2));
+      assert_eq!(cst.to_string(), "{\n  /* c */\n  \"b\": 2\n}");
+      assert_no_empty_whitespace(&cst.clone().into());
+    }
+
+    // root set_value, container inserts, and ensure_multiline omit empty whitespace nodes
+    {
+      let cst = build_cst("");
+      cst.set_value(json!({ "a": 1 }));
+      assert_eq!(cst.to_string(), "{\n  \"a\": 1\n}\n");
+      assert_no_empty_whitespace(&cst.clone().into());
+    }
+    {
+      let cst = build_cst("");
+      cst.set_value(json!([{ "a": 1 }]));
+      assert_eq!(cst.to_string(), "[\n  {\n    \"a\": 1\n  }\n]\n");
+      assert_no_empty_whitespace(&cst.clone().into());
+    }
+    {
+      let cst = build_cst("{}");
+      let obj = cst.object_value().unwrap();
+      obj.append("b", json!(2));
+      obj.insert(0, "a", json!(1));
+      assert_eq!(cst.to_string(), "{\n  \"a\": 1,\n  \"b\": 2\n}");
+      assert_no_empty_whitespace(&cst.clone().into());
+    }
+    {
+      let cst = build_cst("{ \"a\": 1 }");
+      cst.object_value().unwrap().ensure_multiline();
+      assert_eq!(cst.to_string(), "{\n  \"a\": 1\n}");
+      assert_no_empty_whitespace(&cst.clone().into());
+    }
+
+    // an empty whitespace node before a child does not produce empty indentation
+    {
+      let cst = build_cst("{\n  \"a\": 1\n}");
+      let obj = cst.object_value().unwrap();
+      for child in obj.children() {
+        if let Some(ws) = child.as_whitespace() {
+          ws.set_value(String::new());
+        }
+      }
+      assert_eq!(obj.get("a").unwrap().indent_text(), None);
+      assert_eq!(cst.single_indent_text(), None);
+      obj.append("b", json!(2));
+      assert_eq!(cst.to_string(), "{\n\"a\": 1,\n  \"b\": 2\n}");
+    }
+
+    // inline space inside a non-root container missing its open delimiter is not file-start indentation
+    {
+      let cst = build_cst("[ 1]");
+      let arr = cst.array_value().unwrap();
+      arr.children().first().unwrap().as_token().unwrap().remove();
+      assert_eq!(arr.elements()[0].indent_text(), None);
+    }
+    {
+      let cst = build_cst("{ \"a\": 1}");
+      let obj = cst.object_value().unwrap();
+      obj.children().first().unwrap().as_token().unwrap().remove();
+      assert_eq!(obj.get("a").unwrap().indent_text(), None);
+    }
+  }
+
+  #[test]
   fn insert_into_empty_container_trailing_comma_and_whitespace() {
     // trailing comma goes right after the inserted value, before the closing newline and indent
     {
@@ -7751,6 +7883,220 @@ value3: true
       arr.children().last().unwrap().as_token().unwrap().remove();
       arr.elements()[1].clone().remove();
       assert_eq!(cst.to_string(), "[1, 3");
+    }
+  }
+
+  #[test]
+  fn compute_indents_nested_blank_lines_and_indented_root() {
+    // equal ancestor indentation does not derive an empty single_indent step
+    {
+      let cst = build_cst("{\n  \"a\": {\n  \"b\": {}\n  }\n}");
+      let b_obj = cst
+        .object_value()
+        .unwrap()
+        .object_value("a")
+        .unwrap()
+        .object_value("b")
+        .unwrap();
+      b_obj.append("k", json!(1));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": {\n  \"b\": {\n      \"k\": 1\n    }\n  }\n}"
+      );
+    }
+    {
+      let cst = build_cst("  {\n  \"a\": 1\n  }");
+      cst
+        .object_value()
+        .unwrap()
+        .get("a")
+        .unwrap()
+        .set_value(json!({ "k": 1 }));
+      assert_eq!(cst.to_string(), "  {\n  \"a\": {\n    \"k\": 1\n  }\n  }");
+    }
+    {
+      let cst = build_cst("  {\n  \"a\": {}\n  }");
+      cst
+        .object_value()
+        .unwrap()
+        .object_value("a")
+        .unwrap()
+        .append("k", json!(1));
+      assert_eq!(cst.to_string(), "  {\n  \"a\": {\n    \"k\": 1\n  }\n  }");
+    }
+
+    // blank lines with spaces do not override the indentation of real properties
+    {
+      let cst = build_cst("{\n \n    \"a\": 1\n}");
+      cst.set_value(json!({ "b": 2 }));
+      assert_eq!(cst.to_string(), "{\n    \"b\": 2\n}");
+    }
+    {
+      let cst = build_cst("{\n \n}");
+      cst.object_value().unwrap().append("a", json!(1));
+      assert_eq!(cst.to_string(), "{\n  \"a\": 1\n}");
+    }
+    {
+      let cst = build_cst("{\n \n    // comment\n}");
+      cst.object_value().unwrap().append("a", json!(1));
+      assert_eq!(cst.to_string(), "{\n    // comment\n    \"a\": 1\n}");
+    }
+
+    // immediate ObjectProp ancestor indentation is preserved for its container value
+    {
+      let cst = build_cst("{\n  \"a\": {\n      \"x\": {}\n  }\n}");
+      let x_obj = cst
+        .object_value()
+        .unwrap()
+        .object_value("a")
+        .unwrap()
+        .object_value("x")
+        .unwrap();
+      x_obj.append("k", json!(1));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": {\n      \"x\": {\n          \"k\": 1\n      }\n  }\n}"
+      );
+    }
+    {
+      let cst = build_cst("{\n  \"a\": {\n      \"x\": []\n  }\n}");
+      let x_arr = cst
+        .object_value()
+        .unwrap()
+        .object_value("a")
+        .unwrap()
+        .array_value("x")
+        .unwrap();
+      x_arr.append(json!({ "k": 1 }));
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": {\n      \"x\": [\n          {\n              \"k\": 1\n          }\n      ]\n  }\n}"
+      );
+    }
+    {
+      let cst = build_cst("{\n  \"a\": {\n      \"x\": { \"k\": 1 }\n  }\n}");
+      let x_obj = cst
+        .object_value()
+        .unwrap()
+        .object_value("a")
+        .unwrap()
+        .object_value("x")
+        .unwrap();
+      x_obj.ensure_multiline();
+      assert_eq!(
+        cst.to_string(),
+        "{\n  \"a\": {\n      \"x\": {\n          \"k\": 1\n      }\n  }\n}"
+      );
+    }
+
+    // indented root objects, primitives, and whitespace-only documents keep base indentation
+    {
+      let cst = build_cst("  {\n    \"a\": 1\n  }");
+      cst.set_value(json!({ "b": { "c": 2 } }));
+      assert_eq!(cst.to_string(), "  {\n    \"b\": {\n      \"c\": 2\n    }\n  }");
+    }
+    {
+      let cst = build_cst("  {\n      \"a\": 1\n  }");
+      cst.set_value(json!({ "b": { "c": 2 } }));
+      assert_eq!(cst.to_string(), "  {\n      \"b\": {\n          \"c\": 2\n      }\n  }");
+    }
+    {
+      let cst = build_cst("  1");
+      cst.set_value(json!({ "a": 1 }));
+      assert_eq!(cst.to_string(), "  {\n    \"a\": 1\n  }");
+    }
+    {
+      let cst = build_cst("  1");
+      cst.object_value_or_set().append("a", json!(1));
+      assert_eq!(cst.to_string(), "  {\n    \"a\": 1\n  }");
+    }
+    {
+      let cst = build_cst("  { \"a\": 1 }");
+      cst.object_value().unwrap().ensure_multiline();
+      assert_eq!(cst.to_string(), "  {\n    \"a\": 1\n  }");
+    }
+    {
+      let cst = build_cst("  {\n    \"a\": 1\n  }");
+      cst.object_value().unwrap().replace_with(json!({ "b": 2 }));
+      assert_eq!(cst.to_string(), "  {\n    \"b\": 2\n  }");
+    }
+    for (input, expected) in [
+      ("", "{\n  \"a\": 1\n}\n"),
+      ("  ", "  {\n    \"a\": 1\n  }\n"),
+      ("// c\n  ", "// c\n  {\n    \"a\": 1\n  }\n"),
+      ("// c\n  \n", "// c\n  {\n    \"a\": 1\n  }\n"),
+      ("// c\r\n  ", "// c\r\n  {\r\n    \"a\": 1\r\n  }\r\n"),
+      ("\u{FEFF}  ", "\u{FEFF}  {\n    \"a\": 1\n  }\n"),
+      ("{\n}", "{\n  \"a\": 1\n}"),
+      ("// comment", "// comment\n{\n  \"a\": 1\n}\n"),
+      ("// comment\n", "// comment\n{\n  \"a\": 1\n}\n"),
+    ] {
+      let cst = build_cst(input);
+      cst.set_value(json!({ "a": 1 }));
+      assert_eq!(cst.to_string(), expected, "input={input:?}");
+    }
+    {
+      let cst = build_cst("  ");
+      cst.object_value_or_set().append("a", json!(1));
+      assert_eq!(cst.to_string(), "  {\n    \"a\": 1\n  }\n");
+    }
+    {
+      let cst = build_cst("// c\n  ");
+      cst.object_value_or_set().append("a", json!(1));
+      assert_eq!(cst.to_string(), "// c\n  {\n    \"a\": 1\n  }\n");
+    }
+  }
+
+  #[test]
+  fn single_indent_text_indented_root_multiple_children_and_removed_comment() {
+    assert_eq!(
+      build_cst("  {\n    \"a\": 1\n  }").single_indent_text().as_deref(),
+      Some("  ")
+    );
+    assert_eq!(
+      build_cst("  {\n      \"a\": 1\n  }").single_indent_text().as_deref(),
+      Some("    ")
+    );
+    assert_eq!(
+      build_cst("{ \"a\": 1,\n  \"b\": 2\n}").single_indent_text().as_deref(),
+      Some("  ")
+    );
+    assert_eq!(build_cst("[1,\n    2\n]").single_indent_text().as_deref(), Some("    "));
+    assert_eq!(
+      build_cst("  {\n  \"a\": 1,\n    \"b\": 2\n  }")
+        .single_indent_text()
+        .as_deref(),
+      Some("  ")
+    );
+    assert_eq!(
+      build_cst("{\n \n    \"a\": 1\n}").single_indent_text().as_deref(),
+      Some("    ")
+    );
+
+    // adjacent whitespace nodes left after removing a block comment combine into the full indent
+    {
+      let cst = build_cst("{\n  /* c */  \"a\": 1\n}");
+      cst
+        .object_value()
+        .unwrap()
+        .children()
+        .into_iter()
+        .find_map(|c| c.as_comment())
+        .unwrap()
+        .remove();
+      assert_eq!(cst.single_indent_text().as_deref(), Some("    "));
+    }
+    {
+      let cst = build_cst("  {\n    /* c */  \"a\": 1\n  }");
+      cst
+        .object_value()
+        .unwrap()
+        .children()
+        .into_iter()
+        .find_map(|c| c.as_comment())
+        .unwrap()
+        .remove();
+      assert_eq!(cst.single_indent_text().as_deref(), Some("    "));
     }
   }
 }
