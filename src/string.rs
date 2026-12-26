@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseStringError {
   pub byte_index: usize,
   pub kind: ParseStringErrorKind,
@@ -105,25 +106,35 @@ pub fn parse_string(text: &str) -> Result<Cow<'_, str>, ParseStringError> {
   };
 
   // the scanner already validated this text, or the caller set it raw, so decode it leniently
-  parse_string_with_char_provider(&mut provider, true)
+  let value = parse_string_with_char_provider(&mut provider, true)?;
+  if provider.byte_index() != text.len() {
+    return Err(ParseStringError {
+      byte_index: provider.byte_index(),
+      kind: ParseStringErrorKind::UnterminatedStringLiteral,
+    });
+  }
+  Ok(value)
 }
 
 pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
   chars: &mut T,
   allow_extended_escapes: bool,
 ) -> Result<Cow<'a, str>, ParseStringError> {
-  debug_assert!(
-    chars.current_char() == Some('\'') || chars.current_char() == Some('"'),
-    "Expected \", was {:?}",
-    chars.current_char()
-  );
-  let is_double_quote = chars.current_char() == Some('"');
-  let quote = if is_double_quote { b'"' } else { b'\'' };
-  let mut last_start_byte_index = chars.byte_index() + 1;
+  let token_start = chars.byte_index();
+  let (is_double_quote, quote) = match chars.current_char() {
+    Some('"') => (true, b'"'),
+    Some('\'') => (false, b'\''),
+    _ => {
+      return Err(ParseStringError {
+        byte_index: token_start,
+        kind: ParseStringErrorKind::UnterminatedStringLiteral,
+      });
+    }
+  };
+  let mut last_start_byte_index = token_start + 1;
   let mut text: Option<String> = None;
   let mut last_was_backslash = false;
   let mut found_end_string = false;
-  let token_start = chars.byte_index();
 
   while let Some(current_char) = chars.move_next_char() {
     if last_was_backslash {
@@ -372,4 +383,88 @@ fn last_char_start(text: &str, end: usize) -> usize {
     start -= 1;
   }
   start
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::scanner::Scanner;
+
+  #[test]
+  fn parse_string_with_char_provider_rejects_missing_opening_quote() {
+    for input in ["", "a", "abc'", "é'", " \"a\""] {
+      let mut scanner = Scanner::new(input, &Default::default());
+      assert_eq!(
+        parse_string_with_char_provider(&mut scanner, true),
+        Err(ParseStringError {
+          byte_index: 0,
+          kind: ParseStringErrorKind::UnterminatedStringLiteral,
+        }),
+        "input={input:?}",
+      );
+    }
+  }
+
+  #[test]
+  fn parse_string_with_char_provider_leaves_trailing_tokens_for_scanner() {
+    let mut scanner = Scanner::new("\"a\\nb\", 1", &Default::default());
+    let value = parse_string_with_char_provider(&mut scanner, true).unwrap();
+    assert_eq!(value, "a\nb");
+    assert_eq!(scanner.byte_index(), 6);
+    assert_eq!(scanner.current_char(), Some(','));
+  }
+
+  #[cfg(feature = "cst")]
+  #[test]
+  fn parse_string_rejects_malformed_delimiters_and_trailing_text() {
+    for (input, expected_byte_index) in [
+      ("", 0),
+      ("a", 0),
+      ("abc'", 0),
+      ("é'", 0),
+      (" \"a\"", 0),
+      ("'", 0),
+      ("\"", 0),
+      ("'a", 0),
+      ("\"a", 0),
+      ("\"a'", 0),
+      ("'a\"", 0),
+      ("\"a\\", 0),
+      ("\"a\"extra", 3),
+      ("'a'extra", 3),
+      ("\"a\\n\"extra", 5),
+      ("\"a\"\"b\"", 3),
+      ("\"a\" ", 3),
+      ("\"a\"é", 3),
+    ] {
+      assert_eq!(
+        parse_string(input),
+        Err(ParseStringError {
+          byte_index: expected_byte_index,
+          kind: ParseStringErrorKind::UnterminatedStringLiteral,
+        }),
+        "input={input:?}",
+      );
+    }
+  }
+
+  #[cfg(feature = "cst")]
+  #[test]
+  fn parse_string_decodes_valid_single_and_double_quoted_strings() {
+    for (input, expected) in [
+      (r#""""#, ""),
+      ("''", ""),
+      (r#""hello""#, "hello"),
+      ("'hello'", "hello"),
+      (r#""café € 😀""#, "café € 😀"),
+      ("'café € 😀'", "café € 😀"),
+      (r#""a\nb\tc\"d\\e\u0041\uD83D\uDE00""#, "a\nb\tc\"d\\eA😀"),
+      (r#"'it\'s \"ok\" \x41\v\0'"#, "it's \"ok\" A\u{0B}\0"),
+      ("'line\\\ncontinued'", "linecontinued"),
+      ("'line\\\r\ncontinued'", "linecontinued"),
+      (r#""it\'s""#, "it's"),
+    ] {
+      assert_eq!(parse_string(input).unwrap(), expected, "input={input:?}");
+    }
+  }
 }

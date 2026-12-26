@@ -3861,6 +3861,7 @@ impl Iterator for PreviousSiblingIterator {
 mod test {
   use pretty_assertions::assert_eq;
 
+  use crate::ParseStringErrorKind;
   use crate::cst::CstInputValue;
   use crate::cst::CstNewlineKind;
   use crate::cst::TrailingCommaMode;
@@ -5657,5 +5658,107 @@ value3: true
     assert_eq!(root.to_string(), text);
     #[cfg(feature = "serde_json")]
     assert_eq!(root.to_serde_value().unwrap(), serde_json::json!({ "a": 1 }));
+  }
+
+  #[test]
+  fn string_lit_set_raw_value_malformed_and_valid() {
+    let root = build_cst(r#""initial""#);
+    let string_lit = root.value().unwrap().as_string_lit().unwrap();
+
+    for raw in [
+      "",
+      "a",
+      "abc'",
+      "é'",
+      "'a",
+      "\"a",
+      "'",
+      "\"",
+      "\"a'",
+      "'a\"",
+      "\"a\\",
+      "\"a\"extra",
+      "'a'extra",
+      "\"a\\n\"extra",
+      "\"a\"\"b\"",
+      "\"a\" ",
+      " \"a\"",
+      "\"a\"é",
+    ] {
+      string_lit.set_raw_value(raw.to_string());
+      assert_eq!(
+        string_lit.decoded_value(),
+        Err(ParseStringErrorKind::UnterminatedStringLiteral),
+        "raw={raw:?}",
+      );
+      #[cfg(feature = "serde_json")]
+      {
+        assert_eq!(string_lit.to_serde_value(), None, "raw={raw:?}");
+        assert_eq!(root.to_serde_value(), None, "raw={raw:?}");
+      }
+    }
+
+    for (raw, expected_err) in [
+      (r#""\1""#, ParseStringErrorKind::InvalidEscape),
+      (r#""\x4""#, ParseStringErrorKind::ExpectedTwoHexDigits),
+      (r#""\u123""#, ParseStringErrorKind::ExpectedFourHexDigits),
+    ] {
+      string_lit.set_raw_value(raw.to_string());
+      assert_eq!(string_lit.decoded_value(), Err(expected_err), "raw={raw:?}");
+      #[cfg(feature = "serde_json")]
+      assert_eq!(string_lit.to_serde_value(), None, "raw={raw:?}");
+    }
+
+    for (raw, expected) in [
+      (r#""""#, ""),
+      ("''", ""),
+      (r#""hello""#, "hello"),
+      ("'hello'", "hello"),
+      (r#""café € 😀""#, "café € 😀"),
+      ("'café € 😀'", "café € 😀"),
+      (
+        r#""line1\nline2\t\"quoted\"\\path\u0041\uD83D\uDE00""#,
+        "line1\nline2\t\"quoted\"\\pathA😀",
+      ),
+      (r#"'it\'s \"quoted\" \x41\v\0'"#, "it's \"quoted\" A\u{0B}\0"),
+      ("'line\\\ncontinued'", "linecontinued"),
+      ("'line\\\r\ncontinued'", "linecontinued"),
+      (r#""it\'s""#, "it's"),
+    ] {
+      string_lit.set_raw_value(raw.to_string());
+      assert_eq!(string_lit.decoded_value().unwrap(), expected, "raw={raw:?}");
+      #[cfg(feature = "serde_json")]
+      {
+        assert_eq!(
+          string_lit.to_serde_value(),
+          Some(serde_json::Value::String(expected.to_string())),
+          "raw={raw:?}",
+        );
+        assert_eq!(
+          root.to_serde_value(),
+          Some(serde_json::Value::String(expected.to_string())),
+          "raw={raw:?}",
+        );
+      }
+    }
+
+    // malformed raw value on a quoted property name
+    let obj_root = build_cst(r#"{"a": 1}"#);
+    let obj = obj_root.object_value().unwrap();
+    let prop = obj.get("a").unwrap();
+    let key_lit = prop.name().unwrap().as_string_lit().unwrap();
+    for raw in ["", "abc'", "é'", "\"a\"extra", "'a'extra"] {
+      key_lit.set_raw_value(raw.to_string());
+      assert_eq!(
+        prop.name().unwrap().decoded_value(),
+        Err(ParseStringErrorKind::UnterminatedStringLiteral),
+        "raw={raw:?}",
+      );
+      assert_eq!(prop.decoded_name(), None, "raw={raw:?}");
+      assert!(obj.get("a").is_none(), "raw={raw:?}");
+      assert!(obj.get("bc").is_none(), "raw={raw:?}");
+      #[cfg(feature = "serde_json")]
+      assert_eq!(obj.to_serde_value(), Some(serde_json::json!({})), "raw={raw:?}");
+    }
   }
 }
