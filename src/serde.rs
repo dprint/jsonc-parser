@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::marker::PhantomData;
 
 use ::serde::de::DeserializeSeed;
 use ::serde::de::EnumAccess;
@@ -69,13 +70,8 @@ pub fn parse_to_serde_value<T: ::serde::de::DeserializeOwned>(
 
   let token = parser.scan()?;
   let value_start = parser.scanner.token_start();
-  match token {
-    Some(token) => parser.put_back(token),
-    None => parser.put_back(Token::Null),
-  }
-
-  let value = T::deserialize(&mut parser)
-    .map_err(|e| e.with_position(Range::new(value_start, parser.scanner.token_end()), text))?;
+  let token = token.unwrap_or(Token::Null);
+  let value = deserialize_put_back(&mut parser, token, value_start, |p| T::deserialize(p))?;
   if parser.scan()?.is_some() {
     return Err(
       parser
@@ -122,21 +118,17 @@ impl<'de> ::serde::Deserializer<'de> for &mut JsoncParser<'de> {
     let token = self.scan()?;
     let value_start = self.scanner.token_start();
     let text = self.text;
-    let result = match token {
-      Some(Token::Null) => visitor.visit_none(),
-      Some(token) => {
-        self.put_back(token);
-        visitor.visit_some(&mut *self)
-      }
-      None => {
-        return Err(
-          self
-            .scanner
-            .create_error_for_current_token(ParseErrorKind::Custom("unexpected end of input".to_string())),
-        );
-      }
-    };
-    result.map_err(|e| e.with_position(Range::new(value_start, self.scanner.token_end()), text))
+    match token {
+      Some(Token::Null) => visitor
+        .visit_none()
+        .map_err(|e: ParseError| e.with_position(Range::new(value_start, self.scanner.token_end()), text)),
+      Some(token) => deserialize_put_back(self, token, value_start, |p| visitor.visit_some(p)),
+      None => Err(
+        self
+          .scanner
+          .create_error_for_current_token(ParseErrorKind::Custom("unexpected end of input".to_string())),
+      ),
+    }
   }
 
   fn deserialize_enum<V: Visitor<'de>>(
@@ -246,15 +238,45 @@ fn deserialize_value<'de, T: DeserializeSeed<'de>>(
   parser: &mut JsoncParser<'de>,
   seed: T,
 ) -> Result<T::Value, ParseError> {
-  let token = parser.scan()?;
+  let Some(token) = parser.scan()? else {
+    return Err(
+      parser
+        .scanner
+        .create_error_for_current_token(ParseErrorKind::Custom("unexpected end of input".to_string())),
+    );
+  };
   let value_start = parser.scanner.token_start();
-  let text = parser.text;
-  if let Some(token) = token {
-    parser.put_back(token);
+  deserialize_put_back(parser, token, value_start, |p| seed.deserialize(p))
+}
+
+/// Validates a scanned value token, puts it back for user deserialization,
+/// and drains any value left unconsumed so `pending_token` is always cleared.
+fn deserialize_put_back<'de, T>(
+  parser: &mut JsoncParser<'de>,
+  token: Token<'de>,
+  value_start: usize,
+  f: impl FnOnce(&mut JsoncParser<'de>) -> Result<T, ParseError>,
+) -> Result<T, ParseError> {
+  if !token.is_value_start() {
+    return Err(parser.unexpected_token_error(&token));
   }
-  seed
-    .deserialize(&mut *parser)
-    .map_err(|e| e.with_position(Range::new(value_start, parser.scanner.token_end()), text))
+  let text = parser.text;
+  parser.put_back(token);
+  match f(parser) {
+    Ok(value) => {
+      if parser.has_pending_token() {
+        <::serde::de::IgnoredAny as ::serde::Deserialize>::deserialize(&mut *parser)?;
+      }
+      Ok(value)
+    }
+    Err(e) => {
+      let err = e.with_position(Range::new(value_start, parser.scanner.token_end()), text);
+      if parser.has_pending_token() {
+        let _ = <::serde::de::IgnoredAny as ::serde::Deserialize>::deserialize(&mut *parser);
+      }
+      Err(err)
+    }
+  }
 }
 
 // number handling
@@ -499,12 +521,7 @@ impl<'de, 'b> SeqAccess<'de> for ScannerSeqAccess<'de, 'b> {
       Some(token) => {
         self.state.set(SeqState::AfterElement);
         let value_start = self.parser.scanner.token_start();
-        let text = self.parser.text;
-        self.parser.put_back(token);
-        seed
-          .deserialize(&mut *self.parser)
-          .map(Some)
-          .map_err(|e| e.with_position(Range::new(value_start, self.parser.scanner.token_end()), text))
+        deserialize_put_back(self.parser, token, value_start, |p| seed.deserialize(p)).map(Some)
       }
       None => Err(
         self
@@ -598,6 +615,16 @@ impl<'de, 'b> MapAccess<'de> for ScannerMapAccess<'de, 'b> {
   }
 
   fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+    if self.state.get() != MapState::PendingValue {
+      return Err(
+        self
+          .parser
+          .scanner
+          .create_error_for_current_token(ParseErrorKind::Custom(
+            "next_value_seed called before next_key_seed".to_string(),
+          )),
+      );
+    }
     self.last_key_range.set(None);
     self.parser.scan_object_colon()?;
     self.state.set(MapState::AfterEntry);
@@ -761,11 +788,17 @@ fn deserialize_enum_object<'de, V: Visitor<'de>>(
   let variant_range = Range::new(parser.scanner.token_start(), parser.scanner.token_end());
   parser.scan_object_colon()?;
 
+  let value_consumed = Cell::new(false);
   let value = visitor.visit_enum(ObjectEnumAccess {
     parser,
     variant: key.into_cow(),
     variant_range,
+    value_consumed: &value_consumed,
   })?;
+
+  if !value_consumed.get() {
+    <::serde::de::IgnoredAny as ::serde::Deserialize>::deserialize(&mut *parser)?;
+  }
 
   match parser.scan_object_entry(false)? {
     None => Ok(value),
@@ -781,6 +814,7 @@ struct ObjectEnumAccess<'a, 'b> {
   parser: &'b mut JsoncParser<'a>,
   variant: Cow<'a, str>,
   variant_range: Range,
+  value_consumed: &'b Cell<bool>,
 }
 
 impl<'de, 'b> EnumAccess<'de> for ObjectEnumAccess<'de, 'b> {
@@ -794,26 +828,36 @@ impl<'de, 'b> EnumAccess<'de> for ObjectEnumAccess<'de, 'b> {
         self.variant,
       ))
       .map_err(|e| e.with_position(self.variant_range, text))?;
-    Ok((variant, ObjectVariantAccess { parser: self.parser }))
+    Ok((
+      variant,
+      ObjectVariantAccess {
+        parser: self.parser,
+        value_consumed: self.value_consumed,
+      },
+    ))
   }
 }
 
 struct ObjectVariantAccess<'a, 'b> {
   parser: &'b mut JsoncParser<'a>,
+  value_consumed: &'b Cell<bool>,
 }
 
 impl<'de, 'b> VariantAccess<'de> for ObjectVariantAccess<'de, 'b> {
   type Error = ParseError;
 
   fn unit_variant(self) -> Result<(), Self::Error> {
-    ::serde::Deserialize::deserialize(&mut *self.parser)
+    self.value_consumed.set(true);
+    deserialize_value(self.parser, PhantomData::<()>)
   }
 
   fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Self::Error> {
+    self.value_consumed.set(true);
     deserialize_value(self.parser, seed)
   }
 
   fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error> {
+    self.value_consumed.set(true);
     match self.parser.scan()? {
       Some(Token::OpenBracket) => deserialize_token(self.parser, Token::OpenBracket, visitor),
       other => Err(unexpected_or_expected_error(
@@ -829,6 +873,7 @@ impl<'de, 'b> VariantAccess<'de> for ObjectVariantAccess<'de, 'b> {
     _fields: &'static [&'static str],
     visitor: V,
   ) -> Result<V::Value, Self::Error> {
+    self.value_consumed.set(true);
     match self.parser.scan()? {
       Some(Token::OpenBrace) => deserialize_token(self.parser, Token::OpenBrace, visitor),
       other => Err(unexpected_or_expected_error(
@@ -4000,6 +4045,994 @@ mod tests {
     assert_eq!(err.range(), Range::new(text.len(), text.len()));
     assert_eq!(err.line_display(), 2);
     assert_eq!(err.column_display(), 1);
+  }
+
+  #[test]
+  fn it_should_drain_unconsumed_pending_tokens_for_non_consuming_deserializers() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct NoRead;
+
+    impl<'de> ::serde::Deserialize<'de> for NoRead {
+      fn deserialize<D: ::serde::Deserializer<'de>>(_deserializer: D) -> Result<Self, D::Error> {
+        Ok(NoRead)
+      }
+    }
+
+    #[derive(::serde::Deserialize, Debug, PartialEq)]
+    #[serde(crate = "::serde")]
+    enum Wrapper {
+      Wrap(NoRead),
+    }
+
+    let default_opts = ParseOptions::default();
+    let strict_opts = strict_options();
+
+    // root value with empty/comment input, valid values, trailing values, and syntax errors
+    assert_eq!(
+      parse_to_serde_value::<NoRead>("// comment\n", &default_opts).unwrap(),
+      NoRead
+    );
+    let err = parse_to_serde_value::<NoRead>("// comment\n", &strict_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::CommentsNotAllowed), "got: {err}");
+
+    for opts in [&default_opts, &strict_opts] {
+      assert_eq!(parse_to_serde_value::<NoRead>("", opts).unwrap(), NoRead);
+      assert_eq!(parse_to_serde_value::<NoRead>("   ", opts).unwrap(), NoRead);
+      assert_eq!(parse_to_serde_value::<NoRead>("1", opts).unwrap(), NoRead);
+      assert_eq!(
+        parse_to_serde_value::<NoRead>(r#"{"a": [1, 2]}"#, opts).unwrap(),
+        NoRead
+      );
+
+      let err = parse_to_serde_value::<NoRead>("1 2", opts).unwrap_err();
+      assert!(
+        matches!(err.kind(), ParseErrorKind::MultipleRootJsonValues),
+        "got: {err}"
+      );
+      assert_eq!(
+        err.to_string(),
+        "Text cannot contain more than one JSON value on line 1 column 3"
+      );
+
+      let err = parse_to_serde_value::<NoRead>("{bad}", opts).unwrap_err();
+      assert!(
+        matches!(
+          err.kind(),
+          ParseErrorKind::ExpectedColonAfterObjectKey | ParseErrorKind::ExpectedStringObjectProperty
+        ),
+        "got: {err}"
+      );
+
+      let err = parse_to_serde_value::<NoRead>("[1, 2", opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::UnterminatedArray), "got: {err}");
+
+      for (bad, expected_kind) in [
+        ("}", ParseErrorKind::UnexpectedCloseBrace),
+        ("]", ParseErrorKind::UnexpectedCloseBracket),
+        (",", ParseErrorKind::UnexpectedComma),
+        (":", ParseErrorKind::UnexpectedColon),
+        ("foo", ParseErrorKind::UnexpectedWord),
+      ] {
+        let err = parse_to_serde_value::<NoRead>(bad, opts).unwrap_err();
+        assert_eq!(
+          std::mem::discriminant(err.kind()),
+          std::mem::discriminant(&expected_kind),
+          "input: {bad}, got: {err}"
+        );
+      }
+    }
+
+    assert_eq!(parse_to_serde_value::<NoRead>("[1 2]", &default_opts).unwrap(), NoRead);
+    let err = parse_to_serde_value::<NoRead>("[1 2]", &strict_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedComma), "got: {err}");
+
+    assert_eq!(parse_to_serde_value::<NoRead>("[1,]", &default_opts).unwrap(), NoRead);
+    let err = parse_to_serde_value::<NoRead>("[1,]", &strict_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::TrailingCommasNotAllowed),
+      "got: {err}"
+    );
+
+    assert_eq!(
+      parse_to_serde_value::<NoRead>("{ a: 1 }", &default_opts).unwrap(),
+      NoRead
+    );
+    let err = parse_to_serde_value::<NoRead>("{ a: 1 }", &strict_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::ExpectedStringObjectProperty),
+      "got: {err}"
+    );
+
+    // sequences: Vec, tuple, and fixed-size array
+    for opts in [&default_opts, &strict_opts] {
+      assert_eq!(parse_to_serde_value::<Vec<NoRead>>("[1]", opts).unwrap(), vec![NoRead]);
+      assert_eq!(
+        parse_to_serde_value::<Vec<NoRead>>(r#"[1, {"a": [2, 3]}, "x"]"#, opts).unwrap(),
+        vec![NoRead, NoRead, NoRead]
+      );
+      assert_eq!(
+        parse_to_serde_value::<(NoRead, u32)>("[1, 2]", opts).unwrap(),
+        (NoRead, 2)
+      );
+      assert_eq!(
+        parse_to_serde_value::<(NoRead, u32)>(r#"[{"a": [1, 2]}, 42]"#, opts).unwrap(),
+        (NoRead, 42)
+      );
+      assert_eq!(parse_to_serde_value::<[NoRead; 1]>("[1]", opts).unwrap(), [NoRead]);
+      assert_eq!(parse_to_serde_value::<[NoRead; 1]>("[1, 2]", opts).unwrap(), [NoRead]);
+
+      let err = parse_to_serde_value::<Vec<NoRead>>("[{bad}]", opts).unwrap_err();
+      assert!(
+        matches!(
+          err.kind(),
+          ParseErrorKind::ExpectedColonAfterObjectKey | ParseErrorKind::ExpectedStringObjectProperty
+        ),
+        "got: {err}"
+      );
+
+      for (bad, expected_kind) in [
+        ("[,]", ParseErrorKind::UnexpectedComma),
+        ("[}]", ParseErrorKind::UnexpectedCloseBrace),
+        ("[:]", ParseErrorKind::UnexpectedColon),
+        ("[foo]", ParseErrorKind::UnexpectedWord),
+      ] {
+        let err = parse_to_serde_value::<Vec<NoRead>>(bad, opts).unwrap_err();
+        assert_eq!(
+          std::mem::discriminant(err.kind()),
+          std::mem::discriminant(&expected_kind),
+          "input: {bad}, got: {err}"
+        );
+      }
+    }
+
+    assert_eq!(
+      parse_to_serde_value::<Vec<NoRead>>("[1 2]", &default_opts).unwrap(),
+      vec![NoRead, NoRead]
+    );
+    let err = parse_to_serde_value::<Vec<NoRead>>("[1 2]", &strict_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedComma), "got: {err}");
+    assert_eq!(err.to_string(), "Expected comma on line 1 column 3");
+
+    assert_eq!(
+      parse_to_serde_value::<Vec<NoRead>>("[1,]", &default_opts).unwrap(),
+      vec![NoRead]
+    );
+    let err = parse_to_serde_value::<Vec<NoRead>>("[1,]", &strict_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::TrailingCommasNotAllowed),
+      "got: {err}"
+    );
+    assert_eq!(err.to_string(), "Trailing commas are not allowed on line 1 column 3");
+
+    assert_eq!(
+      parse_to_serde_value::<[NoRead; 1]>("[1 2]", &default_opts).unwrap(),
+      [NoRead]
+    );
+    let err = parse_to_serde_value::<[NoRead; 1]>("[1 2]", &strict_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedComma), "got: {err}");
+
+    assert_eq!(
+      parse_to_serde_value::<[NoRead; 1]>("[1,]", &default_opts).unwrap(),
+      [NoRead]
+    );
+    let err = parse_to_serde_value::<[NoRead; 1]>("[1,]", &strict_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::TrailingCommasNotAllowed),
+      "got: {err}"
+    );
+
+    // map values and enum newtype variants (deserialize_value)
+    for opts in [&default_opts, &strict_opts] {
+      let map = parse_to_serde_value::<HashMap<String, NoRead>>(r#"{"a": 1, "b": {"c": [2, 3]}}"#, opts).unwrap();
+      assert_eq!(
+        map,
+        HashMap::from([("a".to_string(), NoRead), ("b".to_string(), NoRead)])
+      );
+
+      let err = parse_to_serde_value::<HashMap<String, NoRead>>(r#"{"a": {bad}}"#, opts).unwrap_err();
+      assert!(
+        matches!(
+          err.kind(),
+          ParseErrorKind::ExpectedColonAfterObjectKey | ParseErrorKind::ExpectedStringObjectProperty
+        ),
+        "got: {err}"
+      );
+
+      let err = parse_to_serde_value::<HashMap<String, NoRead>>(r#"{"a":"#, opts).unwrap_err();
+      assert_eq!(err.to_string(), "unexpected end of input on line 1 column 6");
+
+      let err = parse_to_serde_value::<HashMap<String, NoRead>>(r#"{"a": }"#, opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::UnexpectedCloseBrace), "got: {err}");
+
+      let err = parse_to_serde_value::<HashMap<String, NoRead>>(r#"{"a": ,}"#, opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::UnexpectedComma), "got: {err}");
+
+      let err = parse_to_serde_value::<HashMap<String, NoRead>>(r#"{"a": foo}"#, opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::UnexpectedWord), "got: {err}");
+
+      assert_eq!(
+        parse_to_serde_value::<Wrapper>(r#"{"Wrap": {"k": [1, 2]}}"#, opts).unwrap(),
+        Wrapper::Wrap(NoRead)
+      );
+      let err = parse_to_serde_value::<Wrapper>(r#"{"Wrap": {bad}}"#, opts).unwrap_err();
+      assert!(
+        matches!(
+          err.kind(),
+          ParseErrorKind::ExpectedColonAfterObjectKey | ParseErrorKind::ExpectedStringObjectProperty
+        ),
+        "got: {err}"
+      );
+      let err = parse_to_serde_value::<Wrapper>(r#"{"Wrap":"#, opts).unwrap_err();
+      assert_eq!(err.to_string(), "unexpected end of input on line 1 column 9");
+      let err = parse_to_serde_value::<Wrapper>(r#"{"Wrap": }"#, opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::UnexpectedCloseBrace), "got: {err}");
+      let err = parse_to_serde_value::<Wrapper>(r#"{"Wrap": 1, "Extra": 2}"#, opts).unwrap_err();
+      assert_eq!(err.to_string(), "unexpected extra property in enum on line 1 column 13");
+    }
+
+    assert!(parse_to_serde_value::<HashMap<String, NoRead>>(r#"{"a": 1 "b": 2}"#, &default_opts).is_ok());
+    let err = parse_to_serde_value::<HashMap<String, NoRead>>(r#"{"a": 1 "b": 2}"#, &strict_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::ExpectedComma), "got: {err}");
+    assert_eq!(err.to_string(), "Expected comma on line 1 column 8");
+
+    assert!(parse_to_serde_value::<HashMap<String, NoRead>>(r#"{"a": 1,}"#, &default_opts).is_ok());
+    let err = parse_to_serde_value::<HashMap<String, NoRead>>(r#"{"a": 1,}"#, &strict_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::TrailingCommasNotAllowed),
+      "got: {err}"
+    );
+    assert_eq!(err.to_string(), "Trailing commas are not allowed on line 1 column 8");
+
+    // Option<NoRead> and nested Option<Option<NoRead>>
+    for opts in [&default_opts, &strict_opts] {
+      assert_eq!(parse_to_serde_value::<Option<NoRead>>("", opts).unwrap(), None);
+      assert_eq!(parse_to_serde_value::<Option<NoRead>>("null", opts).unwrap(), None);
+      assert_eq!(parse_to_serde_value::<Option<NoRead>>("1", opts).unwrap(), Some(NoRead));
+      assert_eq!(
+        parse_to_serde_value::<Option<NoRead>>(r#"{"a": [1, 2]}"#, opts).unwrap(),
+        Some(NoRead)
+      );
+      assert_eq!(
+        parse_to_serde_value::<Vec<Option<NoRead>>>(r#"[null, 1, {"a": 2}]"#, opts).unwrap(),
+        vec![None, Some(NoRead), Some(NoRead)]
+      );
+      assert_eq!(
+        parse_to_serde_value::<Option<Option<NoRead>>>("1", opts).unwrap(),
+        Some(Some(NoRead))
+      );
+
+      let err = parse_to_serde_value::<Option<NoRead>>("1 2", opts).unwrap_err();
+      assert!(
+        matches!(err.kind(), ParseErrorKind::MultipleRootJsonValues),
+        "got: {err}"
+      );
+      let err = parse_to_serde_value::<Option<NoRead>>("{bad}", opts).unwrap_err();
+      assert!(
+        matches!(
+          err.kind(),
+          ParseErrorKind::ExpectedColonAfterObjectKey | ParseErrorKind::ExpectedStringObjectProperty
+        ),
+        "got: {err}"
+      );
+      let err = parse_to_serde_value::<Option<Option<NoRead>>>("{bad}", opts).unwrap_err();
+      assert!(
+        matches!(
+          err.kind(),
+          ParseErrorKind::ExpectedColonAfterObjectKey | ParseErrorKind::ExpectedStringObjectProperty
+        ),
+        "got: {err}"
+      );
+    }
+
+    // nesting depth enforcement and unwinding when draining unconsumed values
+    let depth_512 = format!("{}{}", "[".repeat(512), "]".repeat(512));
+    let depth_513 = format!("{}{}", "[".repeat(513), "]".repeat(513));
+    assert_eq!(
+      parse_to_serde_value::<NoRead>(&depth_512, &default_opts).unwrap(),
+      NoRead
+    );
+    let err = parse_to_serde_value::<NoRead>(&depth_513, &default_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::NestingDepthExceeded), "got: {err}");
+    assert_depth_zero_after_enum_err::<Option<NoRead>>(&depth_513, &default_opts);
+    assert_depth_zero_after_enum_err::<Vec<NoRead>>(&depth_513, &default_opts);
+
+    let map_deep = format!(r#"{{"a": {depth_512}}}"#);
+    let err = parse_to_serde_value::<HashMap<String, NoRead>>(&map_deep, &default_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::NestingDepthExceeded), "got: {err}");
+    assert_depth_zero_after_enum_err::<HashMap<String, NoRead>>(&map_deep, &default_opts);
+
+    let wrap_deep = format!(r#"{{"Wrap": {depth_512}}}"#);
+    let err = parse_to_serde_value::<Wrapper>(&wrap_deep, &default_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::NestingDepthExceeded), "got: {err}");
+    assert_depth_zero_after_enum_err::<Wrapper>(&wrap_deep, &default_opts);
+    assert_depth_zero_after_enum_err::<Wrapper>(r#"{"Wrap": {bad}}"#, &default_opts);
+    assert_depth_zero_after_enum_err::<Wrapper>(r#"{"Wrap":"#, &default_opts);
+  }
+
+  #[test]
+  fn it_should_clear_pending_tokens_when_deserializer_errors_without_reading() {
+    #[derive(Debug)]
+    struct AlwaysErr;
+
+    impl<'de> ::serde::Deserialize<'de> for AlwaysErr {
+      fn deserialize<D: ::serde::Deserializer<'de>>(_deserializer: D) -> Result<Self, D::Error> {
+        Err(::serde::de::Error::custom("boom"))
+      }
+    }
+
+    let default_opts = ParseOptions::default();
+    let strict_opts = strict_options();
+
+    // error position attaches before discarding the pending token
+    let err = parse_to_serde_value::<AlwaysErr>("\n  42", &default_opts).unwrap_err();
+    assert_eq!(err.range(), Range::new(3, 5));
+    assert_eq!(err.to_string(), "boom on line 2 column 3");
+
+    let err = parse_to_serde_value::<AlwaysErr>("", &default_opts).unwrap_err();
+    assert_eq!(err.range(), Range::new(0, 0));
+    assert_eq!(err.to_string(), "boom on line 1 column 1");
+
+    let err = parse_to_serde_value::<AlwaysErr>("}", &default_opts).unwrap_err();
+    assert!(matches!(err.kind(), ParseErrorKind::UnexpectedCloseBrace), "got: {err}");
+
+    // direct deserialize_option clears pending_token after an error
+    let mut parser = JsoncParser::new("\n  {\"k\": [1, 2]}", &default_opts);
+    let err = <Option<AlwaysErr> as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
+    assert_eq!(err.range(), Range::new(3, 4));
+    assert_eq!(err.to_string(), "boom on line 2 column 3");
+    assert!(!parser.has_pending_token());
+
+    // custom seq visitor catches Err from AlwaysErr / Option<AlwaysErr> and continues iteration
+    #[derive(Debug, PartialEq)]
+    struct CatchSeq {
+      err_msg: String,
+      next: Option<u32>,
+    }
+
+    impl<'de> ::serde::Deserialize<'de> for CatchSeq {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CatchSeqVisitor;
+
+        impl<'de> Visitor<'de> for CatchSeqVisitor {
+          type Value = CatchSeq;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an array")
+          }
+
+          fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let err_msg = seq.next_element::<AlwaysErr>().unwrap_err().to_string();
+            let next = seq.next_element::<u32>()?;
+            Ok(CatchSeq { err_msg, next })
+          }
+        }
+
+        deserializer.deserialize_seq(CatchSeqVisitor)
+      }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct CatchOptionSeq {
+      err_msg: String,
+      next: Option<u32>,
+    }
+
+    impl<'de> ::serde::Deserialize<'de> for CatchOptionSeq {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CatchOptionSeqVisitor;
+
+        impl<'de> Visitor<'de> for CatchOptionSeqVisitor {
+          type Value = CatchOptionSeq;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an array")
+          }
+
+          fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let err_msg = seq.next_element::<Option<AlwaysErr>>().unwrap_err().to_string();
+            let next = seq.next_element::<u32>()?;
+            Ok(CatchOptionSeq { err_msg, next })
+          }
+        }
+
+        deserializer.deserialize_seq(CatchOptionSeqVisitor)
+      }
+    }
+
+    // custom map visitor catches Err from AlwaysErr and continues to the next entry
+    #[derive(Debug, PartialEq)]
+    struct CatchMap {
+      err_msg: String,
+      second: Option<(String, u32)>,
+    }
+
+    impl<'de> ::serde::Deserialize<'de> for CatchMap {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CatchMapVisitor;
+
+        impl<'de> Visitor<'de> for CatchMapVisitor {
+          type Value = CatchMap;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an object")
+          }
+
+          fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            assert_eq!(map.next_key::<String>()?.as_deref(), Some("a"));
+            let err_msg = map.next_value::<AlwaysErr>().unwrap_err().to_string();
+            let second = map.next_entry::<String, u32>()?;
+            Ok(CatchMap { err_msg, second })
+          }
+        }
+
+        deserializer.deserialize_map(CatchMapVisitor)
+      }
+    }
+
+    for opts in [&default_opts, &strict_opts] {
+      assert_eq!(
+        parse_to_serde_value::<CatchSeq>("[1, 2]", opts).unwrap(),
+        CatchSeq {
+          err_msg: "boom on line 1 column 2".to_string(),
+          next: Some(2),
+        }
+      );
+      assert_eq!(
+        parse_to_serde_value::<CatchSeq>(r#"[{"k": [1, 2]}, 42]"#, opts).unwrap(),
+        CatchSeq {
+          err_msg: "boom on line 1 column 2".to_string(),
+          next: Some(42),
+        }
+      );
+      assert_eq!(
+        parse_to_serde_value::<CatchOptionSeq>(r#"[{"k": [1, 2]}, 42]"#, opts).unwrap(),
+        CatchOptionSeq {
+          err_msg: "boom on line 1 column 2".to_string(),
+          next: Some(42),
+        }
+      );
+      assert_eq!(
+        parse_to_serde_value::<CatchMap>(r#"{"a": {"k": [1, 2]}, "b": 42}"#, opts).unwrap(),
+        CatchMap {
+          err_msg: "boom on line 1 column 7".to_string(),
+          second: Some(("b".to_string(), 42)),
+        }
+      );
+
+      // malformed drained container after caught AlwaysErr does not panic or leak depth
+      for malformed in ["[{bad}, 42]", "[{bad: 1"] {
+        let mut parser = JsoncParser::new(malformed, opts);
+        let _ = <CatchSeq as ::serde::Deserialize>::deserialize(&mut parser);
+        assert!(!parser.has_pending_token(), "input: {malformed}");
+        for _ in 0..512 {
+          parser
+            .enter_container()
+            .unwrap_or_else(|e| panic!("container depth leaked for `{malformed}`: {e}"));
+        }
+        assert!(matches!(
+          parser.enter_container().unwrap_err().kind(),
+          ParseErrorKind::NestingDepthExceeded
+        ));
+      }
+      assert_depth_zero_after_enum_err::<CatchSeq>("[{bad: 1", opts);
+      assert_depth_zero_after_enum_err::<CatchMap>(r#"{"a": {bad: 1"#, opts);
+    }
+
+    // discard-draining a container at nesting depth 512 unwinds depth cleanly
+    #[derive(Debug)]
+    enum DeepErr {
+      #[allow(dead_code)]
+      Leaf(AlwaysErr),
+      #[allow(dead_code)]
+      List(Vec<DeepErr>),
+    }
+
+    impl<'de> ::serde::Deserialize<'de> for DeepErr {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DeepErrVisitor;
+
+        impl<'de> Visitor<'de> for DeepErrVisitor {
+          type Value = DeepErr;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("nested array")
+          }
+
+          fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(elem) = seq.next_element::<DeepErr>()? {
+              items.push(elem);
+            }
+            Ok(DeepErr::List(items))
+          }
+
+          fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            assert_eq!(map.next_key::<String>()?.as_deref(), Some("leaf"));
+            Ok(DeepErr::Leaf(map.next_value::<AlwaysErr>()?))
+          }
+        }
+
+        deserializer.deserialize_any(DeepErrVisitor)
+      }
+    }
+
+    // 511 outer arrays + 1 object = depth 512; AlwaysErr fails on `{}` whose discard-drain hits depth 513
+    let deep_err_json = format!(r#"{}{{"leaf": {{}}}}{}"#, "[".repeat(511), "]".repeat(511));
+    let err = parse_to_serde_value::<DeepErr>(&deep_err_json, &default_opts).unwrap_err();
+    assert!(err.to_string().starts_with("boom on line 1 column "), "got: {err}");
+    assert_depth_zero_after_enum_err::<DeepErr>(&deep_err_json, &default_opts);
+  }
+
+  #[test]
+  fn it_should_reject_non_value_start_tokens_before_option_visitor() {
+    #[derive(Debug)]
+    struct RejectSome;
+
+    impl<'de> ::serde::Deserialize<'de> for RejectSome {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RejectSomeVisitor;
+
+        impl<'de> Visitor<'de> for RejectSomeVisitor {
+          type Value = RejectSome;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("null")
+          }
+
+          fn visit_none<E: ::serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(RejectSome)
+          }
+
+          fn visit_some<D: ::serde::Deserializer<'de>>(self, _deserializer: D) -> Result<Self::Value, D::Error> {
+            Err(::serde::de::Error::custom("value not allowed"))
+          }
+        }
+
+        deserializer.deserialize_option(RejectSomeVisitor)
+      }
+    }
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    struct FieldHolder {
+      a: RejectSome,
+    }
+
+    let default_opts = ParseOptions::default();
+    let strict_opts = strict_options();
+
+    for opts in [&default_opts, &strict_opts] {
+      for (bad, expected_kind) in [
+        ("}", ParseErrorKind::UnexpectedCloseBrace),
+        ("]", ParseErrorKind::UnexpectedCloseBracket),
+        (",", ParseErrorKind::UnexpectedComma),
+        (":", ParseErrorKind::UnexpectedColon),
+        ("foo", ParseErrorKind::UnexpectedWord),
+      ] {
+        // direct deserialize_option rejects structural and bare-word tokens before visit_some
+        let mut parser = JsoncParser::new(bad, opts);
+        let err = <RejectSome as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
+        assert_eq!(
+          std::mem::discriminant(err.kind()),
+          std::mem::discriminant(&expected_kind),
+          "direct input: {bad}, got: {err}"
+        );
+        assert!(!parser.has_pending_token());
+
+        let mut parser = JsoncParser::new(bad, opts);
+        let err = <Option<u32> as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
+        assert_eq!(
+          std::mem::discriminant(err.kind()),
+          std::mem::discriminant(&expected_kind),
+          "direct Option<u32> input: {bad}, got: {err}"
+        );
+
+        let obj_input = format!(r#"{{"a": {bad}}}"#);
+        let err = parse_to_serde_value::<FieldHolder>(&obj_input, opts).unwrap_err();
+        assert_eq!(
+          std::mem::discriminant(err.kind()),
+          std::mem::discriminant(&expected_kind),
+          "object input: {obj_input}, got: {err}"
+        );
+      }
+
+      for (bad_arr, expected_kind) in [
+        ("[}]", ParseErrorKind::UnexpectedCloseBrace),
+        ("[,]", ParseErrorKind::UnexpectedComma),
+        ("[:]", ParseErrorKind::UnexpectedColon),
+        ("[foo]", ParseErrorKind::UnexpectedWord),
+      ] {
+        let err = parse_to_serde_value::<Vec<RejectSome>>(bad_arr, opts).unwrap_err();
+        assert_eq!(
+          std::mem::discriminant(err.kind()),
+          std::mem::discriminant(&expected_kind),
+          "array input: {bad_arr}, got: {err}"
+        );
+      }
+
+      // valid value-start tokens still reach visit_some and clear pending_token on error
+      let mut parser = JsoncParser::new("\n  {\"x\": 1}", opts);
+      let err = <RejectSome as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
+      assert_eq!(err.range(), Range::new(3, 4));
+      assert_eq!(err.to_string(), "value not allowed on line 2 column 3");
+      assert!(!parser.has_pending_token());
+    }
+  }
+
+  #[test]
+  fn it_should_drain_unread_variant_values_in_enum_objects() {
+    #[derive(Debug, PartialEq)]
+    struct DropVariantAccess(String);
+
+    impl<'de> ::serde::Deserialize<'de> for DropVariantAccess {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DropVariantVisitor;
+
+        impl<'de> Visitor<'de> for DropVariantVisitor {
+          type Value = DropVariantAccess;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an enum")
+          }
+
+          fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (name, _variant) = data.variant::<String>()?;
+            Ok(DropVariantAccess(name))
+          }
+        }
+
+        deserializer.deserialize_enum("DropVariantAccess", &["A", "B"], DropVariantVisitor)
+      }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct SkipVariantSeed;
+
+    impl<'de> ::serde::Deserialize<'de> for SkipVariantSeed {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SkipVariantVisitor;
+
+        impl<'de> Visitor<'de> for SkipVariantVisitor {
+          type Value = SkipVariantSeed;
+
+          fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an enum")
+          }
+
+          fn visit_enum<A: EnumAccess<'de>>(self, _data: A) -> Result<Self::Value, A::Error> {
+            Ok(SkipVariantSeed)
+          }
+        }
+
+        deserializer.deserialize_enum("SkipVariantSeed", &["A", "B"], SkipVariantVisitor)
+      }
+    }
+
+    #[track_caller]
+    fn assert_unread_enum_cases<T: ::serde::de::DeserializeOwned + std::fmt::Debug + PartialEq>(
+      expected_a: T,
+      expected_pair: Vec<T>,
+    ) {
+      let default_opts = ParseOptions::default();
+      let strict_opts = strict_options();
+
+      for opts in [&default_opts, &strict_opts] {
+        assert_eq!(parse_to_serde_value::<T>(r#""A""#, opts).unwrap(), expected_a);
+        assert_eq!(parse_to_serde_value::<T>(r#"{"A": 123}"#, opts).unwrap(), expected_a);
+        assert_eq!(parse_to_serde_value::<T>(r#"{"A": [1, 2]}"#, opts).unwrap(), expected_a);
+        assert_eq!(
+          parse_to_serde_value::<T>(r#"{"A": {"nested": [true, null, "x"]}}"#, opts).unwrap(),
+          expected_a
+        );
+        assert_eq!(
+          parse_to_serde_value::<Vec<T>>(r#"[{"A": 123}, {"B": [1, 2]}]"#, opts).unwrap(),
+          expected_pair
+        );
+
+        let err = parse_to_serde_value::<T>(r#"{"A": }"#, opts).unwrap_err();
+        assert!(matches!(err.kind(), ParseErrorKind::UnexpectedCloseBrace), "got: {err}");
+        assert_eq!(err.to_string(), "Unexpected close brace on line 1 column 7");
+
+        let err = parse_to_serde_value::<T>(r#"{"A": ,}"#, opts).unwrap_err();
+        assert!(matches!(err.kind(), ParseErrorKind::UnexpectedComma), "got: {err}");
+        assert_eq!(err.to_string(), "Unexpected comma on line 1 column 7");
+
+        let err = parse_to_serde_value::<T>(r#"{"A": ]}"#, opts).unwrap_err();
+        assert!(
+          matches!(err.kind(), ParseErrorKind::UnexpectedCloseBracket),
+          "got: {err}"
+        );
+
+        let err = parse_to_serde_value::<T>(r#"{"A": foo}"#, opts).unwrap_err();
+        assert!(matches!(err.kind(), ParseErrorKind::UnexpectedWord), "got: {err}");
+
+        let err = parse_to_serde_value::<T>(r#"{"A":"#, opts).unwrap_err();
+        assert_eq!(err.to_string(), "unexpected end of input on line 1 column 6");
+
+        let err = parse_to_serde_value::<T>(r#"{"A": {bad}}"#, opts).unwrap_err();
+        assert!(
+          matches!(
+            err.kind(),
+            ParseErrorKind::ExpectedColonAfterObjectKey | ParseErrorKind::ExpectedStringObjectProperty
+          ),
+          "got: {err}"
+        );
+
+        let err = parse_to_serde_value::<T>(r#"{"A": [1, 2"#, opts).unwrap_err();
+        assert!(matches!(err.kind(), ParseErrorKind::UnterminatedArray), "got: {err}");
+
+        let err = parse_to_serde_value::<T>(r#"{"A": 123, "B": 456}"#, opts).unwrap_err();
+        assert_eq!(err.to_string(), "unexpected extra property in enum on line 1 column 12");
+
+        let err = parse_to_serde_value::<T>(r#"{"A": 123"#, opts).unwrap_err();
+        assert!(matches!(err.kind(), ParseErrorKind::UnterminatedObject), "got: {err}");
+      }
+
+      // trailing and missing commas around and inside drained variant values
+      assert_eq!(
+        parse_to_serde_value::<T>(r#"{"A": 123,}"#, &default_opts).unwrap(),
+        expected_a
+      );
+      let err = parse_to_serde_value::<T>(r#"{"A": 123,}"#, &strict_opts).unwrap_err();
+      assert!(
+        matches!(err.kind(), ParseErrorKind::TrailingCommasNotAllowed),
+        "got: {err}"
+      );
+      assert_eq!(err.to_string(), "Trailing commas are not allowed on line 1 column 10");
+
+      let err = parse_to_serde_value::<T>(r#"{"A": 123 "B": 456}"#, &default_opts).unwrap_err();
+      assert_eq!(err.to_string(), "unexpected extra property in enum on line 1 column 11");
+      let err = parse_to_serde_value::<T>(r#"{"A": 123 "B": 456}"#, &strict_opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::ExpectedComma), "got: {err}");
+      assert_eq!(err.to_string(), "Expected comma on line 1 column 10");
+
+      assert_eq!(
+        parse_to_serde_value::<T>(r#"{"A": [1 2]}"#, &default_opts).unwrap(),
+        expected_a
+      );
+      let err = parse_to_serde_value::<T>(r#"{"A": [1 2]}"#, &strict_opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::ExpectedComma), "got: {err}");
+
+      assert_eq!(
+        parse_to_serde_value::<T>(r#"{"A": [1,]}"#, &default_opts).unwrap(),
+        expected_a
+      );
+      let err = parse_to_serde_value::<T>(r#"{"A": [1,]}"#, &strict_opts).unwrap_err();
+      assert!(
+        matches!(err.kind(), ParseErrorKind::TrailingCommasNotAllowed),
+        "got: {err}"
+      );
+
+      // nesting depth limit and container unwinding
+      let mut seq_json = String::from("[");
+      for i in 0..600 {
+        if i > 0 {
+          seq_json += ",";
+        }
+        seq_json += r#"{"A":[1,2]}"#;
+      }
+      seq_json += "]";
+      assert_eq!(
+        parse_to_serde_value::<Vec<T>>(&seq_json, &default_opts).unwrap().len(),
+        600
+      );
+
+      let depth_511 = format!(r#"{{"A": {}{}}}"#, "[".repeat(511), "]".repeat(511));
+      assert_eq!(
+        parse_to_serde_value::<T>(&depth_511, &default_opts).unwrap(),
+        expected_a
+      );
+
+      let depth_512 = format!(r#"{{"A": {}{}}}"#, "[".repeat(512), "]".repeat(512));
+      let err = parse_to_serde_value::<T>(&depth_512, &default_opts).unwrap_err();
+      assert!(matches!(err.kind(), ParseErrorKind::NestingDepthExceeded), "got: {err}");
+      assert_depth_zero_after_enum_err::<T>(&depth_512, &default_opts);
+
+      for (input, opts) in [
+        (r#"{"A": }"#, &default_opts),
+        (r#"{"A": ,}"#, &default_opts),
+        (r#"{"A":"#, &default_opts),
+        (r#"{"A": {bad}}"#, &default_opts),
+        (r#"{"A": 123, "B": 456}"#, &default_opts),
+        (r#"{"A": 123,}"#, &strict_opts),
+        (r#"{"A": 123 "B": 456}"#, &strict_opts),
+      ] {
+        assert_depth_zero_after_enum_err::<T>(input, opts);
+      }
+    }
+
+    assert_unread_enum_cases(
+      DropVariantAccess("A".to_string()),
+      vec![DropVariantAccess("A".to_string()), DropVariantAccess("B".to_string())],
+    );
+    assert_unread_enum_cases(SkipVariantSeed, vec![SkipVariantSeed, SkipVariantSeed]);
+  }
+
+  #[test]
+  fn it_should_reject_out_of_order_next_value_seed_in_map_access() {
+    #[derive(Debug)]
+    struct ValueBeforeKey;
+
+    impl<'de> ::serde::Deserialize<'de> for ValueBeforeKey {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+          type Value = ValueBeforeKey;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+          }
+          fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let _: SerdeValue = map.next_value()?;
+            Ok(ValueBeforeKey)
+          }
+        }
+        deserializer.deserialize_map(V)
+      }
+    }
+
+    #[derive(Debug)]
+    struct DoubleValue;
+
+    impl<'de> ::serde::Deserialize<'de> for DoubleValue {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+          type Value = DoubleValue;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+          }
+          fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let _ = map.next_key::<String>()?;
+            let _ = map.next_value::<u32>()?;
+            let _: SerdeValue = map.next_value()?;
+            Ok(DoubleValue)
+          }
+        }
+        deserializer.deserialize_map(V)
+      }
+    }
+
+    #[derive(Debug)]
+    struct ValueAfterFinished;
+
+    impl<'de> ::serde::Deserialize<'de> for ValueAfterFinished {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+          type Value = ValueAfterFinished;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+          }
+          fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<String, SerdeValue>()?.is_some() {}
+            let _: SerdeValue = map.next_value()?;
+            Ok(ValueAfterFinished)
+          }
+        }
+        deserializer.deserialize_map(V)
+      }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct RecoverOutOfOrder(Vec<(String, u32)>);
+
+    impl<'de> ::serde::Deserialize<'de> for RecoverOutOfOrder {
+      fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+          type Value = RecoverOutOfOrder;
+          fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+          }
+          fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            // reject in BeforeFirst without mutating state or scanning
+            assert!(
+              map
+                .next_value::<SerdeValue>()
+                .unwrap_err()
+                .to_string()
+                .starts_with("next_value_seed called before next_key_seed")
+            );
+
+            let mut entries = Vec::new();
+            while let Some((k, v)) = map.next_entry::<String, u32>()? {
+              entries.push((k, v));
+              // reject in AfterEntry without mutating state or scanning
+              assert!(
+                map
+                  .next_value::<SerdeValue>()
+                  .unwrap_err()
+                  .to_string()
+                  .starts_with("next_value_seed called before next_key_seed")
+              );
+            }
+
+            // reject in Finished without scanning past `}`
+            assert!(
+              map
+                .next_value::<SerdeValue>()
+                .unwrap_err()
+                .to_string()
+                .starts_with("next_value_seed called before next_key_seed")
+            );
+
+            Ok(RecoverOutOfOrder(entries))
+          }
+        }
+        deserializer.deserialize_map(V)
+      }
+    }
+
+    #[derive(::serde::Deserialize, Debug)]
+    #[serde(crate = "::serde")]
+    #[allow(dead_code)]
+    enum EnumMap {
+      Wrap(ValueBeforeKey),
+    }
+
+    let default_opts = ParseOptions::default();
+    let strict_opts = strict_options();
+
+    for opts in [&default_opts, &strict_opts] {
+      // reject in BeforeFirst state
+      for input in ["{}", r#"{"a": 1}"#] {
+        let err = parse_to_serde_value::<ValueBeforeKey>(input, opts).unwrap_err();
+        assert_eq!(
+          err.to_string(),
+          "next_value_seed called before next_key_seed on line 1 column 1"
+        );
+        assert_depth_zero_after_enum_err::<ValueBeforeKey>(input, opts);
+      }
+
+      let err = parse_to_serde_value::<EnumMap>(r#"{"Wrap": {"a": 1}}"#, opts).unwrap_err();
+      assert_eq!(
+        err.to_string(),
+        "next_value_seed called before next_key_seed on line 1 column 10"
+      );
+      assert_depth_zero_after_enum_err::<EnumMap>(r#"{"Wrap": {"a": 1}}"#, opts);
+
+      // reject in AfterEntry state (including malformed `: 2` right after the first value)
+      for input in [r#"{"a": 1, "b": 2}"#, r#"{"a": 1 : 2}"#] {
+        let err = parse_to_serde_value::<DoubleValue>(input, opts).unwrap_err();
+        assert_eq!(
+          err.to_string(),
+          "next_value_seed called before next_key_seed on line 1 column 7"
+        );
+        assert_depth_zero_after_enum_err::<DoubleValue>(input, opts);
+      }
+
+      // reject in Finished state
+      let err = parse_to_serde_value::<ValueAfterFinished>("{}", opts).unwrap_err();
+      assert_eq!(
+        err.to_string(),
+        "next_value_seed called before next_key_seed on line 1 column 2"
+      );
+      assert_depth_zero_after_enum_err::<ValueAfterFinished>("{}", opts);
+
+      let err = parse_to_serde_value::<ValueAfterFinished>(r#"{"a": 1}"#, opts).unwrap_err();
+      assert_eq!(
+        err.to_string(),
+        "next_value_seed called before next_key_seed on line 1 column 8"
+      );
+      assert_depth_zero_after_enum_err::<ValueAfterFinished>(r#"{"a": 1}"#, opts);
+
+      let err = parse_to_serde_value::<Vec<ValueAfterFinished>>(r#"[{"a": 1}, {"b": 2}]"#, opts).unwrap_err();
+      assert_eq!(
+        err.to_string(),
+        "next_value_seed called before next_key_seed on line 1 column 9"
+      );
+      assert_depth_zero_after_enum_err::<Vec<ValueAfterFinished>>(r#"[{"a": 1}, {"b": 2}]"#, opts);
+
+      // catching out-of-order errors leaves scanner and MapState intact
+      assert_eq!(
+        parse_to_serde_value::<Vec<RecoverOutOfOrder>>(r#"[{"a": 1, "b": 2}, {"c": 3}]"#, opts).unwrap(),
+        vec![
+          RecoverOutOfOrder(vec![("a".to_string(), 1), ("b".to_string(), 2)]),
+          RecoverOutOfOrder(vec![("c".to_string(), 3)]),
+        ]
+      );
+    }
   }
 
   #[track_caller]
