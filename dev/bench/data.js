@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798303516395,
+  "lastUpdate": 1798305021733,
   "repoUrl": "https://github.com/dprint/jsonc-parser",
   "entries": {
     "Benchmark": [
@@ -8455,6 +8455,102 @@ window.BENCHMARK_DATA = {
             "name": "tsconfig_json_value",
             "value": 3840.78,
             "range": "± 88.43",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dsherret@users.noreply.github.com",
+            "name": "David Sherret",
+            "username": "dsherret"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7483f93d5d66625821b6ca3841b2213b4ff802f2",
+          "message": "fix(BREAKING): use dep: syntax for preserve_order and error_unicode_width features (#126)",
+          "timestamp": "2026-12-26T12:08:32-05:00",
+          "tree_id": "69b79b018f4dedab91d9b7673b0e680dfeaed9da",
+          "url": "https://github.com/dprint/jsonc-parser/commit/7483f93d5d66625821b6ca3841b2213b4ff802f2"
+        },
+        "date": 1798305021264,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "citm_catalog_json_large_ast",
+            "value": 38840515.6,
+            "range": "± 2880629.8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_serde",
+            "value": 40039670.3,
+            "range": "± 1175332.09",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_serde_value",
+            "value": 52703419,
+            "range": "± 2005860.81",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_value",
+            "value": 27429218.8,
+            "range": "± 670414.91",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "key_heavy_json_serde_struct",
+            "value": 12463939.8,
+            "range": "± 335554.82",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "key_heavy_json_value",
+            "value": 16789024,
+            "range": "± 159279.22",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_ast",
+            "value": 28703.64,
+            "range": "± 800.83",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_serde_value",
+            "value": 57694.92,
+            "range": "± 669.49",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_value",
+            "value": 41837.66,
+            "range": "± 375.65",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_ast",
+            "value": 4930.01,
+            "range": "± 53.31",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_serde_value",
+            "value": 5042.65,
+            "range": "± 356.76",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_value",
+            "value": 5067.5,
+            "range": "± 177.07",
             "unit": "ns/iter"
           }
         ]
