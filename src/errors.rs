@@ -34,7 +34,6 @@ pub enum ParseErrorKind {
   UnterminatedObject,
   NestingDepthExceeded,
   /// Custom error message, used by the serde deserializer.
-  #[cfg(feature = "serde")]
   Custom(String),
 }
 
@@ -121,7 +120,6 @@ impl std::fmt::Display for ParseErrorKind {
       NestingDepthExceeded => {
         write!(f, "Maximum nesting depth exceeded")
       }
-      #[cfg(feature = "serde")]
       Custom(msg) => write!(f, "{}", msg),
     }
   }
@@ -212,25 +210,190 @@ impl fmt::Display for ParseError {
 }
 
 fn get_line_and_column_display(range: Range, file_text: &str) -> (usize, usize) {
+  let bytes = file_text.as_bytes();
   let mut line_index = 0;
-  let mut column_index = 0;
-  for (i, c) in file_text[..range.start].char_indices() {
+  let mut line_start = 0;
+  for (i, &b) in bytes[..range.start].iter().enumerate() {
     // a lone \r ends a line comment, so it also counts as a line break here
-    if c == '\n' || c == '\r' && file_text.as_bytes().get(i + 1) != Some(&b'\n') {
+    if b == b'\n' || b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
       line_index += 1;
-      column_index = 0;
-    } else {
-      #[cfg(feature = "error_unicode_width")]
-      {
-        if let Some(width) = unicode_width::UnicodeWidthChar::width_cjk(c) {
-          column_index += width;
-        }
-      }
-      #[cfg(not(feature = "error_unicode_width"))]
-      {
-        column_index += 1;
-      }
+      line_start = i + 1;
     }
   }
+
+  let line_slice = &file_text[line_start..range.start];
+  // strip a file-leading UTF-8 BOM so line 1 columns match display width without error_unicode_width
+  let line_slice = if line_index == 0 {
+    line_slice.strip_prefix('\u{FEFF}').unwrap_or(line_slice)
+  } else {
+    line_slice
+  };
+
+  #[cfg(feature = "error_unicode_width")]
+  let column_index = unicode_width::UnicodeWidthStr::width(line_slice);
+  #[cfg(not(feature = "error_unicode_width"))]
+  let column_index = line_slice.chars().count();
+
   (line_index + 1, column_index + 1)
+}
+
+#[cfg(test)]
+mod tests {
+  use pretty_assertions::assert_eq;
+
+  use crate::CollectOptions;
+  use crate::ParseOptions;
+  use crate::common::Range;
+  use crate::parse_to_ast;
+
+  use super::ParseError;
+  use super::ParseErrorKind;
+
+  #[test]
+  fn column_display_counts_tabs_and_control_chars() {
+    let err = parse_err("\t@");
+    assert_eq!((err.line_display(), err.column_display()), (1, 2));
+
+    let err = parse_err("{\n\t\t\"a\": @\n}");
+    assert_eq!((err.line_display(), err.column_display()), (2, 8));
+
+    let err = parse_err("\x0b@");
+    assert_eq!((err.line_display(), err.column_display()), (1, 2));
+
+    let err = parse_err("\x0c@");
+    assert_eq!((err.line_display(), err.column_display()), (1, 2));
+
+    let err = ParseError::new(Range::new(2, 3), ParseErrorKind::UnexpectedToken, "\x00\x7f@");
+    assert_eq!((err.line_display(), err.column_display()), (1, 3));
+  }
+
+  #[test]
+  fn column_display_handles_emoji_and_wide_chars() {
+    #[cfg(feature = "error_unicode_width")]
+    let cases = [
+      (r#"["🧑‍🦰", ["#, 8),
+      (r#"["👨‍👩‍👧‍👦", ["#, 8),
+      (r#"["👍🏽", ["#, 8),
+      ("[\"#\u{FE0F}\", [", 8),
+      (r#"["あ", ["#, 8),
+      (r#"["…", ["#, 7),
+      (r#"["“a”", ["#, 9),
+      ("[\"e\u{0301}\", [", 7),
+    ];
+
+    #[cfg(not(feature = "error_unicode_width"))]
+    let cases = [
+      (r#"["🧑‍🦰", ["#, 9),
+      (r#"["👨‍👩‍👧‍👦", ["#, 13),
+      (r#"["👍🏽", ["#, 8),
+      ("[\"#\u{FE0F}\", [", 8),
+      (r#"["あ", ["#, 7),
+      (r#"["…", ["#, 7),
+      (r#"["“a”", ["#, 9),
+      ("[\"e\u{0301}\", [", 8),
+    ];
+
+    for (text, expected_col) in cases {
+      let err = parse_err(text);
+      assert_eq!(
+        (err.line_display(), err.column_display()),
+        (1, expected_col),
+        "input: {text:?}",
+      );
+    }
+  }
+
+  #[test]
+  fn column_display_handles_utf8_bom() {
+    let err = parse_err("\u{FEFF}@");
+    assert_eq!(err.range(), Range::new(3, 4));
+    assert_eq!((err.line_display(), err.column_display()), (1, 1));
+
+    let err = parse_err("\u{FEFF} @");
+    assert_eq!((err.line_display(), err.column_display()), (1, 2));
+
+    let err = parse_err("\u{FEFF}\n@");
+    assert_eq!((err.line_display(), err.column_display()), (2, 1));
+
+    // a BOM not at byte 0 is not stripped
+    let mid_line_bom = "[1,\u{FEFF}@";
+    let err = parse_err(mid_line_bom);
+    #[cfg(feature = "error_unicode_width")]
+    assert_eq!((err.line_display(), err.column_display()), (1, 4));
+    #[cfg(not(feature = "error_unicode_width"))]
+    assert_eq!((err.line_display(), err.column_display()), (1, 5));
+
+    let line2_bom = "\n\u{FEFF}@";
+    let err = parse_err(line2_bom);
+    #[cfg(feature = "error_unicode_width")]
+    assert_eq!((err.line_display(), err.column_display()), (2, 1));
+    #[cfg(not(feature = "error_unicode_width"))]
+    assert_eq!((err.line_display(), err.column_display()), (2, 2));
+  }
+
+  #[test]
+  fn line_and_column_display_handles_line_breaks() {
+    let cases = [
+      ("//a\n@", 2, 1),
+      ("//a\r\n@", 2, 1),
+      ("//a\r@", 2, 1),
+      ("//a\r\r\n@", 3, 1),
+      ("//a\r\n\r@", 3, 1),
+      ("a\n\t@", 2, 2),
+      ("a\r\n\t@", 2, 2),
+      ("a\r\t@", 2, 2),
+    ];
+
+    for (text, expected_line, expected_col) in cases {
+      let at = text.find('@').unwrap();
+      let err = ParseError::new(Range::new(at, at + 1), ParseErrorKind::UnexpectedToken, text);
+      assert_eq!(
+        (err.line_display(), err.column_display()),
+        (expected_line, expected_col),
+        "input: {text:?}",
+      );
+    }
+
+    // position pointing to \n inside \r\n stays on the same line
+    let err = ParseError::new(Range::new(2, 3), ParseErrorKind::UnexpectedToken, "a\r\nb");
+    assert_eq!((err.line_display(), err.column_display()), (1, 3));
+  }
+
+  #[test]
+  fn parse_error_kind_custom_is_unconditional() {
+    let err = ParseError::new(
+      Range::new(0, 1),
+      ParseErrorKind::Custom("custom failure".to_string()),
+      "@",
+    );
+    match err.kind() {
+      ParseErrorKind::Custom(msg) => assert_eq!(msg, "custom failure"),
+      other => panic!("expected Custom, got {other:?}"),
+    }
+    assert_eq!(err.kind().to_string(), "custom failure");
+    assert_eq!(err.to_string(), "custom failure on line 1 column 1");
+  }
+
+  #[cfg(feature = "error_unicode_width")]
+  #[test]
+  fn unicode_width_str_control_and_bom_assumptions() {
+    use unicode_width::UnicodeWidthStr;
+
+    assert_eq!("\t".width(), 1);
+    assert_eq!("\x00".width(), 1);
+    assert_eq!("\x7f".width(), 1);
+    assert_eq!("\u{FEFF}".width(), 0);
+    assert_eq!("🧑‍🦰".width(), 2);
+    assert_eq!("👨‍👩‍👧‍👦".width(), 2);
+    assert_eq!("👍🏽".width(), 2);
+    assert_eq!("#\u{FE0F}".width(), 2);
+    assert_eq!("あ".width(), 2);
+  }
+
+  fn parse_err(text: &str) -> ParseError {
+    match parse_to_ast(text, &CollectOptions::default(), &ParseOptions::default()) {
+      Ok(_) => panic!("expected parse error for {text:?}"),
+      Err(err) => err,
+    }
+  }
 }
