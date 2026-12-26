@@ -274,11 +274,13 @@ mod cst_json_macro {
     root.set_value(jsonc_parser::json!({
       "a": 1,
       b: -2,
+      r#type: "module",
+      _: true,
       c: [null, -3.5, { d: true }],
     }));
     assert_eq!(
       root.to_string(),
-      "{\n  \"a\": 1,\n  \"b\": -2,\n  \"c\": [\n    null,\n    -3.5,\n    {\n      \"d\": true\n    }\n  ]\n}\n"
+      "{\n  \"a\": 1,\n  \"b\": -2,\n  \"type\": \"module\",\n  \"_\": true,\n  \"c\": [\n    null,\n    -3.5,\n    {\n      \"d\": true\n    }\n  ]\n}\n"
     );
   }
 
