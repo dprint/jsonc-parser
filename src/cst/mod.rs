@@ -5742,6 +5742,7 @@ value3: true
       (r#""\1""#, ParseStringErrorKind::InvalidEscape),
       (r#""\x4""#, ParseStringErrorKind::ExpectedTwoHexDigits),
       (r#""\u123""#, ParseStringErrorKind::ExpectedFourHexDigits),
+      ("\"a\nb\"", ParseStringErrorKind::UnexpectedControlCharacter),
     ] {
       string_lit.set_raw_value(raw.to_string());
       assert_eq!(string_lit.decoded_value(), Err(expected_err), "raw={raw:?}");

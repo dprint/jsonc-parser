@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use crate::string::CharProvider;
+use crate::string::ParseStringErrorKind;
 
 use super::common::Range;
 use super::errors::*;
@@ -194,9 +195,9 @@ impl<'a> Scanner<'a> {
     let quote = self.bytes[self.byte_index];
     let start = self.byte_index + 1;
 
-    // fast path: scan for closing quote or backslash byte-by-byte.
-    // this is safe because quote (0x22/0x27) and backslash (0x5C) are ASCII
-    // and can never appear as continuation bytes in multi-byte UTF-8 sequences.
+    // fast path: scan for closing quote, backslash, or ASCII control character byte-by-byte.
+    // this is safe because quote (0x22/0x27), backslash (0x5C), and control characters (< 0x20)
+    // are ASCII and can never appear as continuation bytes in multi-byte UTF-8 sequences.
     let mut i = start;
     while i < self.bytes.len() {
       let b = self.bytes[i];
@@ -208,6 +209,12 @@ impl<'a> Scanner<'a> {
       }
       if b == b'\\' {
         break;
+      }
+      if b < 0x20 {
+        self.byte_index = i;
+        return Err(
+          self.create_error_for_current_char(ParseErrorKind::String(ParseStringErrorKind::UnexpectedControlCharacter)),
+        );
       }
       i += 1;
     }
@@ -704,6 +711,233 @@ mod tests {
       "\"a\\\nb\"",
       "Invalid escape on line 1 column 3",
       &no_extended_string_escapes(),
+    );
+  }
+
+  #[test]
+  fn it_errors_on_unescaped_control_characters_in_strings() {
+    let cases = [
+      // fast path (no escapes)
+      (
+        "\"a\x00b\"",
+        Range::new(2, 3),
+        "Unexpected control character in string literal on line 1 column 3",
+      ),
+      (
+        "\"a\tb\"",
+        Range::new(2, 3),
+        "Unexpected control character in string literal on line 1 column 3",
+      ),
+      (
+        "\"line1\nline2\"",
+        Range::new(6, 7),
+        "Unexpected control character in string literal on line 1 column 7",
+      ),
+      (
+        "\"line1\rline2\"",
+        Range::new(6, 7),
+        "Unexpected control character in string literal on line 1 column 7",
+      ),
+      (
+        "\"a\x1fb\"",
+        Range::new(2, 3),
+        "Unexpected control character in string literal on line 1 column 3",
+      ),
+      (
+        "\"ñ\nb\"",
+        Range::new(3, 4),
+        "Unexpected control character in string literal on line 1 column 3",
+      ),
+      (
+        "\"a\x00ñ\"",
+        Range::new(2, 3),
+        "Unexpected control character in string literal on line 1 column 3",
+      ),
+      (
+        "\"a\n\\n\"",
+        Range::new(2, 3),
+        "Unexpected control character in string literal on line 1 column 3",
+      ),
+      (
+        "\"\x00\"",
+        Range::new(1, 2),
+        "Unexpected control character in string literal on line 1 column 2",
+      ),
+      (
+        "\"a\nb",
+        Range::new(2, 3),
+        "Unexpected control character in string literal on line 1 column 3",
+      ),
+      // slow path (after an escape)
+      (
+        "\"\\n\x00\"",
+        Range::new(3, 4),
+        "Unexpected control character in string literal on line 1 column 4",
+      ),
+      (
+        "\"\\t\n\"",
+        Range::new(3, 4),
+        "Unexpected control character in string literal on line 1 column 4",
+      ),
+      (
+        "\"\\u0041\r\"",
+        Range::new(7, 8),
+        "Unexpected control character in string literal on line 1 column 8",
+      ),
+      (
+        "\"\\nab\x1fc\"",
+        Range::new(5, 6),
+        "Unexpected control character in string literal on line 1 column 6",
+      ),
+      (
+        "\"\\nañ\x00b\"",
+        Range::new(6, 7),
+        "Unexpected control character in string literal on line 1 column 6",
+      ),
+      (
+        "\"\\na\x00ñ\"",
+        Range::new(4, 5),
+        "Unexpected control character in string literal on line 1 column 5",
+      ),
+      (
+        "\"\\na\nb",
+        Range::new(4, 5),
+        "Unexpected control character in string literal on line 1 column 5",
+      ),
+    ];
+
+    for options in [ScannerOptions::default(), no_extended_string_escapes()] {
+      for (input, expected_range, expected_msg) in cases {
+        let mut scanner = Scanner::new(input, &options);
+        let err = scanner.scan().unwrap_err();
+        assert!(
+          matches!(
+            err.kind(),
+            ParseErrorKind::String(ParseStringErrorKind::UnexpectedControlCharacter)
+          ),
+          "input={input:?}, err={err:?}",
+        );
+        assert_eq!(err.range(), expected_range, "input={input:?}");
+        assert_eq!(err.to_string(), expected_msg, "input={input:?}");
+      }
+
+      for byte in 0x00u8..=0x1Fu8 {
+        let ctrl = byte as char;
+        for (input, expected_range, expected_col) in [
+          (format!("\"a{ctrl}b\""), Range::new(2, 3), 3),
+          (format!("\"\\n{ctrl}\""), Range::new(3, 4), 4),
+          (format!("\"\\nab{ctrl}\""), Range::new(5, 6), 6),
+        ] {
+          let mut scanner = Scanner::new(&input, &options);
+          let err = scanner.scan().unwrap_err();
+          assert!(
+            matches!(
+              err.kind(),
+              ParseErrorKind::String(ParseStringErrorKind::UnexpectedControlCharacter)
+            ),
+            "byte=0x{byte:02x}, input={input:?}",
+          );
+          assert_eq!(err.range(), expected_range, "byte=0x{byte:02x}, input={input:?}");
+          assert_eq!(err.line_display(), 1, "byte=0x{byte:02x}, input={input:?}");
+          assert_eq!(err.column_display(), expected_col, "byte=0x{byte:02x}, input={input:?}");
+        }
+      }
+    }
+
+    for (input, expected_range, expected_msg) in [
+      (
+        "'a\tb'",
+        Range::new(2, 3),
+        "Unexpected control character in string literal on line 1 column 3",
+      ),
+      (
+        "'a\\'b\t'",
+        Range::new(5, 6),
+        "Unexpected control character in string literal on line 1 column 6",
+      ),
+      (
+        "\"a\\\n\tb\"",
+        Range::new(4, 5),
+        "Unexpected control character in string literal on line 2 column 1",
+      ),
+      (
+        "\"a\\\r\n\nb\"",
+        Range::new(5, 6),
+        "Unexpected control character in string literal on line 2 column 1",
+      ),
+      (
+        "\"a\\\r\tb\"",
+        Range::new(4, 5),
+        "Unexpected control character in string literal on line 2 column 1",
+      ),
+      (
+        "\"a\\\u{2028}\tb\"",
+        Range::new(6, 7),
+        "Unexpected control character in string literal on line 1 column 5",
+      ),
+      (
+        "\"a\\\u{2029}\nb\"",
+        Range::new(6, 7),
+        "Unexpected control character in string literal on line 1 column 5",
+      ),
+    ] {
+      let mut scanner = Scanner::new(input, &Default::default());
+      let err = scanner.scan().unwrap_err();
+      assert!(
+        matches!(
+          err.kind(),
+          ParseErrorKind::String(ParseStringErrorKind::UnexpectedControlCharacter)
+        ),
+        "input={input:?}, err={err:?}",
+      );
+      assert_eq!(err.range(), expected_range, "input={input:?}");
+      assert_eq!(err.to_string(), expected_msg, "input={input:?}");
+    }
+
+    // 4-byte UTF-8 immediately before a control character in the slow-path skip-ahead
+    {
+      let mut scanner = Scanner::new("\"\\na😀\x00\"", &Default::default());
+      let err = scanner.scan().unwrap_err();
+      assert!(matches!(
+        err.kind(),
+        ParseErrorKind::String(ParseStringErrorKind::UnexpectedControlCharacter)
+      ));
+      assert_eq!(err.range(), Range::new(8, 9));
+      assert_eq!(err.line_display(), 1);
+      assert_eq!(
+        err.column_display(),
+        if cfg!(feature = "error_unicode_width") { 7 } else { 6 }
+      );
+    }
+  }
+
+  #[test]
+  fn it_tokenizes_string_control_character_boundaries() {
+    for options in [ScannerOptions::default(), no_extended_string_escapes()] {
+      assert_has_tokens_with_options(
+        "\" ~\u{007F}\", \"\\n ~\u{007F}\", \"\\t\\n\\r\\b\\f\\u0000\\u001f\"",
+        vec![
+          Token::String(Cow::Borrowed(" ~\u{007F}")),
+          Token::Comma,
+          Token::String(Cow::Borrowed("\n ~\u{007F}")),
+          Token::Comma,
+          Token::String(Cow::Borrowed("\t\n\r\u{08}\u{0C}\0\x1f")),
+        ],
+        &options,
+      );
+    }
+
+    assert_has_tokens(
+      "\"\\0\", \"a\\\nb\", \"a\\\rb\", \"a\\\r\nb\"",
+      vec![
+        Token::String(Cow::Borrowed("\0")),
+        Token::Comma,
+        Token::String(Cow::Borrowed("ab")),
+        Token::Comma,
+        Token::String(Cow::Borrowed("ab")),
+        Token::Comma,
+        Token::String(Cow::Borrowed("ab")),
+      ],
     );
   }
 
