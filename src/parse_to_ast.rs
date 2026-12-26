@@ -961,4 +961,27 @@ mod tests {
       Err(_) => panic!("Expected Ok, but did not find one."),
     }
   }
+
+  #[test]
+  fn it_should_parse_with_byte_order_mark() {
+    use crate::common::Ranged;
+
+    let result = parse_to_ast(
+      "\u{FEFF}// note\n{\"a\": 1}",
+      &CollectOptions {
+        comments: CommentCollectionStrategy::Separate,
+        tokens: true,
+      },
+      &Default::default(),
+    )
+    .unwrap();
+    let obj = result.value.unwrap();
+    assert_eq!(obj.range(), Range::new(11, 19));
+    let comments = result.comments.unwrap();
+    assert_eq!(comments.get(&0).unwrap().len(), 1);
+    assert_eq!(comments.get(&11).unwrap()[0].range(), Range::new(3, 10));
+
+    let empty = parse_to_ast("\u{FEFF}", &Default::default(), &Default::default()).unwrap();
+    assert!(empty.value.is_none());
+  }
 }

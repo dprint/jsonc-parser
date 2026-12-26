@@ -381,7 +381,7 @@ impl<'a> Scanner<'a> {
       } else if b >= 0x80 {
         // handle non-ASCII unicode whitespace
         let c = self.file_text[self.byte_index..].chars().next().unwrap();
-        if c.is_whitespace() {
+        if is_whitespace(c) {
           self.byte_index += c.len_utf8();
           continue;
         }
@@ -446,7 +446,7 @@ impl<'a> Scanner<'a> {
       } else {
         // non-ASCII: decode char
         let c = self.file_text[self.byte_index..].chars().next().unwrap();
-        if c.is_whitespace() {
+        if is_whitespace(c) {
           break;
         }
         if c.is_alphanumeric() {
@@ -508,6 +508,12 @@ impl<'a> CharProvider<'a> for Scanner<'a> {
   fn move_to(&mut self, byte_index: usize) {
     self.byte_index = byte_index;
   }
+}
+
+/// Unicode whitespace, plus U+FEFF (the byte order mark), which JSON5 and ECMAScript count as
+/// whitespace even though Unicode doesn't.
+fn is_whitespace(c: char) -> bool {
+  c.is_whitespace() || c == '\u{FEFF}'
 }
 
 #[cfg(test)]
@@ -644,6 +650,69 @@ mod tests {
     );
     assert_has_error("//x\r@", "Unexpected token on line 2 column 1");
     assert_has_error("//x\r\n@", "Unexpected token on line 2 column 1");
+  }
+
+  #[test]
+  fn it_skips_byte_order_mark_as_whitespace() {
+    assert_has_tokens(
+      "\u{FEFF}{\u{FEFF}a\u{FEFF}:\u{FEFF}1,\u{A0}2\u{FEFF}}",
+      vec![
+        Token::OpenBrace,
+        Token::Word("a"),
+        Token::Colon,
+        Token::Number("1"),
+        Token::Comma,
+        Token::Number("2"),
+        Token::CloseBrace,
+      ],
+    );
+    assert_has_tokens("\u{FEFF}", vec![]);
+    assert_has_tokens("\u{FEFF}\u{FEFF}1", vec![Token::Number("1")]);
+    assert_has_tokens(
+      "{café\u{FEFF}: 1}",
+      vec![
+        Token::OpenBrace,
+        Token::Word("café"),
+        Token::Colon,
+        Token::Number("1"),
+        Token::CloseBrace,
+      ],
+    );
+    assert_has_tokens(
+      "[true\u{FEFF}, false\u{FEFF}, null\u{FEFF}, Infinity\u{FEFF}, NaN\u{FEFF}]",
+      vec![
+        Token::OpenBracket,
+        Token::Boolean(true),
+        Token::Comma,
+        Token::Boolean(false),
+        Token::Comma,
+        Token::Null,
+        Token::Comma,
+        Token::Number("Infinity"),
+        Token::Comma,
+        Token::Number("NaN"),
+        Token::CloseBracket,
+      ],
+    );
+    // keep BOM intact inside strings and comments
+    assert_has_tokens(
+      "\"\u{FEFF}\", \"\u{FEFF}\\n\", //\u{FEFF}line\n/*\u{FEFF}*/1",
+      vec![
+        Token::String(Cow::Borrowed("\u{FEFF}")),
+        Token::Comma,
+        Token::String(Cow::Borrowed("\u{FEFF}\n")),
+        Token::Comma,
+        Token::CommentLine("\u{FEFF}line"),
+        Token::CommentBlock("\u{FEFF}"),
+        Token::Number("1"),
+      ],
+    );
+
+    // errors after a leading BOM report the byte range after the 3-byte UTF-8 BOM
+    let mut scanner = Scanner::new("\u{FEFF}@", &Default::default());
+    let err = scanner.scan().unwrap_err();
+    assert_eq!(err.range(), Range::new(3, 4));
+    assert!(matches!(err.kind(), ParseErrorKind::UnexpectedToken));
   }
 
   fn no_extended_string_escapes() -> ScannerOptions {

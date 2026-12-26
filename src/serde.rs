@@ -762,6 +762,12 @@ mod tests {
 
     let result: Option<Config> = parse_to_serde_value("  \n  ", &Default::default()).unwrap();
     assert_eq!(result, None);
+
+    let result: Option<Config> = parse_to_serde_value("\u{FEFF}", &Default::default()).unwrap();
+    assert_eq!(result, None);
+
+    let result: SerdeValue = parse_to_serde_value("\u{FEFF}{\"a\": 1}", &Default::default()).unwrap();
+    assert_eq!(result, serde_json::json!({ "a": 1 }));
   }
 
   #[test]
