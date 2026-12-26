@@ -1497,27 +1497,7 @@ impl CstNumberLit {
   /// Converts a CST number literal to a `serde_json::Value`.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    use std::str::FromStr;
-    let raw = self.0.borrow().value.clone();
-
-    // check if this is a hexadecimal literal (0x or 0X prefix)
-    let num_str = raw.trim_start_matches(['-', '+']);
-    if num_str.len() > 2 && (num_str.starts_with("0x") || num_str.starts_with("0X")) {
-      // parse hexadecimal and convert to decimal
-      let hex_part = &num_str[2..];
-      match crate::common::hex_to_serde_number(hex_part, raw.starts_with('-')) {
-        Some(number) => Some(serde_json::Value::Number(number)),
-        None => Some(serde_json::Value::String(raw)),
-      }
-    } else {
-      // standard decimal number - strip leading + if present (serde_json doesn't accept it)
-      let parsed = serde_json::Number::from_str(&crate::common::fill_bare_decimal_point(raw.trim_start_matches('+')));
-      match parsed {
-        Ok(number) => Some(serde_json::Value::Number(number)),
-        // if the number is invalid, return it as a string (same behavior as AST conversion)
-        Err(_) => Some(serde_json::Value::String(raw)),
-      }
-    }
+    Some(crate::common::number_str_to_serde_value(&self.0.borrow().value))
   }
 }
 
@@ -5214,9 +5194,44 @@ value3: true
 
     #[test]
     fn test_cst_to_serde_value_hexadecimal_numbers_outside_i64() {
-      let root = build_cst(r#"[0xFFFFFFFFFFFFFFFF, -0x8000000000000000, 0x10000000000000000]"#);
+      let text = r#"[0x0, -0x0, 0x7FFFFFFFFFFFFFFF, -0x7FFFFFFFFFFFFFFF, 0x8000000000000000, +0xFFFFFFFFFFFFFFFF, 0XFFFFFFFFFFFFFFFF, -0x8000000000000000, -0X8000000000000000, 0x10000000000000000, -0x8000000000000001]"#;
+      let root = build_cst(text);
       let value = root.to_serde_value().unwrap();
-      assert_eq!(value, serde_json::json!([u64::MAX, i64::MIN, "0x10000000000000000"]));
+      assert_eq!(
+        value,
+        serde_json::json!([
+          0,
+          0,
+          i64::MAX,
+          -i64::MAX,
+          9_223_372_036_854_775_808_u64,
+          u64::MAX,
+          u64::MAX,
+          i64::MIN,
+          i64::MIN,
+          "0x10000000000000000",
+          "-0x8000000000000001",
+        ])
+      );
+      assert!(value[4].is_u64() && !value[4].is_i64());
+      assert!(value[7].is_i64() && !value[7].is_u64());
+      assert_eq!(root.to_string(), text);
+
+      // malformed raw values set via `set_raw_value` fall back to strings without panicking
+      let root = build_cst("0");
+      let number_lit = root.value().unwrap().as_number_lit().unwrap();
+      for raw in [
+        "0x",
+        "0x+1",
+        "0x-1",
+        "-0x-1",
+        "-0x-80000000000000000000000000000000",
+        "--0x1",
+        "+-0x1",
+      ] {
+        number_lit.set_raw_value(raw.to_string());
+        assert_eq!(number_lit.to_serde_value(), Some(SerdeValue::String(raw.to_string())));
+      }
     }
 
     #[test]
