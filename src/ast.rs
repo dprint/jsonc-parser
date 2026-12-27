@@ -72,7 +72,7 @@ impl<'a> From<Value<'a>> for serde_json::Value {
       Value::NullKeyword(_) => serde_json::Value::Null,
       Value::NumberLit(num) => crate::common::number_str_to_serde_value(num.value),
       Value::Object(obj) => {
-        let mut map = serde_json::map::Map::new();
+        let mut map = serde_json::map::Map::with_capacity(obj.properties.len());
         for prop in obj.properties {
           map.insert(prop.name.into_string(), prop.value.into());
         }

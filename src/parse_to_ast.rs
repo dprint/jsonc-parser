@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use super::ast::*;
 use super::common::Range;
+use super::common::Ranged;
 use super::errors::*;
 use super::scanner::Scanner;
 use super::scanner::ScannerOptions;
@@ -112,8 +113,9 @@ struct Context<'a> {
   comments: Option<CommentMap<'a>>,
   current_comments: Option<Vec<Comment<'a>>>,
   last_token_end: usize,
-  range_stack: Vec<Range>,
   tokens: Option<Vec<TokenAndRange<'a>>>,
+  properties_scratch: Vec<ObjectProp<'a>>,
+  elements_scratch: Vec<Value<'a>>,
   collect_comments_as_tokens: bool,
   allow_comments: bool,
   allow_trailing_commas: bool,
@@ -130,8 +132,8 @@ impl<'a> Context<'a> {
     self.last_token_end = self.scanner.token_end();
 
     // store the comment for the previous token end, and current token start
-    if let Some(comments) = self.comments.as_mut()
-      && let Some(current_comments) = self.current_comments.take()
+    if let Some(current_comments) = self.current_comments.take()
+      && let Some(comments) = self.comments.as_mut()
     {
       let current_comments = Rc::new(current_comments);
       comments.insert(previous_end, current_comments.clone());
@@ -147,26 +149,7 @@ impl<'a> Context<'a> {
     Ok(token)
   }
 
-  pub fn token(&self) -> Option<Token<'a>> {
-    self.scanner.token()
-  }
-
-  pub fn start_range(&mut self) {
-    self.range_stack.push(Range {
-      start: self.scanner.token_start(),
-      end: 0,
-    });
-  }
-
-  pub fn end_range(&mut self) -> Range {
-    let mut range = self
-      .range_stack
-      .pop()
-      .expect("Range was popped from the stack, but the stack was empty.");
-    range.end = self.scanner.token_end();
-    range
-  }
-
+  #[inline]
   pub fn enter_container(&mut self) -> Result<(), ParseError> {
     if self.nesting_depth >= self.maximum_nesting_depth {
       return Err(self.create_error(ParseErrorKind::NestingDepthExceeded));
@@ -175,10 +158,12 @@ impl<'a> Context<'a> {
     Ok(())
   }
 
+  #[inline]
   pub fn exit_container(&mut self) {
     self.nesting_depth -= 1;
   }
 
+  #[inline]
   pub fn create_range_from_last_token(&self) -> Range {
     Range {
       start: self.scanner.token_start(),
@@ -186,22 +171,33 @@ impl<'a> Context<'a> {
     }
   }
 
+  #[cold]
+  #[inline(never)]
   pub fn create_error(&self, kind: ParseErrorKind) -> ParseError {
     self.scanner.create_error_for_current_token(kind)
   }
 
-  pub fn create_error_for_current_range(&mut self, kind: ParseErrorKind) -> ParseError {
-    let range = self.end_range();
-    self.create_error_for_range(range, kind)
+  #[cold]
+  #[inline(never)]
+  pub fn create_error_for_start(&self, start: usize, kind: ParseErrorKind) -> ParseError {
+    self.create_error_for_range(
+      Range {
+        start,
+        end: self.scanner.token_end(),
+      },
+      kind,
+    )
   }
 
+  #[cold]
+  #[inline(never)]
   pub fn create_error_for_range(&self, range: Range, kind: ParseErrorKind) -> ParseError {
     self.scanner.create_error_for_range(range, kind)
   }
 
   fn scan_handling_comments(&mut self) -> Result<Option<Token<'a>>, ParseError> {
     loop {
-      let token = self.scanner.scan()?;
+      let token = self.scanner.scan_next()?;
       match token {
         Some(Token::CommentLine(_) | Token::CommentBlock(_)) if !self.allow_comments => {
           return Err(self.create_error(ParseErrorKind::CommentsNotAllowed));
@@ -210,16 +206,20 @@ impl<'a> Context<'a> {
           self.capture_token(token);
         }
         Some(Token::CommentLine(text)) => {
-          self.handle_comment(Comment::Line(CommentLine {
-            range: self.create_range_from_last_token(),
-            text,
-          }));
+          if self.comments.is_some() {
+            self.handle_comment(Comment::Line(CommentLine {
+              range: self.create_range_from_last_token(),
+              text,
+            }));
+          }
         }
         Some(Token::CommentBlock(text)) => {
-          self.handle_comment(Comment::Block(CommentBlock {
-            range: self.create_range_from_last_token(),
-            text,
-          }));
+          if self.comments.is_some() {
+            self.handle_comment(Comment::Block(CommentBlock {
+              range: self.create_range_from_last_token(),
+              text,
+            }));
+          }
         }
         _ => return Ok(token),
       }
@@ -229,20 +229,15 @@ impl<'a> Context<'a> {
   fn capture_token(&mut self, token: Token<'a>) {
     let range = self.create_range_from_last_token();
     if let Some(tokens) = self.tokens.as_mut() {
-      tokens.push(TokenAndRange {
-        token: token.clone(),
-        range,
-      });
+      tokens.push(TokenAndRange { token, range });
     }
   }
 
   fn handle_comment(&mut self, comment: Comment<'a>) {
-    if self.comments.is_some() {
-      if let Some(comments) = self.current_comments.as_mut() {
-        comments.push(comment);
-      } else {
-        self.current_comments = Some(vec![comment]);
-      }
+    if let Some(comments) = self.current_comments.as_mut() {
+      comments.push(comment);
+    } else {
+      self.current_comments = Some(vec![comment]);
     }
   }
 }
@@ -286,8 +281,13 @@ pub fn parse_to_ast<'a>(
     },
     current_comments: None,
     last_token_end: 0,
-    range_stack: Vec::new(),
-    tokens: if collect_options.tokens { Some(Vec::new()) } else { None },
+    tokens: if collect_options.tokens {
+      Some(Vec::with_capacity((text.len() / 16).min(4096)))
+    } else {
+      None
+    },
+    properties_scratch: Vec::new(),
+    elements_scratch: Vec::new(),
     collect_comments_as_tokens: collect_options.comments == CommentCollectionStrategy::AsTokens,
     allow_comments: parse_options.allow_comments,
     allow_trailing_commas: parse_options.allow_trailing_commas,
@@ -296,14 +296,19 @@ pub fn parse_to_ast<'a>(
     nesting_depth: 0,
     maximum_nesting_depth: 512,
   };
-  context.scan()?;
-  let value = parse_value(&mut context)?;
+  let value = match context.scan()? {
+    Some(token) => {
+      let value = parse_value(&mut context, token)?;
+      if context.scan()?.is_some() {
+        return Err(context.create_error(ParseErrorKind::MultipleRootJsonValues));
+      }
+      Some(value)
+    }
+    None => None,
+  };
 
-  if context.scan()?.is_some() {
-    return Err(context.create_error(ParseErrorKind::MultipleRootJsonValues));
-  }
-
-  debug_assert!(context.range_stack.is_empty());
+  debug_assert!(context.properties_scratch.is_empty());
+  debug_assert!(context.elements_scratch.is_empty());
   debug_assert_eq!(context.nesting_depth, 0);
 
   Ok(ParseResult {
@@ -314,48 +319,48 @@ pub fn parse_to_ast<'a>(
 }
 
 // keep non-recursive work in helpers so debug stack frames stay small at depth 512
-fn parse_value<'a>(context: &mut Context<'a>) -> Result<Option<Value<'a>>, ParseError> {
-  match context.token() {
-    None => Ok(None),
-    Some(Token::OpenBrace) => parse_object(context),
-    Some(Token::OpenBracket) => parse_array(context),
-    Some(token) => parse_non_container_value(context, token),
+fn parse_value<'a>(context: &mut Context<'a>, token: Token<'a>) -> Result<Value<'a>, ParseError> {
+  match token {
+    Token::OpenBrace => parse_object(context),
+    Token::OpenBracket => parse_array(context),
+    token => parse_non_container_value(context, token),
   }
 }
 
-fn parse_object<'a>(context: &mut Context<'a>) -> Result<Option<Value<'a>>, ParseError> {
-  start_object(context)?;
-  let mut properties = Vec::new();
+fn parse_object<'a>(context: &mut Context<'a>) -> Result<Value<'a>, ParseError> {
+  let (object_start, scratch_start) = start_object(context)?;
+  let mut first = true;
 
-  while let Some(name) = parse_object_property_name_and_colon(context)? {
-    let value = parse_value(context)?;
-    finish_object_property(context, &mut properties, name, value)?;
+  while let Some((name, value_token)) = parse_object_property_name_and_value_token(context, object_start, first)? {
+    first = false;
+    let value = parse_value(context, value_token)?;
+    finish_object_property(context, name, value);
   }
 
-  Ok(finish_object(context, properties))
+  Ok(finish_object(context, object_start, scratch_start))
 }
 
-fn start_object(context: &mut Context) -> Result<(), ParseError> {
-  debug_assert!(context.token() == Some(Token::OpenBrace));
+fn start_object(context: &mut Context) -> Result<(usize, usize), ParseError> {
   context.enter_container()?;
-  context.start_range();
-  context.scan()?;
-  Ok(())
+  Ok((context.scanner.token_start(), context.properties_scratch.len()))
 }
 
-fn parse_object_property_name_and_colon<'a>(
+fn parse_object_property_name_and_value_token<'a>(
   context: &mut Context<'a>,
-) -> Result<Option<ObjectPropName<'a>>, ParseError> {
-  let name = match context.token() {
+  object_start: usize,
+  first: bool,
+) -> Result<Option<(ObjectPropName<'a>, Token<'a>)>, ParseError> {
+  let token = if first {
+    context.scan()?
+  } else {
+    scan_object_comma(context)?
+  };
+  let name = match token {
     Some(Token::CloseBrace) => return Ok(None),
-    Some(Token::String(prop_name)) => {
-      context.start_range();
-      ObjectPropName::String(create_string_lit(context, prop_name))
-    }
-    None => return Err(context.create_error_for_current_range(ParseErrorKind::UnterminatedObject)),
+    Some(Token::String(prop_name)) => ObjectPropName::String(create_string_lit(context, prop_name)),
+    None => return Err(context.create_error_for_start(object_start, ParseErrorKind::UnterminatedObject)),
     Some(token) => match token.as_loose_property_name() {
       Some(prop_name) if context.allow_loose_object_property_names => {
-        context.start_range();
         ObjectPropName::Word(create_word(context, prop_name))
       }
       Some(_) => return Err(context.create_error(ParseErrorKind::ExpectedStringObjectProperty)),
@@ -368,38 +373,30 @@ fn parse_object_property_name_and_colon<'a>(
     _ => return Err(context.create_error(ParseErrorKind::ExpectedColonAfterObjectKey)),
   }
 
-  context.scan()?;
-  Ok(Some(name))
+  match context.scan()? {
+    Some(value_token) => Ok(Some((name, value_token))),
+    None => Err(context.create_error(ParseErrorKind::ExpectedObjectValue)),
+  }
 }
 
-fn finish_object_property<'a>(
-  context: &mut Context<'a>,
-  properties: &mut Vec<ObjectProp<'a>>,
-  name: ObjectPropName<'a>,
-  value: Option<Value<'a>>,
-) -> Result<(), ParseError> {
-  let value = match value {
-    Some(value) => value,
-    None => return Err(context.create_error(ParseErrorKind::ExpectedObjectValue)),
+fn finish_object_property<'a>(context: &mut Context<'a>, name: ObjectPropName<'a>, value: Value<'a>) {
+  let range = Range {
+    start: name.start(),
+    end: context.scanner.token_end(),
   };
-  properties.push(ObjectProp {
-    range: context.end_range(),
-    name,
-    value,
-  });
-  scan_object_comma(context)
+  context.properties_scratch.push(ObjectProp { range, name, value });
 }
 
-fn scan_object_comma(context: &mut Context) -> Result<(), ParseError> {
+fn scan_object_comma<'a>(context: &mut Context<'a>) -> Result<Option<Token<'a>>, ParseError> {
   let after_value_end = context.last_token_end;
   match context.scan()? {
     Some(Token::Comma) => {
       let comma_range = context.create_range_from_last_token();
-      if let Some(Token::CloseBrace) = context.scan()?
-        && !context.allow_trailing_commas
-      {
+      let next = context.scan()?;
+      if matches!(next, Some(Token::CloseBrace)) && !context.allow_trailing_commas {
         return Err(context.create_error_for_range(comma_range, ParseErrorKind::TrailingCommasNotAllowed));
       }
+      Ok(next)
     }
     Some(Token::String(_) | Token::Word(_) | Token::Number(_) | Token::Boolean(_) | Token::Null)
       if !context.allow_missing_commas =>
@@ -408,98 +405,117 @@ fn scan_object_comma(context: &mut Context) -> Result<(), ParseError> {
         start: after_value_end,
         end: after_value_end,
       };
-      return Err(context.create_error_for_range(range, ParseErrorKind::ExpectedComma));
+      Err(context.create_error_for_range(range, ParseErrorKind::ExpectedComma))
     }
-    _ => {}
+    token => Ok(token),
   }
-  Ok(())
 }
 
-fn finish_object<'a>(context: &mut Context<'a>, properties: Vec<ObjectProp<'a>>) -> Option<Value<'a>> {
+fn finish_object<'a>(context: &mut Context<'a>, object_start: usize, scratch_start: usize) -> Value<'a> {
   context.exit_container();
-  Some(Value::Object(Object {
-    range: context.end_range(),
+  let count = context.properties_scratch.len() - scratch_start;
+  let properties = if count == 0 {
+    Vec::new()
+  } else {
+    let mut properties = Vec::with_capacity(count);
+    properties.extend(context.properties_scratch.drain(scratch_start..));
+    properties
+  };
+  Value::Object(Object {
+    range: Range {
+      start: object_start,
+      end: context.scanner.token_end(),
+    },
     properties,
-  }))
+  })
 }
 
-fn parse_array<'a>(context: &mut Context<'a>) -> Result<Option<Value<'a>>, ParseError> {
-  start_array(context)?;
-  let mut elements = Vec::new();
+fn parse_array<'a>(context: &mut Context<'a>) -> Result<Value<'a>, ParseError> {
+  let (array_start, scratch_start) = start_array(context)?;
+  let mut first = true;
 
-  while !is_array_end(context)? {
-    let value = parse_value(context)?;
-    finish_array_element(context, &mut elements, value)?;
+  while let Some(value_token) = scan_array_element_token(context, array_start, first)? {
+    first = false;
+    let value = parse_value(context, value_token)?;
+    finish_array_element(context, value);
   }
 
-  Ok(finish_array(context, elements))
+  Ok(finish_array(context, array_start, scratch_start))
 }
 
-fn start_array(context: &mut Context) -> Result<(), ParseError> {
-  debug_assert!(context.token() == Some(Token::OpenBracket));
+fn start_array(context: &mut Context) -> Result<(usize, usize), ParseError> {
   context.enter_container()?;
-  context.start_range();
-  context.scan()?;
-  Ok(())
+  Ok((context.scanner.token_start(), context.elements_scratch.len()))
 }
 
-fn is_array_end(context: &mut Context) -> Result<bool, ParseError> {
-  match context.token() {
-    Some(Token::CloseBracket) => Ok(true),
-    None => Err(context.create_error_for_current_range(ParseErrorKind::UnterminatedArray)),
-    Some(_) => Ok(false),
-  }
-}
-
-fn finish_array_element<'a>(
+fn scan_array_element_token<'a>(
   context: &mut Context<'a>,
-  elements: &mut Vec<Value<'a>>,
-  value: Option<Value<'a>>,
-) -> Result<(), ParseError> {
-  match value {
-    Some(value) => elements.push(value),
-    None => return Err(context.create_error_for_current_range(ParseErrorKind::UnterminatedArray)),
+  array_start: usize,
+  first: bool,
+) -> Result<Option<Token<'a>>, ParseError> {
+  let token = if first {
+    context.scan()?
+  } else {
+    scan_array_comma(context)?
+  };
+  match token {
+    Some(Token::CloseBracket) => Ok(None),
+    None => Err(context.create_error_for_start(array_start, ParseErrorKind::UnterminatedArray)),
+    Some(token) => Ok(Some(token)),
   }
-  scan_array_comma(context)
 }
 
-fn scan_array_comma(context: &mut Context) -> Result<(), ParseError> {
+fn finish_array_element<'a>(context: &mut Context<'a>, value: Value<'a>) {
+  context.elements_scratch.push(value);
+}
+
+fn scan_array_comma<'a>(context: &mut Context<'a>) -> Result<Option<Token<'a>>, ParseError> {
   let after_value_end = context.last_token_end;
   match context.scan()? {
     Some(Token::Comma) => {
       let comma_range = context.create_range_from_last_token();
-      if let Some(Token::CloseBracket) = context.scan()?
-        && !context.allow_trailing_commas
-      {
+      let next = context.scan()?;
+      if matches!(next, Some(Token::CloseBracket)) && !context.allow_trailing_commas {
         return Err(context.create_error_for_range(comma_range, ParseErrorKind::TrailingCommasNotAllowed));
       }
+      Ok(next)
     }
     Some(token) if !context.allow_missing_commas && token.is_value_start() => {
       let range = Range {
         start: after_value_end,
         end: after_value_end,
       };
-      return Err(context.create_error_for_range(range, ParseErrorKind::ExpectedComma));
+      Err(context.create_error_for_range(range, ParseErrorKind::ExpectedComma))
     }
-    _ => {}
+    token => Ok(token),
   }
-  Ok(())
 }
 
-fn finish_array<'a>(context: &mut Context<'a>, elements: Vec<Value<'a>>) -> Option<Value<'a>> {
+fn finish_array<'a>(context: &mut Context<'a>, array_start: usize, scratch_start: usize) -> Value<'a> {
   context.exit_container();
-  Some(Value::Array(Array {
-    range: context.end_range(),
+  let count = context.elements_scratch.len() - scratch_start;
+  let elements = if count == 0 {
+    Vec::new()
+  } else {
+    let mut elements = Vec::with_capacity(count);
+    elements.extend(context.elements_scratch.drain(scratch_start..));
+    elements
+  };
+  Value::Array(Array {
+    range: Range {
+      start: array_start,
+      end: context.scanner.token_end(),
+    },
     elements,
-  }))
+  })
 }
 
-fn parse_non_container_value<'a>(context: &Context<'a>, token: Token<'a>) -> Result<Option<Value<'a>>, ParseError> {
+fn parse_non_container_value<'a>(context: &Context<'a>, token: Token<'a>) -> Result<Value<'a>, ParseError> {
   match token {
-    Token::String(value) => Ok(Some(Value::StringLit(create_string_lit(context, value)))),
-    Token::Boolean(value) => Ok(Some(Value::BooleanLit(create_boolean_lit(context, value)))),
-    Token::Number(value) => Ok(Some(Value::NumberLit(create_number_lit(context, value)))),
-    Token::Null => Ok(Some(Value::NullKeyword(create_null_keyword(context)))),
+    Token::String(value) => Ok(Value::StringLit(create_string_lit(context, value))),
+    Token::Boolean(value) => Ok(Value::BooleanLit(create_boolean_lit(context, value))),
+    Token::Number(value) => Ok(Value::NumberLit(create_number_lit(context, value))),
+    Token::Null => Ok(Value::NullKeyword(create_null_keyword(context))),
     Token::CloseBracket => Err(context.create_error(ParseErrorKind::UnexpectedCloseBracket)),
     Token::CloseBrace => Err(context.create_error(ParseErrorKind::UnexpectedCloseBrace)),
     Token::Comma => Err(context.create_error(ParseErrorKind::UnexpectedComma)),
@@ -1374,5 +1390,20 @@ mod tests {
       .map(|el| el.as_string_lit().unwrap().value.as_ref())
       .collect();
     assert_eq!(values, vec!["\0", "ab", "ab", "ab"]);
+  }
+
+  #[test]
+  fn depth_512_parse_to_ast_fits_in_1mb_stack() {
+    let arrays = format!("{}1{}", "[".repeat(512), "]".repeat(512));
+    let objects = format!("{}1{}", "{\"a\":".repeat(512), "}".repeat(512));
+    std::thread::Builder::new()
+      .stack_size(1024 * 1024)
+      .spawn(move || {
+        assert!(parse_to_ast(&arrays, &Default::default(), &Default::default()).is_ok());
+        assert!(parse_to_ast(&objects, &Default::default(), &Default::default()).is_ok());
+      })
+      .unwrap()
+      .join()
+      .unwrap();
   }
 }

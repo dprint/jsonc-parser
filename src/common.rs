@@ -55,6 +55,55 @@ pub trait Ranged {
 /// `serde_json::Number` cannot represent it (ex. `Infinity`, `NaN`, or out-of-range hex).
 #[cfg(feature = "serde_json")]
 pub(crate) fn number_str_to_serde_value(raw: &str) -> serde_json::Value {
+  if let Some(number) = try_parse_decimal_int_to_serde_number(raw) {
+    return serde_json::Value::Number(number);
+  }
+  number_str_to_serde_value_slow(raw)
+}
+
+#[cfg(feature = "serde_json")]
+#[inline]
+fn try_parse_decimal_int_to_serde_number(raw: &str) -> Option<serde_json::Number> {
+  let bytes = raw.as_bytes();
+  let (negative, digits) = match bytes.first()? {
+    b'-' => (true, &bytes[1..]),
+    b'+' => (false, &bytes[1..]),
+    _ => (false, bytes),
+  };
+
+  let &first = digits.first()?;
+  if first == b'0' {
+    // `-0` must go through `serde_json::Number::from_str` to preserve signed zero behavior
+    return (!negative && digits.len() == 1).then(|| 0u64.into());
+  }
+  if !matches!(first, b'1'..=b'9') {
+    return None;
+  }
+  // 19 digits always fits in u64; 18 digits always fits in i64 without overflow checks
+  let max_len = if negative { 18 } else { 19 };
+  if digits.len() > max_len {
+    return None;
+  }
+
+  let mut value = (first - b'0') as u64;
+  for &b in &digits[1..] {
+    let d = b.wrapping_sub(b'0');
+    if d > 9 {
+      return None;
+    }
+    value = value * 10 + d as u64;
+  }
+  if negative {
+    Some((-(value as i64)).into())
+  } else {
+    Some(value.into())
+  }
+}
+
+#[cfg(feature = "serde_json")]
+#[cold]
+#[inline(never)]
+fn number_str_to_serde_value_slow(raw: &str) -> serde_json::Value {
   use std::str::FromStr;
 
   let (negative, unsigned) = if let Some(rest) = raw.strip_prefix('-') {
@@ -150,5 +199,62 @@ mod tests {
 
     assert_eq!(CustomRanged(Range::new(3, 9)).width(), 6);
     assert_eq!(CustomRanged(Range::new(9, 3)).width(), 0);
+  }
+
+  #[cfg(feature = "serde_json")]
+  #[test]
+  fn number_str_to_serde_value_edge_cases() {
+    use super::number_str_to_serde_value;
+
+    assert_eq!(number_str_to_serde_value("0"), serde_json::json!(0u64));
+    assert_eq!(number_str_to_serde_value("+0"), serde_json::json!(0u64));
+    let neg_zero = number_str_to_serde_value("-0");
+    assert_eq!(neg_zero.as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
+
+    for invalid in ["", "00", "01", "-01", "+-1", "-+1", "++1", "--1", "é", "1a"] {
+      assert_eq!(
+        number_str_to_serde_value(invalid),
+        serde_json::Value::String(invalid.to_string()),
+        "input={invalid:?}"
+      );
+    }
+
+    assert_eq!(
+      number_str_to_serde_value("999999999999999999"),
+      serde_json::json!(999_999_999_999_999_999u64)
+    );
+    assert_eq!(
+      number_str_to_serde_value("9999999999999999999"),
+      serde_json::json!(9_999_999_999_999_999_999u64)
+    );
+    assert_eq!(
+      number_str_to_serde_value("10000000000000000000"),
+      serde_json::json!(10_000_000_000_000_000_000u64)
+    );
+    assert_eq!(
+      number_str_to_serde_value("-999999999999999999"),
+      serde_json::json!(-999_999_999_999_999_999i64)
+    );
+    assert_eq!(
+      number_str_to_serde_value("-1000000000000000000"),
+      serde_json::json!(-1_000_000_000_000_000_000i64)
+    );
+    assert_eq!(
+      number_str_to_serde_value(&i64::MAX.to_string()),
+      serde_json::json!(i64::MAX)
+    );
+    assert_eq!(
+      number_str_to_serde_value(&i64::MIN.to_string()),
+      serde_json::json!(i64::MIN)
+    );
+    assert_eq!(
+      number_str_to_serde_value(&u64::MAX.to_string()),
+      serde_json::json!(u64::MAX)
+    );
+    assert_eq!(
+      number_str_to_serde_value("18446744073709551616"),
+      serde_json::json!(18446744073709551616.0f64)
+    );
+    assert_eq!(number_str_to_serde_value("1e0"), serde_json::json!(1.0f64));
   }
 }
