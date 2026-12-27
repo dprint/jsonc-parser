@@ -86,6 +86,124 @@ fn package_json_serde_value(b: &mut Bencher) {
   bench_serde_value(b, &get_package_json());
 }
 
+#[bench]
+#[cfg(feature = "cst")]
+fn cst_parse_package_json(b: &mut Bencher) {
+  let json = get_package_json();
+  b.iter(|| jsonc_parser::cst::CstRootNode::parse(&json, &Default::default()).unwrap());
+}
+
+#[bench]
+#[cfg(feature = "cst")]
+fn cst_parse_citm_catalog(b: &mut Bencher) {
+  let json = get_citm_catalog_json();
+  b.iter(|| jsonc_parser::cst::CstRootNode::parse(&json, &Default::default()).unwrap());
+}
+
+#[bench]
+#[cfg(feature = "cst")]
+fn cst_object_get_package_json(b: &mut Bencher) {
+  let json = get_package_json();
+  let root = jsonc_parser::cst::CstRootNode::parse(&json, &Default::default()).unwrap();
+  let obj = root.object_value().unwrap();
+  let deps = obj.object_value("devDependencies").unwrap();
+  b.iter(|| {
+    test::black_box(deps.get("typescript"));
+    test::black_box(deps.get("missing-key"));
+    test::black_box(deps.get("eslint"));
+  });
+}
+
+#[bench]
+#[cfg(feature = "cst")]
+fn cst_append_200_props(b: &mut Bencher) {
+  let keys: Vec<String> = (0..200).map(|i| format!("key_{i}")).collect();
+  b.iter(|| {
+    let root = jsonc_parser::cst::CstRootNode::parse("{\n  \"init\": 0\n}", &Default::default()).unwrap();
+    let obj = root.object_value().unwrap();
+    for (i, k) in keys.iter().enumerate() {
+      obj.append(k, (i as i64).into());
+    }
+    root
+  });
+}
+
+#[bench]
+#[cfg(feature = "cst")]
+fn cst_append_200_props_minified(b: &mut Bencher) {
+  let keys: Vec<String> = (0..200).map(|i| format!("key_{i}")).collect();
+  b.iter(|| {
+    let root = jsonc_parser::cst::CstRootNode::parse("{}", &Default::default()).unwrap();
+    let obj = root.object_value().unwrap();
+    for (i, k) in keys.iter().enumerate() {
+      obj.append(k, (i as i64).into());
+    }
+    root
+  });
+}
+
+#[bench]
+#[cfg(feature = "cst")]
+fn cst_remove_50_props(b: &mut Bencher) {
+  let mut json = String::from("{\n");
+  for i in 0..100 {
+    if i > 0 {
+      json.push_str(",\n");
+    }
+    json.push_str(&format!("  \"key_{i}\": {i}"));
+  }
+  json.push_str("\n}");
+  let keys: Vec<String> = (0..50).map(|i| format!("key_{}", i * 2)).collect();
+  b.iter(|| {
+    let root = jsonc_parser::cst::CstRootNode::parse(&json, &Default::default()).unwrap();
+    let obj = root.object_value().unwrap();
+    for k in &keys {
+      obj.get(k).unwrap().remove();
+    }
+    root
+  });
+}
+
+#[bench]
+#[cfg(feature = "cst")]
+fn cst_sort_package_json_deps(b: &mut Bencher) {
+  let json = get_package_json();
+  b.iter(|| {
+    let root = jsonc_parser::cst::CstRootNode::parse(&json, &Default::default()).unwrap();
+    let deps = root.object_value().unwrap().object_value("devDependencies").unwrap();
+    deps.sort_properties().by_key(|p| p.decoded_name());
+    root
+  });
+}
+
+#[bench]
+#[cfg(feature = "cst")]
+fn cst_set_trailing_commas_package_json(b: &mut Bencher) {
+  let json = get_package_json();
+  b.iter(|| {
+    let root = jsonc_parser::cst::CstRootNode::parse(&json, &Default::default()).unwrap();
+    root.set_trailing_commas(jsonc_parser::cst::TrailingCommaMode::IfMultiline);
+    root.set_trailing_commas(jsonc_parser::cst::TrailingCommaMode::Never);
+    root
+  });
+}
+
+#[bench]
+#[cfg(feature = "cst")]
+fn cst_to_string_citm(b: &mut Bencher) {
+  let json = get_citm_catalog_json();
+  let root = jsonc_parser::cst::CstRootNode::parse(&json, &Default::default()).unwrap();
+  b.iter(|| root.to_string());
+}
+
+#[bench]
+#[cfg(all(feature = "cst", feature = "serde_json"))]
+fn cst_to_serde_value_citm(b: &mut Bencher) {
+  let json = get_citm_catalog_json();
+  let root = jsonc_parser::cst::CstRootNode::parse(&json, &Default::default()).unwrap();
+  b.iter(|| root.to_serde_value().unwrap());
+}
+
 // bench helpers
 
 fn bench_ast(b: &mut Bencher, json_text: &str) {
