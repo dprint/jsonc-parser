@@ -66,6 +66,8 @@ pub struct ParseOptions {
   /// Allow a leading or trailing decimal point on numbers like .5 or 5. (defaults to `true`).
   pub allow_bare_decimal_point_numbers: bool,
   /// Allow the numbers Infinity, -Infinity and NaN (defaults to `true`).
+  ///
+  /// Note: `parse_to_serde_value` rejects non-finite numbers as out of range.
   pub allow_non_finite_numbers: bool,
   /// Allow JSON5 string escapes like \x41, \v and line continuations (defaults to `true`).
   pub allow_extended_string_escapes: bool,
