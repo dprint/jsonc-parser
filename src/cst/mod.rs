@@ -44,12 +44,13 @@ use std::fmt::Write;
 use std::ops::Range;
 use std::rc::Rc;
 
-use super::common::Ranged;
 use crate::ParseOptions;
-use crate::ast;
 use crate::errors::ParseError;
-use crate::parse_to_ast;
+use crate::errors::ParseErrorKind;
+use crate::scanner::Scanner;
+use crate::scanner::ScannerOptions;
 use crate::string::ParseStringErrorKind;
+use crate::tokens::Token;
 
 mod input;
 
@@ -82,7 +83,7 @@ macro_rules! add_parent_info_methods {
     pub fn parent(&self) -> Option<CstContainerNode> {
       let arena_ref = self.arena();
       let arena = arena_ref.borrow();
-      let parent_info = arena.nodes[self.id().0].parent?;
+      let parent_info = arena.parent_info(self.id())?;
       Some(arena.container_node(arena_ref, parent_info.parent))
     }
 
@@ -94,8 +95,10 @@ macro_rules! add_parent_info_methods {
     /// Current child index of the node within the children of the
     /// parent node.
     pub fn child_index(&self) -> usize {
-      self.arena().borrow().nodes[self.id().0]
-        .parent
+      self
+        .arena()
+        .borrow()
+        .parent_info(self.id())
         .map(|p| p.child_index)
         .unwrap_or(0)
     }
@@ -104,7 +107,7 @@ macro_rules! add_parent_info_methods {
     pub fn previous_sibling(&self) -> Option<CstNode> {
       let arena_ref = self.arena();
       let arena = arena_ref.borrow();
-      let parent_info = arena.nodes[self.id().0].parent?;
+      let parent_info = arena.parent_info(self.id())?;
       if parent_info.child_index == 0 {
         return None;
       }
@@ -122,7 +125,7 @@ macro_rules! add_parent_info_methods {
     pub fn next_sibling(&self) -> Option<CstNode> {
       let arena_ref = self.arena();
       let arena = arena_ref.borrow();
-      let parent_info = arena.nodes[self.id().0].parent?;
+      let parent_info = arena.parent_info(self.id())?;
       let next_id = *arena.children(parent_info.parent).get(parent_info.child_index + 1)?;
       Some(arena.node(arena_ref, next_id))
     }
@@ -451,8 +454,8 @@ impl CstNode {
   /// Returns `None` when the parent is not an array.
   pub fn element_index(&self) -> Option<usize> {
     let arena = self.arena().borrow();
-    let parent_info = arena.nodes[self.id().0].parent?;
-    if !matches!(arena.nodes[parent_info.parent.0].data, NodeData::Array(_)) {
+    let parent_info = arena.parent_info(self.id())?;
+    if !matches!(arena.nodes[parent_info.parent.idx()].data, NodeData::Array(_)) {
       return None;
     }
     arena
@@ -594,7 +597,7 @@ impl CstNode {
   /// Removes the node from the tree without making adjustments to any siblings.
   fn remove_raw(self) {
     let mut arena = self.arena().borrow_mut();
-    let Some(parent_info) = arena.nodes[self.id().0].parent else {
+    let Some(parent_info) = arena.parent_info(self.id()) else {
       return; // already removed
     };
     arena.remove_child_set_no_parent(parent_info.parent, parent_info.child_index);
@@ -997,18 +1000,7 @@ impl CstRootNode {
   /// }"#);
   /// ```
   pub fn parse(text: &str, parse_options: &ParseOptions) -> Result<Self, ParseError> {
-    let parse_result = parse_to_ast(
-      text,
-      &crate::CollectOptions {
-        comments: crate::CommentCollectionStrategy::AsTokens,
-        tokens: true,
-      },
-      parse_options,
-    )?;
-
-    let tokens = VecDeque::from(parse_result.tokens.unwrap());
-    let arena = CstArena::with_capacity(tokens.len().saturating_mul(2).max(1));
-    Ok(CstBuilder { text, tokens, arena }.build(parse_result.value))
+    CstParser::new(text, parse_options).parse()
   }
 
   /// Computes the single indentation text of the file.
@@ -1032,11 +1024,11 @@ impl CstRootNode {
     let mut current_children: VecDeque<NodeId> = VecDeque::from([ROOT_NODE_ID]);
     while let Some(container_id) = current_children.pop_front() {
       for &child_id in arena.children(container_id) {
-        match &arena.nodes[child_id.0].data {
+        match arena.nodes[child_id.idx()].data {
           NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
             current_children.push_back(child_id);
           }
-          NodeData::Newline(kind) => return *kind,
+          NodeData::Newline(kind) => return kind,
           _ => {}
         }
       }
@@ -1223,29 +1215,18 @@ impl_leaf_methods!(CstStringLit, StringLit);
 impl CstStringLit {
   /// Sets the raw value of the string INCLUDING SURROUNDING QUOTES.
   pub fn set_raw_value(&self, value: String) {
-    let mut arena = self.0.arena.borrow_mut();
-    match &mut arena.nodes[self.0.id.0].data {
-      NodeData::StringLit(v) => *v = value,
-      _ => unreachable!(),
-    }
+    self.0.arena.borrow_mut().set_node_text(self.0.id, value);
   }
 
   /// Gets the raw unescaped value including quotes.
   pub fn raw_value(&self) -> String {
-    let arena = self.0.arena.borrow();
-    match &arena.nodes[self.0.id.0].data {
-      NodeData::StringLit(v) => v.clone(),
-      _ => unreachable!(),
-    }
+    self.0.arena.borrow().node_text(self.0.id).to_string()
   }
 
   /// Gets the decoded string value.
   pub fn decoded_value(&self) -> Result<String, ParseStringErrorKind> {
     let arena = self.0.arena.borrow();
-    let raw = match &arena.nodes[self.0.id.0].data {
-      NodeData::StringLit(v) => v,
-      _ => unreachable!(),
-    };
+    let raw = arena.node_text(self.0.id);
     crate::string::parse_string(raw)
       .map(|value| value.into_owned())
       .map_err(|err| err.kind)
@@ -1279,17 +1260,17 @@ impl_leaf_methods!(CstWordLit, WordLit);
 impl CstWordLit {
   #[cfg(test)]
   fn new(arena: &ArenaRef, value: String) -> Self {
-    let id = arena.borrow_mut().alloc(NodeData::WordLit(value));
+    let id = {
+      let mut arena = arena.borrow_mut();
+      let text = arena.alloc_text(value);
+      arena.alloc(NodeData::WordLit(text))
+    };
     Self(NodeHandle::new(arena, id))
   }
 
   /// Sets the raw value of the word literal.
   pub fn set_raw_value(&self, value: String) {
-    let mut arena = self.0.arena.borrow_mut();
-    match &mut arena.nodes[self.0.id.0].data {
-      NodeData::WordLit(v) => *v = value,
-      _ => unreachable!(),
-    }
+    self.0.arena.borrow_mut().set_node_text(self.0.id, value);
   }
 
   /// Replaces this node with a new value.
@@ -1311,17 +1292,17 @@ impl_leaf_methods!(CstNumberLit, NumberLit);
 impl CstNumberLit {
   #[cfg(test)]
   fn new(arena: &ArenaRef, value: String) -> Self {
-    let id = arena.borrow_mut().alloc(NodeData::NumberLit(value));
+    let id = {
+      let mut arena = arena.borrow_mut();
+      let text = arena.alloc_text(value);
+      arena.alloc(NodeData::NumberLit(text))
+    };
     Self(NodeHandle::new(arena, id))
   }
 
   /// Sets the raw string value of the number literal.
   pub fn set_raw_value(&self, value: String) {
-    let mut arena = self.0.arena.borrow_mut();
-    match &mut arena.nodes[self.0.id.0].data {
-      NodeData::NumberLit(v) => *v = value,
-      _ => unreachable!(),
-    }
+    self.0.arena.borrow_mut().set_node_text(self.0.id, value);
   }
 
   /// Replaces this node with a new value.
@@ -1340,10 +1321,7 @@ impl CstNumberLit {
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
     let arena = self.0.arena.borrow();
-    let raw = match &arena.nodes[self.0.id.0].data {
-      NodeData::NumberLit(v) => v,
-      _ => unreachable!(),
-    };
+    let raw = arena.node_text(self.0.id);
     Some(crate::common::number_str_to_serde_value(raw))
   }
 }
@@ -1358,7 +1336,7 @@ impl CstBooleanLit {
   /// Gets the value of the boolean literal.
   pub fn value(&self) -> bool {
     let arena = self.0.arena.borrow();
-    match arena.nodes[self.0.id.0].data {
+    match arena.nodes[self.0.id.idx()].data {
       NodeData::BooleanLit(v) => v,
       _ => unreachable!(),
     }
@@ -1367,7 +1345,7 @@ impl CstBooleanLit {
   /// Sets the value of the boolean literal.
   pub fn set_value(&self, value: bool) {
     let mut arena = self.0.arena.borrow_mut();
-    match &mut arena.nodes[self.0.id.0].data {
+    match &mut arena.nodes[self.0.id.idx()].data {
       NodeData::BooleanLit(v) => *v = value,
       _ => unreachable!(),
     }
@@ -1433,7 +1411,7 @@ impl CstObject {
       let mut arena = arena.borrow_mut();
       let open = arena.alloc(NodeData::Token('{'));
       let close = arena.alloc(NodeData::Token('}'));
-      let id = arena.alloc(NodeData::Object(vec![open, close]));
+      let id = arena.alloc_container(ContainerKind::Object, vec![open, close]);
       arena.reindex_children_from(id, 0);
       id
     };
@@ -1532,7 +1510,7 @@ impl CstObject {
   pub fn get(&self, name: &str) -> Option<CstObjectProp> {
     let arena = self.0.arena.borrow();
     for &child_id in arena.children(self.0.id) {
-      if matches!(arena.nodes[child_id.0].data, NodeData::ObjectProp(_)) && arena.prop_has_name(child_id, name) {
+      if matches!(arena.nodes[child_id.idx()].data, NodeData::ObjectProp(_)) && arena.prop_has_name(child_id, name) {
         return Some(CstObjectProp(NodeHandle::new(&self.0.arena, child_id)));
       }
     }
@@ -1546,7 +1524,7 @@ impl CstObject {
       .children(self.0.id)
       .iter()
       .copied()
-      .filter(|&id| matches!(arena.nodes[id.0].data, NodeData::ObjectProp(_)))
+      .filter(|&id| matches!(arena.nodes[id.idx()].data, NodeData::ObjectProp(_)))
       .map(|id| CstObjectProp(NodeHandle::new(&self.0.arena, id)))
       .collect()
   }
@@ -1679,7 +1657,7 @@ impl CstObjectProp {
   pub fn name(&self) -> Option<ObjectPropName> {
     let arena = self.0.arena.borrow();
     let name_id = arena.prop_name_id(self.0.id)?;
-    match &arena.nodes[name_id.0].data {
+    match arena.nodes[name_id.idx()].data {
       NodeData::StringLit(_) => Some(ObjectPropName::String(CstStringLit(NodeHandle::new(
         &self.0.arena,
         name_id,
@@ -1701,16 +1679,16 @@ impl CstObjectProp {
 
   pub fn property_index(&self) -> usize {
     let arena = self.0.arena.borrow();
-    let Some(parent_info) = arena.nodes[self.0.id.0].parent else {
+    let Some(parent_info) = arena.parent_info(self.0.id) else {
       return 0;
     };
-    if !matches!(arena.nodes[parent_info.parent.0].data, NodeData::Object(_)) {
+    if !matches!(arena.nodes[parent_info.parent.idx()].data, NodeData::Object(_)) {
       return 0;
     }
     arena
       .children(parent_info.parent)
       .iter()
-      .filter(|&&child_id| matches!(arena.nodes[child_id.0].data, NodeData::ObjectProp(_)))
+      .filter(|&&child_id| matches!(arena.nodes[child_id.idx()].data, NodeData::ObjectProp(_)))
       .position(|&child_id| child_id == self.0.id)
       .unwrap_or(0)
   }
@@ -1864,13 +1842,7 @@ impl ObjectPropName {
   pub fn decoded_value(&self) -> Result<String, ParseStringErrorKind> {
     match self {
       ObjectPropName::String(n) => n.decoded_value(),
-      ObjectPropName::Word(n) => {
-        let arena = n.0.arena.borrow();
-        match &arena.nodes[n.0.id.0].data {
-          NodeData::WordLit(v) => Ok(v.clone()),
-          _ => unreachable!(),
-        }
-      }
+      ObjectPropName::Word(n) => Ok(n.0.arena.borrow().node_text(n.0.id).to_string()),
     }
   }
 
@@ -1913,7 +1885,7 @@ impl CstArray {
       let mut arena = arena.borrow_mut();
       let open = arena.alloc(NodeData::Token('['));
       let close = arena.alloc(NodeData::Token(']'));
-      let id = arena.alloc(NodeData::Array(vec![open, close]));
+      let id = arena.alloc_container(ContainerKind::Array, vec![open, close]);
       arena.reindex_children_from(id, 0);
       id
     };
@@ -2039,7 +2011,7 @@ impl CstToken {
   /// Sets the char value of the token.
   pub fn set_value(&self, value: char) {
     let mut arena = self.0.arena.borrow_mut();
-    match &mut arena.nodes[self.0.id.0].data {
+    match &mut arena.nodes[self.0.id.idx()].data {
       NodeData::Token(v) => *v = value,
       _ => unreachable!(),
     }
@@ -2048,7 +2020,7 @@ impl CstToken {
   /// Char value of the token.
   pub fn value(&self) -> char {
     let arena = self.0.arena.borrow();
-    match arena.nodes[self.0.id.0].data {
+    match arena.nodes[self.0.id.idx()].data {
       NodeData::Token(v) => v,
       _ => unreachable!(),
     }
@@ -2068,26 +2040,22 @@ impl_leaf_methods!(CstWhitespace, Whitespace);
 
 impl CstWhitespace {
   fn new(arena: &ArenaRef, value: String) -> Self {
-    let id = arena.borrow_mut().alloc(NodeData::Whitespace(value));
+    let id = {
+      let mut arena = arena.borrow_mut();
+      let text = arena.alloc_text(value);
+      arena.alloc(NodeData::Whitespace(text))
+    };
     Self(NodeHandle::new(arena, id))
   }
 
   /// Sets the whitespace value.
   pub fn set_value(&self, value: String) {
-    let mut arena = self.0.arena.borrow_mut();
-    match &mut arena.nodes[self.0.id.0].data {
-      NodeData::Whitespace(v) => *v = value,
-      _ => unreachable!(),
-    }
+    self.0.arena.borrow_mut().set_node_text(self.0.id, value);
   }
 
   /// Whitespace value of the node.
   pub fn value(&self) -> String {
-    let arena = self.0.arena.borrow();
-    match &arena.nodes[self.0.id.0].data {
-      NodeData::Whitespace(v) => v.clone(),
-      _ => unreachable!(),
-    }
+    self.0.arena.borrow().node_text(self.0.id).to_string()
   }
 
   /// Removes the node from the JSON.
@@ -2130,7 +2098,7 @@ impl CstNewline {
   /// Whether this is a line feed (LF), carriage return line feed (CRLF), or carriage return (CR).
   pub fn kind(&self) -> CstNewlineKind {
     let arena = self.0.arena.borrow();
-    match arena.nodes[self.0.id.0].data {
+    match arena.nodes[self.0.id.idx()].data {
       NodeData::Newline(k) => k,
       _ => unreachable!(),
     }
@@ -2139,7 +2107,7 @@ impl CstNewline {
   /// Sets the newline kind.
   pub fn set_kind(&self, kind: CstNewlineKind) {
     let mut arena = self.0.arena.borrow_mut();
-    match &mut arena.nodes[self.0.id.0].data {
+    match &mut arena.nodes[self.0.id.idx()].data {
       NodeData::Newline(k) => *k = kind,
       _ => unreachable!(),
     }
@@ -2159,11 +2127,7 @@ impl_leaf_methods!(CstComment, Comment);
 impl CstComment {
   /// Whether this is a line comment.
   pub fn is_line_comment(&self) -> bool {
-    let arena = self.0.arena.borrow();
-    match &arena.nodes[self.0.id.0].data {
-      NodeData::Comment(v) => v.starts_with("//"),
-      _ => unreachable!(),
-    }
+    self.0.arena.borrow().node_text(self.0.id).starts_with("//")
   }
 
   /// Sets the raw value of the comment.
@@ -2171,20 +2135,12 @@ impl CstComment {
   /// This SHOULD include `//` or be surrounded in `/* ... */` or
   /// else you'll be inserting a syntax error.
   pub fn set_raw_value(&self, value: String) {
-    let mut arena = self.0.arena.borrow_mut();
-    match &mut arena.nodes[self.0.id.0].data {
-      NodeData::Comment(v) => *v = value,
-      _ => unreachable!(),
-    }
+    self.0.arena.borrow_mut().set_node_text(self.0.id, value);
   }
 
   /// Raw value of the comment including `//` or `/* ... */`.
   pub fn raw_value(&self) -> String {
-    let arena = self.0.arena.borrow();
-    match &arena.nodes[self.0.id.0].data {
-      NodeData::Comment(v) => v.clone(),
-      _ => unreachable!(),
-    }
+    self.0.arena.borrow().node_text(self.0.id).to_string()
   }
 
   /// Removes the node from the JSON.
@@ -2227,261 +2183,511 @@ impl CstComment {
   }
 }
 
-struct CstBuilder<'a> {
+struct CstParser<'a> {
   text: &'a str,
-  tokens: VecDeque<crate::tokens::TokenAndRange<'a>>,
+  scanner: Scanner<'a>,
   arena: CstArena,
+  children_scratch: Vec<NodeId>,
+  last_pos: usize,
+  allow_comments: bool,
+  allow_trailing_commas: bool,
+  allow_missing_commas: bool,
+  allow_loose_object_property_names: bool,
 }
 
-impl<'a> CstBuilder<'a> {
-  fn build(mut self, ast_value: Option<crate::ast::Value<'a>>) -> CstRootNode {
-    if let Some(ast_value) = ast_value {
-      let range = ast_value.range();
-      self.scan_from_to(ROOT_NODE_ID, 0, range.start);
-      self.build_value(ROOT_NODE_ID, ast_value);
-      self.scan_from_to(ROOT_NODE_ID, range.end, self.text.len());
-    } else {
-      self.scan_from_to(ROOT_NODE_ID, 0, self.text.len());
-    }
-
-    CstRootNode(Rc::new(RefCell::new(self.arena)))
-  }
-
-  fn scan_from_to(&mut self, container: NodeId, from: usize, to: usize) {
-    if from == to {
-      return;
-    }
-
-    let mut last_from = from;
-    while let Some(token) = self.tokens.front() {
-      if token.range.end <= from {
-        self.tokens.pop_front();
-      } else if token.range.start < to {
-        if token.range.start > last_from {
-          self.build_whitespace(container, &self.text[last_from..token.range.start]);
-        }
-        let token = self.tokens.pop_front().unwrap();
-        match token.token {
-          crate::tokens::Token::OpenBrace
-          | crate::tokens::Token::CloseBrace
-          | crate::tokens::Token::OpenBracket
-          | crate::tokens::Token::CloseBracket
-          | crate::tokens::Token::Comma
-          | crate::tokens::Token::Colon => {
-            self.build_token(container, token.token.as_str().chars().next().unwrap());
-          }
-          crate::tokens::Token::Null
-          | crate::tokens::Token::String(_)
-          | crate::tokens::Token::Word(_)
-          | crate::tokens::Token::Boolean(_)
-          | crate::tokens::Token::Number(_) => unreachable!(
-            "programming error parsing cst {:?} scanning {} to {}",
-            token.token, from, to
-          ),
-          crate::tokens::Token::CommentLine(_) | crate::tokens::Token::CommentBlock(_) => {
-            let id = self.arena.alloc(NodeData::Comment(
-              self.text[token.range.start..token.range.end].to_string(),
-            ));
-            self.arena.append_child(container, id);
-          }
-        }
-        last_from = token.range.end;
-      } else {
-        break;
-      }
-    }
-
-    if last_from < to {
-      self.build_whitespace(container, &self.text[last_from..to]);
+impl<'a> CstParser<'a> {
+  fn new(text: &'a str, parse_options: &ParseOptions) -> Self {
+    Self {
+      text,
+      scanner: Scanner::new(
+        text,
+        &ScannerOptions {
+          allow_single_quoted_strings: parse_options.allow_single_quoted_strings,
+          allow_hexadecimal_numbers: parse_options.allow_hexadecimal_numbers,
+          allow_unary_plus_numbers: parse_options.allow_unary_plus_numbers,
+          allow_bare_decimal_point_numbers: parse_options.allow_bare_decimal_point_numbers,
+          allow_non_finite_numbers: parse_options.allow_non_finite_numbers,
+          allow_extended_string_escapes: parse_options.allow_extended_string_escapes,
+        },
+      ),
+      arena: CstArena::with_capacity_for_text(text.len()),
+      children_scratch: Vec::with_capacity(64),
+      last_pos: 0,
+      allow_comments: parse_options.allow_comments,
+      allow_trailing_commas: parse_options.allow_trailing_commas,
+      allow_missing_commas: parse_options.allow_missing_commas,
+      allow_loose_object_property_names: parse_options.allow_loose_object_property_names,
     }
   }
 
-  fn build_value(&mut self, container: NodeId, ast_value: ast::Value<'a>) {
+  fn parse(mut self) -> Result<CstRootNode, ParseError> {
     let mut stack = Vec::new();
-    if let Some(frame) = self.append_value(container, ast_value) {
-      stack.push(frame);
-    }
+    if let Some(token) = self.scan_token_emitting_trivia(ROOT_NODE_ID, false)? {
+      self.parse_value_token(ROOT_NODE_ID, false, token, &mut stack)?;
 
-    while let Some(frame) = stack.last_mut() {
-      let next_frame = match frame {
-        BuildFrame::Object {
-          container,
-          properties,
-          last_range_end,
-          end,
-        } => {
-          let container = *container;
-          if let Some(prop) = properties.next() {
-            let last = *last_range_end;
-            *last_range_end = prop.range.end;
-            self.scan_from_to(container, last, prop.range.start);
-            self.append_object_prop(container, prop)
-          } else {
-            let last = *last_range_end;
-            let end = *end;
-            self.scan_from_to(container, last, end);
-            stack.pop();
-            continue;
+      while let Some(frame) = stack.last() {
+        match *frame {
+          ParseFrame::Object {
+            id,
+            start,
+            scratch_start,
+            after_value,
+            after_value_end,
+          } => {
+            let token = if after_value {
+              self.scan_object_comma_or_next(id, after_value_end)?
+            } else {
+              self.scan_token_emitting_trivia(id, true)?
+            };
+            match token {
+              Some(Token::CloseBrace) => {
+                let close = self.arena.alloc(NodeData::Token('}'));
+                self.children_scratch.push(close);
+                self.finish_scratch_container(id, scratch_start);
+                stack.pop();
+                if let Some(parent) = stack.last_mut() {
+                  parent.set_after_value_end(self.scanner.token_end());
+                }
+              }
+              None => {
+                return Err(self.scanner.create_error_for_range(
+                  crate::common::Range::new(start, self.scanner.token_end()),
+                  ParseErrorKind::UnterminatedObject,
+                ));
+              }
+              Some(token) => {
+                let name_data = match token {
+                  Token::String(_) => {
+                    NodeData::StringLit(self.source_text(self.scanner.token_start(), self.scanner.token_end()))
+                  }
+                  token => match token.as_loose_property_name() {
+                    Some(_) if self.allow_loose_object_property_names => {
+                      NodeData::WordLit(self.source_text(self.scanner.token_start(), self.scanner.token_end()))
+                    }
+                    Some(_) => {
+                      return Err(
+                        self
+                          .scanner
+                          .create_error_for_current_token(ParseErrorKind::ExpectedStringObjectProperty),
+                      );
+                    }
+                    None => {
+                      return Err(
+                        self
+                          .scanner
+                          .create_error_for_current_token(ParseErrorKind::UnexpectedTokenInObject),
+                      );
+                    }
+                  },
+                };
+
+                let prop_id = self
+                  .arena
+                  .alloc_container(ContainerKind::ObjectProp, Vec::with_capacity(4));
+                self.children_scratch.push(prop_id);
+                let name_id = self.arena.alloc(name_data);
+                self.arena.append_child(prop_id, name_id);
+
+                match self.scan_token_emitting_trivia(prop_id, false)? {
+                  Some(Token::Colon) => {
+                    let colon = self.arena.alloc(NodeData::Token(':'));
+                    self.arena.append_child(prop_id, colon);
+                  }
+                  _ => {
+                    return Err(
+                      self
+                        .scanner
+                        .create_error_for_current_token(ParseErrorKind::ExpectedColonAfterObjectKey),
+                    );
+                  }
+                }
+
+                let Some(value_token) = self.scan_token_emitting_trivia(prop_id, false)? else {
+                  return Err(
+                    self
+                      .scanner
+                      .create_error_for_current_token(ParseErrorKind::ExpectedObjectValue),
+                  );
+                };
+                if let Some(ParseFrame::Object { after_value, .. }) = stack.last_mut() {
+                  *after_value = true;
+                }
+                let prev_depth = stack.len();
+                self.parse_value_token(prop_id, false, value_token, &mut stack)?;
+                if stack.len() == prev_depth
+                  && let Some(parent) = stack.last_mut()
+                {
+                  parent.set_after_value_end(self.scanner.token_end());
+                }
+              }
+            }
+          }
+          ParseFrame::Array {
+            id,
+            start,
+            scratch_start,
+            after_value,
+            after_value_end,
+          } => {
+            let token = if after_value {
+              self.scan_array_comma_or_next(id, after_value_end)?
+            } else {
+              self.scan_token_emitting_trivia(id, true)?
+            };
+            match token {
+              Some(Token::CloseBracket) => {
+                let close = self.arena.alloc(NodeData::Token(']'));
+                self.children_scratch.push(close);
+                self.finish_scratch_container(id, scratch_start);
+                stack.pop();
+                if let Some(parent) = stack.last_mut() {
+                  parent.set_after_value_end(self.scanner.token_end());
+                }
+              }
+              None => {
+                return Err(self.scanner.create_error_for_range(
+                  crate::common::Range::new(start, self.scanner.token_end()),
+                  ParseErrorKind::UnterminatedArray,
+                ));
+              }
+              Some(value_token) => {
+                if let Some(ParseFrame::Array { after_value, .. }) = stack.last_mut() {
+                  *after_value = true;
+                }
+                let prev_depth = stack.len();
+                self.parse_value_token(id, true, value_token, &mut stack)?;
+                if stack.len() == prev_depth
+                  && let Some(parent) = stack.last_mut()
+                {
+                  parent.set_after_value_end(self.scanner.token_end());
+                }
+              }
+            }
           }
         }
-        BuildFrame::Array {
-          container,
-          elements,
-          last_range_end,
-          end,
-        } => {
-          let container = *container;
-          if let Some(element) = elements.next() {
-            let element_range = element.range();
-            let last = *last_range_end;
-            *last_range_end = element_range.end;
-            self.scan_from_to(container, last, element_range.start);
-            self.append_value(container, element)
-          } else {
-            let last = *last_range_end;
-            let end = *end;
-            self.scan_from_to(container, last, end);
-            stack.pop();
-            continue;
-          }
-        }
-      };
+      }
 
-      if let Some(next_frame) = next_frame {
-        stack.push(next_frame);
+      if self.scan_token_emitting_trivia(ROOT_NODE_ID, false)?.is_some() {
+        return Err(
+          self
+            .scanner
+            .create_error_for_current_token(ParseErrorKind::MultipleRootJsonValues),
+        );
       }
     }
+
+    debug_assert!(self.children_scratch.is_empty());
+    self.arena.source = self.text.into();
+    Ok(CstRootNode(Rc::new(RefCell::new(self.arena))))
   }
 
-  fn append_value(&mut self, container: NodeId, ast_value: ast::Value<'a>) -> Option<BuildFrame<'a>> {
-    match ast_value {
-      ast::Value::StringLit(string_lit) => {
-        self.build_string_lit(container, string_lit);
-        None
+  fn parse_value_token(
+    &mut self,
+    parent_id: NodeId,
+    parent_uses_scratch: bool,
+    token: Token<'a>,
+    stack: &mut Vec<ParseFrame>,
+  ) -> Result<(), ParseError> {
+    match token {
+      Token::OpenBrace => {
+        if stack.len() >= 512 {
+          return Err(
+            self
+              .scanner
+              .create_error_for_current_token(ParseErrorKind::NestingDepthExceeded),
+          );
+        }
+        let start = self.scanner.token_start();
+        let obj_id = self.arena.alloc_container(ContainerKind::Object, Vec::new());
+        self.append_target_child(parent_id, parent_uses_scratch, obj_id);
+        let scratch_start = self.children_scratch.len();
+        let open = self.arena.alloc(NodeData::Token('{'));
+        self.children_scratch.push(open);
+        stack.push(ParseFrame::Object {
+          id: obj_id,
+          start,
+          scratch_start,
+          after_value: false,
+          after_value_end: 0,
+        });
+        Ok(())
       }
-      ast::Value::NumberLit(number_lit) => {
-        let id = self.arena.alloc(NodeData::NumberLit(number_lit.value.to_string()));
-        self.arena.append_child(container, id);
-        None
+      Token::OpenBracket => {
+        if stack.len() >= 512 {
+          return Err(
+            self
+              .scanner
+              .create_error_for_current_token(ParseErrorKind::NestingDepthExceeded),
+          );
+        }
+        let start = self.scanner.token_start();
+        let arr_id = self.arena.alloc_container(ContainerKind::Array, Vec::new());
+        self.append_target_child(parent_id, parent_uses_scratch, arr_id);
+        let scratch_start = self.children_scratch.len();
+        let open = self.arena.alloc(NodeData::Token('['));
+        self.children_scratch.push(open);
+        stack.push(ParseFrame::Array {
+          id: arr_id,
+          start,
+          scratch_start,
+          after_value: false,
+          after_value_end: 0,
+        });
+        Ok(())
       }
-      ast::Value::BooleanLit(boolean_lit) => {
-        let id = self.arena.alloc(NodeData::BooleanLit(boolean_lit.value));
-        self.arena.append_child(container, id);
-        None
+      Token::String(_) => {
+        let text = self.source_text(self.scanner.token_start(), self.scanner.token_end());
+        let id = self.arena.alloc(NodeData::StringLit(text));
+        self.append_target_child(parent_id, parent_uses_scratch, id);
+        Ok(())
       }
-      ast::Value::Object(object) => {
-        let object_id = self.arena.alloc(NodeData::Object(Vec::new()));
-        self.arena.append_child(container, object_id);
-        Some(BuildFrame::Object {
-          container: object_id,
-          properties: object.properties.into_iter(),
-          last_range_end: object.range.start,
-          end: object.range.end,
-        })
+      Token::Number(_) => {
+        let text = self.source_text(self.scanner.token_start(), self.scanner.token_end());
+        let id = self.arena.alloc(NodeData::NumberLit(text));
+        self.append_target_child(parent_id, parent_uses_scratch, id);
+        Ok(())
       }
-      ast::Value::Array(array) => {
-        let array_id = self.arena.alloc(NodeData::Array(Vec::new()));
-        self.arena.append_child(container, array_id);
-        Some(BuildFrame::Array {
-          container: array_id,
-          elements: array.elements.into_iter(),
-          last_range_end: array.range.start,
-          end: array.range.end,
-        })
+      Token::Boolean(value) => {
+        let id = self.arena.alloc(NodeData::BooleanLit(value));
+        self.append_target_child(parent_id, parent_uses_scratch, id);
+        Ok(())
       }
-      ast::Value::NullKeyword(_) => {
+      Token::Null => {
         let id = self.arena.alloc(NodeData::NullKeyword);
-        self.arena.append_child(container, id);
-        None
+        self.append_target_child(parent_id, parent_uses_scratch, id);
+        Ok(())
+      }
+      Token::CloseBracket => Err(
+        self
+          .scanner
+          .create_error_for_current_token(ParseErrorKind::UnexpectedCloseBracket),
+      ),
+      Token::CloseBrace => Err(
+        self
+          .scanner
+          .create_error_for_current_token(ParseErrorKind::UnexpectedCloseBrace),
+      ),
+      Token::Comma => Err(
+        self
+          .scanner
+          .create_error_for_current_token(ParseErrorKind::UnexpectedComma),
+      ),
+      Token::Colon => Err(
+        self
+          .scanner
+          .create_error_for_current_token(ParseErrorKind::UnexpectedColon),
+      ),
+      Token::Word(_) => Err(
+        self
+          .scanner
+          .create_error_for_current_token(ParseErrorKind::UnexpectedWord),
+      ),
+      Token::CommentLine(_) | Token::CommentBlock(_) => unreachable!(),
+    }
+  }
+
+  fn scan_object_comma_or_next(
+    &mut self,
+    container: NodeId,
+    after_value_end: usize,
+  ) -> Result<Option<Token<'a>>, ParseError> {
+    match self.scan_token_emitting_trivia(container, true)? {
+      Some(Token::Comma) => {
+        let comma_range = crate::common::Range::new(self.scanner.token_start(), self.scanner.token_end());
+        let comma = self.arena.alloc(NodeData::Token(','));
+        self.children_scratch.push(comma);
+        let next = self.scan_token_emitting_trivia(container, true)?;
+        if matches!(next, Some(Token::CloseBrace)) && !self.allow_trailing_commas {
+          return Err(
+            self
+              .scanner
+              .create_error_for_range(comma_range, ParseErrorKind::TrailingCommasNotAllowed),
+          );
+        }
+        Ok(next)
+      }
+      Some(Token::String(_) | Token::Word(_) | Token::Number(_) | Token::Boolean(_) | Token::Null)
+        if !self.allow_missing_commas =>
+      {
+        Err(self.scanner.create_error_for_range(
+          crate::common::Range::new(after_value_end, after_value_end),
+          ParseErrorKind::ExpectedComma,
+        ))
+      }
+      token => Ok(token),
+    }
+  }
+
+  fn scan_array_comma_or_next(
+    &mut self,
+    container: NodeId,
+    after_value_end: usize,
+  ) -> Result<Option<Token<'a>>, ParseError> {
+    match self.scan_token_emitting_trivia(container, true)? {
+      Some(Token::Comma) => {
+        let comma_range = crate::common::Range::new(self.scanner.token_start(), self.scanner.token_end());
+        let comma = self.arena.alloc(NodeData::Token(','));
+        self.children_scratch.push(comma);
+        let next = self.scan_token_emitting_trivia(container, true)?;
+        if matches!(next, Some(Token::CloseBracket)) && !self.allow_trailing_commas {
+          return Err(
+            self
+              .scanner
+              .create_error_for_range(comma_range, ParseErrorKind::TrailingCommasNotAllowed),
+          );
+        }
+        Ok(next)
+      }
+      Some(ref token) if !self.allow_missing_commas && token.is_value_start() => {
+        Err(self.scanner.create_error_for_range(
+          crate::common::Range::new(after_value_end, after_value_end),
+          ParseErrorKind::ExpectedComma,
+        ))
+      }
+      token => Ok(token),
+    }
+  }
+
+  fn scan_token_emitting_trivia(
+    &mut self,
+    container: NodeId,
+    to_scratch: bool,
+  ) -> Result<Option<Token<'a>>, ParseError> {
+    loop {
+      let token = self.scanner.scan_next()?;
+      let token_start = self.scanner.token_start();
+      if token_start > self.last_pos {
+        self.emit_whitespace(container, to_scratch, self.last_pos, token_start);
+      }
+      match token {
+        Some(Token::CommentLine(_) | Token::CommentBlock(_)) => {
+          if !self.allow_comments {
+            return Err(
+              self
+                .scanner
+                .create_error_for_current_token(ParseErrorKind::CommentsNotAllowed),
+            );
+          }
+          let token_end = self.scanner.token_end();
+          let text = self.source_text(token_start, token_end);
+          let id = self.arena.alloc(NodeData::Comment(text));
+          self.append_target_child(container, to_scratch, id);
+          self.last_pos = token_end;
+        }
+        Some(token) => {
+          self.last_pos = self.scanner.token_end();
+          return Ok(Some(token));
+        }
+        None => {
+          self.last_pos = self.text.len();
+          return Ok(None);
+        }
       }
     }
   }
 
-  fn append_object_prop(&mut self, parent: NodeId, prop: ast::ObjectProp<'a>) -> Option<BuildFrame<'a>> {
-    let container = self.arena.alloc(NodeData::ObjectProp(Vec::new()));
-    self.arena.append_child(parent, container);
-
-    let name_range = prop.name.range();
-    let value_range = prop.value.range();
-    match prop.name {
-      ast::ObjectPropName::String(string_lit) => {
-        self.build_string_lit(container, string_lit);
-      }
-      ast::ObjectPropName::Word(word_lit) => {
-        let id = self.arena.alloc(NodeData::WordLit(word_lit.value.to_string()));
-        self.arena.append_child(container, id);
-      }
-    }
-
-    self.scan_from_to(container, name_range.end, value_range.start);
-    self.append_value(container, prop.value)
-  }
-
-  fn build_token(&mut self, container: NodeId, value: char) {
-    let id = self.arena.alloc(NodeData::Token(value));
-    self.arena.append_child(container, id);
-  }
-
-  fn build_whitespace(&mut self, container: NodeId, value: &str) {
-    if value.is_empty() {
-      return;
-    }
-
-    let mut last_found_index = 0;
-    let mut chars = value.char_indices().peekable();
-    let push_whitespace = |arena: &mut CstArena, from: usize, to: usize| {
-      let text = &value[from..to];
-      if !text.is_empty() {
-        let id = arena.alloc(NodeData::Whitespace(text.to_string()));
-        arena.append_child(container, id);
-      }
-    };
-    while let Some((i, c)) = chars.next() {
-      if c == '\r' && chars.peek().map(|(_, c)| *c) == Some('\n') {
-        push_whitespace(&mut self.arena, last_found_index, i);
-        let id = self
-          .arena
-          .alloc(NodeData::Newline(CstNewlineKind::CarriageReturnLineFeed));
-        self.arena.append_child(container, id);
-        last_found_index = i + 2;
-        chars.next(); // move past the \n
-      } else if c == '\r' {
-        push_whitespace(&mut self.arena, last_found_index, i);
-        let id = self.arena.alloc(NodeData::Newline(CstNewlineKind::CarriageReturn));
-        self.arena.append_child(container, id);
-        last_found_index = i + 1;
-      } else if c == '\n' {
-        push_whitespace(&mut self.arena, last_found_index, i);
+  fn emit_whitespace(&mut self, container: NodeId, to_scratch: bool, from: usize, to: usize) {
+    let bytes = self.text.as_bytes();
+    let mut last = from;
+    let mut i = from;
+    while i < to {
+      let b = bytes[i];
+      if b == b'\r' {
+        if i > last {
+          let text = self.source_text(last, i);
+          let id = self.arena.alloc(NodeData::Whitespace(text));
+          self.append_target_child(container, to_scratch, id);
+        }
+        if i + 1 < to && bytes[i + 1] == b'\n' {
+          let id = self
+            .arena
+            .alloc(NodeData::Newline(CstNewlineKind::CarriageReturnLineFeed));
+          self.append_target_child(container, to_scratch, id);
+          i += 2;
+        } else {
+          let id = self.arena.alloc(NodeData::Newline(CstNewlineKind::CarriageReturn));
+          self.append_target_child(container, to_scratch, id);
+          i += 1;
+        }
+        last = i;
+      } else if b == b'\n' {
+        if i > last {
+          let text = self.source_text(last, i);
+          let id = self.arena.alloc(NodeData::Whitespace(text));
+          self.append_target_child(container, to_scratch, id);
+        }
         let id = self.arena.alloc(NodeData::Newline(CstNewlineKind::LineFeed));
-        self.arena.append_child(container, id);
-        last_found_index = i + 1;
+        self.append_target_child(container, to_scratch, id);
+        i += 1;
+        last = i;
+      } else {
+        i += 1;
       }
     }
-
-    push_whitespace(&mut self.arena, last_found_index, value.len());
+    if last < to {
+      let text = self.source_text(last, to);
+      let id = self.arena.alloc(NodeData::Whitespace(text));
+      self.append_target_child(container, to_scratch, id);
+    }
   }
 
-  fn build_string_lit(&mut self, container: NodeId, lit: ast::StringLit<'_>) {
-    let id = self.arena.alloc(NodeData::StringLit(
-      self.text[lit.range.start..lit.range.end].to_string(),
-    ));
-    self.arena.append_child(container, id);
+  #[inline]
+  fn append_target_child(&mut self, container: NodeId, to_scratch: bool, child_id: NodeId) {
+    if to_scratch {
+      self.children_scratch.push(child_id);
+    } else {
+      self.arena.append_child(container, child_id);
+    }
+  }
+
+  fn finish_scratch_container(&mut self, container_id: NodeId, scratch_start: usize) {
+    let count = self.children_scratch.len() - scratch_start;
+    let mut children = Vec::with_capacity(count);
+    children.extend(self.children_scratch.drain(scratch_start..));
+    let list_idx = self.arena.children_list_idx(container_id);
+    self.arena.children_lists[list_idx] = children;
+    self.arena.reindex_children_from(container_id, 0);
+  }
+
+  #[inline]
+  fn source_text(&mut self, start: usize, end: usize) -> TextRef {
+    let len = end - start;
+    if let (Ok(start), Ok(len)) = (u32::try_from(start), u32::try_from(len))
+      && len != OWNED_TEXT_TAG
+    {
+      TextRef { start, len }
+    } else {
+      self.arena.alloc_text(self.text[start..end].to_string())
+    }
   }
 }
 
-enum BuildFrame<'a> {
+enum ParseFrame {
   Object {
-    container: NodeId,
-    properties: std::vec::IntoIter<ast::ObjectProp<'a>>,
-    last_range_end: usize,
-    end: usize,
+    id: NodeId,
+    start: usize,
+    scratch_start: usize,
+    after_value: bool,
+    after_value_end: usize,
   },
   Array {
-    container: NodeId,
-    elements: std::vec::IntoIter<ast::Value<'a>>,
-    last_range_end: usize,
-    end: usize,
+    id: NodeId,
+    start: usize,
+    scratch_start: usize,
+    after_value: bool,
+    after_value_end: usize,
   },
+}
+
+impl ParseFrame {
+  #[inline]
+  fn set_after_value_end(&mut self, end: usize) {
+    match self {
+      ParseFrame::Object { after_value_end, .. } | ParseFrame::Array { after_value_end, .. } => {
+        *after_value_end = end;
+      }
+    }
+  }
 }
 
 /// A sort of an object's properties, waiting to be told how to order them.
@@ -3200,11 +3406,7 @@ fn is_line_comment(node: &CstNode) -> bool {
 }
 
 fn comment_has_newline(comment: &CstComment) -> bool {
-  let arena = comment.0.arena.borrow();
-  match &arena.nodes[comment.0.id.0].data {
-    NodeData::Comment(v) => v.contains(['\n', '\r']),
-    _ => unreachable!(),
-  }
+  comment.0.arena.borrow().node_text(comment.0.id).contains(['\n', '\r'])
 }
 
 fn is_multiline_comment(node: &CstNode) -> bool {
@@ -4041,9 +4243,18 @@ impl Iterator for PreviousSiblingIterator {
 }
 
 const ROOT_NODE_ID: NodeId = NodeId(0);
+const NO_PARENT: u32 = u32::MAX;
+const OWNED_TEXT_TAG: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NodeId(usize);
+struct NodeId(u32);
+
+impl NodeId {
+  #[inline]
+  fn idx(self) -> usize {
+    self.0 as usize
+  }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParentInfo {
@@ -4068,92 +4279,220 @@ impl NodeHandle {
   }
 }
 
+/// Compact 8-byte reference to either a slice of `CstArena::source` (`len != OWNED_TEXT_TAG`)
+/// or an index into `CstArena::owned_texts` (`len == OWNED_TEXT_TAG`, index in `start`).
+#[derive(Clone, Copy)]
+struct TextRef {
+  start: u32,
+  len: u32,
+}
+
+#[derive(Clone, Copy)]
+enum ContainerKind {
+  Object,
+  ObjectProp,
+  Array,
+}
+
+#[derive(Clone, Copy)]
 struct NodeEntry {
-  parent: Option<ParentInfo>,
+  parent: u32,
+  child_index: u32,
   data: NodeData,
 }
 
+impl NodeEntry {
+  #[inline]
+  fn parent_info(&self) -> Option<ParentInfo> {
+    if self.parent == NO_PARENT {
+      None
+    } else {
+      Some(ParentInfo {
+        parent: NodeId(self.parent),
+        child_index: self.child_index as usize,
+      })
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
 enum NodeData {
-  Root(Vec<NodeId>),
-  Object(Vec<NodeId>),
-  ObjectProp(Vec<NodeId>),
-  Array(Vec<NodeId>),
+  Root(u32),
+  Object(u32),
+  ObjectProp(u32),
+  Array(u32),
   BooleanLit(bool),
   NullKeyword,
-  NumberLit(String),
-  StringLit(String),
-  WordLit(String),
+  NumberLit(TextRef),
+  StringLit(TextRef),
+  WordLit(TextRef),
   Token(char),
-  Whitespace(String),
+  Whitespace(TextRef),
   Newline(CstNewlineKind),
-  Comment(String),
+  Comment(TextRef),
 }
 
 // append-only arena so detached handles remain valid until all handles to the CST drop
 struct CstArena {
+  source: Box<str>,
   nodes: Vec<NodeEntry>,
+  children_lists: Vec<Vec<NodeId>>,
+  owned_texts: Vec<String>,
 }
 
 impl CstArena {
-  fn with_capacity(capacity: usize) -> Self {
-    let mut nodes = Vec::with_capacity(capacity.max(1));
+  fn with_capacity_for_text(text_len: usize) -> Self {
+    let node_cap = (text_len / 4).clamp(16, 262_144);
+    let container_cap = (text_len / 24).clamp(4, 65_536);
+    let mut nodes = Vec::with_capacity(node_cap);
+    let mut children_lists = Vec::with_capacity(container_cap);
+    children_lists.push(Vec::new());
     nodes.push(NodeEntry {
-      parent: None,
-      data: NodeData::Root(Vec::new()),
+      parent: NO_PARENT,
+      child_index: 0,
+      data: NodeData::Root(0),
     });
-    Self { nodes }
+    Self {
+      source: Box::from(""),
+      nodes,
+      children_lists,
+      owned_texts: Vec::new(),
+    }
   }
 
+  #[inline]
+  fn parent_info(&self, id: NodeId) -> Option<ParentInfo> {
+    self.nodes[id.idx()].parent_info()
+  }
+
+  #[inline]
   fn alloc(&mut self, data: NodeData) -> NodeId {
-    let id = NodeId(self.nodes.len());
-    self.nodes.push(NodeEntry { parent: None, data });
-    id
+    let raw_id = u32::try_from(self.nodes.len()).expect("CST arena node limit exceeded");
+    assert!(raw_id < NO_PARENT, "CST arena node limit exceeded");
+    self.nodes.push(NodeEntry {
+      parent: NO_PARENT,
+      child_index: 0,
+      data,
+    });
+    NodeId(raw_id)
   }
 
+  #[inline]
+  fn alloc_container(&mut self, kind: ContainerKind, children: Vec<NodeId>) -> NodeId {
+    let list_idx = u32::try_from(self.children_lists.len()).expect("CST arena container limit exceeded");
+    self.children_lists.push(children);
+    let data = match kind {
+      ContainerKind::Object => NodeData::Object(list_idx),
+      ContainerKind::ObjectProp => NodeData::ObjectProp(list_idx),
+      ContainerKind::Array => NodeData::Array(list_idx),
+    };
+    self.alloc(data)
+  }
+
+  #[inline]
+  fn alloc_text(&mut self, value: String) -> TextRef {
+    let idx = u32::try_from(self.owned_texts.len()).expect("CST arena text limit exceeded");
+    self.owned_texts.push(value);
+    TextRef {
+      start: idx,
+      len: OWNED_TEXT_TAG,
+    }
+  }
+
+  #[inline]
+  fn text(&self, text_ref: TextRef) -> &str {
+    if text_ref.len == OWNED_TEXT_TAG {
+      &self.owned_texts[text_ref.start as usize]
+    } else {
+      let start = text_ref.start as usize;
+      &self.source[start..start + text_ref.len as usize]
+    }
+  }
+
+  #[inline]
+  fn node_text(&self, id: NodeId) -> &str {
+    let text_ref = match self.nodes[id.idx()].data {
+      NodeData::StringLit(t)
+      | NodeData::WordLit(t)
+      | NodeData::NumberLit(t)
+      | NodeData::Whitespace(t)
+      | NodeData::Comment(t) => t,
+      _ => unreachable!("expected text leaf node"),
+    };
+    self.text(text_ref)
+  }
+
+  fn set_node_text(&mut self, id: NodeId, value: String) {
+    let text_ref = match self.nodes[id.idx()].data {
+      NodeData::StringLit(t)
+      | NodeData::WordLit(t)
+      | NodeData::NumberLit(t)
+      | NodeData::Whitespace(t)
+      | NodeData::Comment(t) => t,
+      _ => unreachable!("expected text leaf node"),
+    };
+    if text_ref.len == OWNED_TEXT_TAG {
+      self.owned_texts[text_ref.start as usize] = value;
+    } else {
+      let new_ref = self.alloc_text(value);
+      match &mut self.nodes[id.idx()].data {
+        NodeData::StringLit(t)
+        | NodeData::WordLit(t)
+        | NodeData::NumberLit(t)
+        | NodeData::Whitespace(t)
+        | NodeData::Comment(t) => *t = new_ref,
+        _ => unreachable!(),
+      }
+    }
+  }
+
+  #[inline]
+  fn children_list_idx(&self, id: NodeId) -> usize {
+    match self.nodes[id.idx()].data {
+      NodeData::Root(idx) | NodeData::Object(idx) | NodeData::ObjectProp(idx) | NodeData::Array(idx) => idx as usize,
+      _ => unreachable!("expected container node"),
+    }
+  }
+
+  #[inline]
   fn children(&self, id: NodeId) -> &[NodeId] {
-    match &self.nodes[id.0].data {
-      NodeData::Root(children)
-      | NodeData::Object(children)
-      | NodeData::ObjectProp(children)
-      | NodeData::Array(children) => children,
-      _ => unreachable!("expected container node"),
-    }
+    let list_idx = self.children_list_idx(id);
+    &self.children_lists[list_idx]
   }
 
+  #[inline]
   fn children_mut(&mut self, id: NodeId) -> &mut Vec<NodeId> {
-    match &mut self.nodes[id.0].data {
-      NodeData::Root(children)
-      | NodeData::Object(children)
-      | NodeData::ObjectProp(children)
-      | NodeData::Array(children) => children,
-      _ => unreachable!("expected container node"),
-    }
+    let list_idx = self.children_list_idx(id);
+    &mut self.children_lists[list_idx]
   }
 
+  #[inline]
   fn is_trivia(&self, id: NodeId) -> bool {
     matches!(
-      self.nodes[id.0].data,
+      self.nodes[id.idx()].data,
       NodeData::Whitespace(_) | NodeData::Newline(_) | NodeData::Comment(_)
     )
   }
 
+  #[inline]
   fn is_token(&self, id: NodeId) -> bool {
-    matches!(self.nodes[id.0].data, NodeData::Token(_))
+    matches!(self.nodes[id.idx()].data, NodeData::Token(_))
   }
 
+  #[inline]
   fn is_element(&self, id: NodeId) -> bool {
     !self.is_trivia(id) && !self.is_token(id)
   }
 
   fn is_connected_to_root(&self, mut id: NodeId) -> bool {
-    while let Some(info) = self.nodes[id.0].parent {
+    while let Some(info) = self.parent_info(id) {
       id = info.parent;
     }
     id == ROOT_NODE_ID
   }
 
   fn node(&self, arena: &ArenaRef, id: NodeId) -> CstNode {
-    match &self.nodes[id.0].data {
+    match self.nodes[id.idx()].data {
       NodeData::Root(_) => CstNode::Container(CstContainerNode::Root(CstRootNode(Rc::clone(arena)))),
       NodeData::Object(_) => CstNode::Container(CstContainerNode::Object(CstObject(NodeHandle::new(arena, id)))),
       NodeData::ObjectProp(_) => {
@@ -4173,7 +4512,7 @@ impl CstArena {
   }
 
   fn container_node(&self, arena: &ArenaRef, id: NodeId) -> CstContainerNode {
-    match &self.nodes[id.0].data {
+    match self.nodes[id.idx()].data {
       NodeData::Root(_) => CstContainerNode::Root(CstRootNode(Rc::clone(arena))),
       NodeData::Object(_) => CstContainerNode::Object(CstObject(NodeHandle::new(arena, id))),
       NodeData::ObjectProp(_) => CstContainerNode::ObjectProp(CstObjectProp(NodeHandle::new(arena, id))),
@@ -4192,7 +4531,7 @@ impl CstArena {
 
   fn prop_name_index_and_id(&self, prop_id: NodeId) -> Option<(usize, NodeId)> {
     for (index, &child_id) in self.children(prop_id).iter().enumerate() {
-      match &self.nodes[child_id.0].data {
+      match self.nodes[child_id.idx()].data {
         NodeData::StringLit(_) | NodeData::WordLit(_) => return Some((index, child_id)),
         NodeData::Token(':') => return None,
         _ => {
@@ -4209,9 +4548,11 @@ impl CstArena {
 
   fn prop_decoded_name(&self, prop_id: NodeId) -> Option<String> {
     let name_id = self.prop_name_id(prop_id)?;
-    match &self.nodes[name_id.0].data {
-      NodeData::StringLit(raw) => crate::string::parse_string(raw).ok().map(|s| s.into_owned()),
-      NodeData::WordLit(word) => Some(word.clone()),
+    match self.nodes[name_id.idx()].data {
+      NodeData::StringLit(text_ref) => crate::string::parse_string(self.text(text_ref))
+        .ok()
+        .map(|s| s.into_owned()),
+      NodeData::WordLit(text_ref) => Some(self.text(text_ref).to_string()),
       _ => None,
     }
   }
@@ -4220,9 +4561,26 @@ impl CstArena {
     let Some(name_id) = self.prop_name_id(prop_id) else {
       return false;
     };
-    match &self.nodes[name_id.0].data {
-      NodeData::StringLit(raw) => crate::string::parse_string(raw).ok().as_deref() == Some(name),
-      NodeData::WordLit(word) => word == name,
+    match self.nodes[name_id.idx()].data {
+      NodeData::StringLit(text_ref) => {
+        let raw = self.text(text_ref);
+        let bytes = raw.as_bytes();
+        // every escape sequence strictly shrinks byte length, so a valid literal has
+        // `raw.len() == name.len() + 2` when unescaped and `raw.len() > name.len() + 2` when escaped
+        let expected_unescaped_len = name.len() + 2;
+        if bytes.len() < expected_unescaped_len {
+          return false;
+        }
+        if bytes.len() == expected_unescaped_len {
+          if &bytes[1..bytes.len() - 1] != name.as_bytes() {
+            return false;
+          }
+        } else if !bytes.contains(&b'\\') {
+          return false;
+        }
+        crate::string::parse_string(raw).ok().as_deref() == Some(name)
+      }
+      NodeData::WordLit(text_ref) => self.text(text_ref) == name,
       _ => false,
     }
   }
@@ -4233,14 +4591,14 @@ impl CstArena {
 
     // first, skip over the colon token
     for child_id in children.by_ref() {
-      if matches!(self.nodes[child_id.0].data, NodeData::Token(':')) {
+      if matches!(self.nodes[child_id.idx()].data, NodeData::Token(':')) {
         break;
       }
     }
 
     // now find the value
     for child_id in children {
-      match &self.nodes[child_id.0].data {
+      match self.nodes[child_id.idx()].data {
         NodeData::BooleanLit(_)
         | NodeData::NullKeyword
         | NodeData::NumberLit(_)
@@ -4258,27 +4616,24 @@ impl CstArena {
   }
 
   fn reindex_children_from(&mut self, parent_id: NodeId, start: usize) {
-    let len = self.children(parent_id).len();
-    for i in start..len {
-      let child_id = self.children(parent_id)[i];
-      self.nodes[child_id.0].parent = Some(ParentInfo {
-        parent: parent_id,
-        child_index: i,
-      });
+    let list_idx = self.children_list_idx(parent_id);
+    let children = &self.children_lists[list_idx];
+    for (i, &child_id) in children.iter().enumerate().skip(start) {
+      let entry = &mut self.nodes[child_id.idx()];
+      entry.parent = parent_id.0;
+      entry.child_index = u32::try_from(i).expect("CST child count limit exceeded");
     }
   }
 
+  #[inline]
   fn append_child(&mut self, parent_id: NodeId, child_id: NodeId) {
-    let child_index = {
-      let children = self.children_mut(parent_id);
-      let index = children.len();
-      children.push(child_id);
-      index
-    };
-    self.nodes[child_id.0].parent = Some(ParentInfo {
-      parent: parent_id,
-      child_index,
-    });
+    let list_idx = self.children_list_idx(parent_id);
+    let children = &mut self.children_lists[list_idx];
+    let child_index = u32::try_from(children.len()).expect("CST child count limit exceeded");
+    children.push(child_id);
+    let entry = &mut self.nodes[child_id.idx()];
+    entry.parent = parent_id.0;
+    entry.child_index = child_index;
   }
 
   fn insert_child(&mut self, parent_id: NodeId, index: Option<&mut usize>, child_id: NodeId) {
@@ -4315,7 +4670,7 @@ impl CstArena {
     let old = std::mem::replace(self.children_mut(parent_id), new_children);
     // a child that isn't in the new list has left the tree, so it loses its parent
     for old_id in old {
-      self.nodes[old_id.0].parent = None;
+      self.nodes[old_id.idx()].parent = NO_PARENT;
     }
     self.reindex_children_from(parent_id, 0);
   }
@@ -4323,7 +4678,7 @@ impl CstArena {
   fn clear_children(&mut self, parent_id: NodeId) {
     let children = std::mem::take(self.children_mut(parent_id));
     for child_id in children {
-      self.nodes[child_id.0].parent = None;
+      self.nodes[child_id.idx()].parent = NO_PARENT;
     }
   }
 
@@ -4337,7 +4692,7 @@ impl CstArena {
       }
     };
     if let Some(child_id) = removed {
-      self.nodes[child_id.0].parent = None;
+      self.nodes[child_id.idx()].parent = NO_PARENT;
       self.reindex_children_from(parent_id, index);
     }
   }
@@ -4346,7 +4701,8 @@ impl CstArena {
     let nl = self.alloc(NodeData::Newline(newline_kind));
     self.append_child(parent_id, nl);
     if !indent.is_empty() {
-      let ws = self.alloc(NodeData::Whitespace(indent.to_string()));
+      let text = self.alloc_text(indent.to_string());
+      let ws = self.alloc(NodeData::Whitespace(text));
       self.append_child(parent_id, ws);
     }
   }
@@ -4390,7 +4746,8 @@ impl CstArena {
               let comma = self.alloc(NodeData::Token(','));
               self.append_child(array_id, comma);
               if !is_multiline {
-                let space = self.alloc(NodeData::Whitespace(" ".to_string()));
+                let text = self.alloc_text(" ".to_string());
+                let space = self.alloc(NodeData::Whitespace(text));
                 self.append_child(array_id, space);
               }
             }
@@ -4458,17 +4815,19 @@ impl CstArena {
         None
       }
       CstInputValue::Number(value) => {
-        let id = self.alloc(NodeData::NumberLit(value));
+        let text = self.alloc_text(value);
+        let id = self.alloc(NodeData::NumberLit(text));
         self.insert_child(parent_id, insert_index, id);
         None
       }
       CstInputValue::String(value) => {
-        let id = self.alloc(NodeData::StringLit(escape_string_lit(&value)));
+        let text = self.alloc_text(escape_string_lit(&value));
+        let id = self.alloc(NodeData::StringLit(text));
         self.insert_child(parent_id, insert_index, id);
         None
       }
       CstInputValue::Array(elements) => {
-        let array_id = self.alloc(NodeData::Array(Vec::new()));
+        let array_id = self.alloc_container(ContainerKind::Array, Vec::new());
         self.insert_child(parent_id, insert_index, array_id);
         let open = self.alloc(NodeData::Token('['));
         self.append_child(array_id, open);
@@ -4490,7 +4849,7 @@ impl CstArena {
         }
       }
       CstInputValue::Object(properties) => {
-        let object_id = self.alloc(NodeData::Object(Vec::new()));
+        let object_id = self.alloc_container(ContainerKind::Object, Vec::new());
         self.insert_child(parent_id, insert_index, object_id);
         let open = self.alloc(NodeData::Token('{'));
         self.append_child(object_id, open);
@@ -4519,17 +4878,23 @@ impl CstArena {
     style_info: &StyleInfo,
     indents: &Indents,
   ) -> Option<InsertFrame> {
-    let name = self.alloc(NodeData::StringLit(escape_string_lit(prop_name)));
+    let name_text = self.alloc_text(escape_string_lit(prop_name));
+    let name = self.alloc(NodeData::StringLit(name_text));
     let colon = self.alloc(NodeData::Token(':'));
-    let space = self.alloc(NodeData::Whitespace(" ".to_string()));
-    let prop_id = self.alloc(NodeData::ObjectProp(vec![name, colon, space]));
+    let space_text = self.alloc_text(" ".to_string());
+    let space = self.alloc(NodeData::Whitespace(space_text));
+    let mut children = Vec::with_capacity(4);
+    children.push(name);
+    children.push(colon);
+    children.push(space);
+    let prop_id = self.alloc_container(ContainerKind::ObjectProp, children);
     self.reindex_children_from(prop_id, 0);
     self.insert_child(parent_id, insert_index, prop_id);
     self.push_input_value(prop_id, None, value, style_info, indents)
   }
 
   fn fmt_node<W: Write>(&self, id: NodeId, f: &mut W) -> std::fmt::Result {
-    match &self.nodes[id.0].data {
+    match self.nodes[id.idx()].data {
       NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
         let mut stack = vec![(id, 0usize)];
         while let Some((container_id, index)) = stack.last_mut() {
@@ -4538,12 +4903,12 @@ impl CstArena {
           while *index < children.len() {
             let child_id = children[*index];
             *index += 1;
-            match &self.nodes[child_id.0].data {
+            match self.nodes[child_id.idx()].data {
               NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
                 next = Some(child_id);
                 break;
               }
-              leaf => write_leaf(leaf, f)?,
+              leaf => self.write_leaf(leaf, f)?,
             }
           }
           if let Some(child_id) = next {
@@ -4554,12 +4919,30 @@ impl CstArena {
         }
         Ok(())
       }
-      leaf => write_leaf(leaf, f),
+      leaf => self.write_leaf(leaf, f),
+    }
+  }
+
+  #[inline]
+  fn write_leaf<W: Write>(&self, data: NodeData, f: &mut W) -> std::fmt::Result {
+    match data {
+      NodeData::BooleanLit(v) => f.write_str(if v { "true" } else { "false" }),
+      NodeData::NullKeyword => f.write_str("null"),
+      NodeData::NumberLit(v)
+      | NodeData::StringLit(v)
+      | NodeData::WordLit(v)
+      | NodeData::Whitespace(v)
+      | NodeData::Comment(v) => f.write_str(self.text(v)),
+      NodeData::Token(c) => f.write_char(c),
+      NodeData::Newline(k) => f.write_str(k.as_str()),
+      NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
+        unreachable!("expected leaf node")
+      }
     }
   }
 
   fn fmt_debug(&self, id: NodeId, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match &self.nodes[id.0].data {
+    match self.nodes[id.idx()].data {
       NodeData::Root(_) => f
         .debug_struct("CstRootNode")
         .field("text", &DebugArenaText(self, id))
@@ -4576,15 +4959,15 @@ impl CstArena {
         .debug_struct("CstArray")
         .field("text", &DebugArenaText(self, id))
         .finish(),
-      NodeData::BooleanLit(v) => f.debug_tuple("CstBooleanLit").field(v).finish(),
+      NodeData::BooleanLit(v) => f.debug_tuple("CstBooleanLit").field(&v).finish(),
       NodeData::NullKeyword => f.write_str("CstNullKeyword"),
-      NodeData::NumberLit(v) => f.debug_tuple("CstNumberLit").field(v).finish(),
-      NodeData::StringLit(v) => f.debug_tuple("CstStringLit").field(v).finish(),
-      NodeData::WordLit(v) => f.debug_tuple("CstWordLit").field(v).finish(),
-      NodeData::Token(c) => f.debug_tuple("CstToken").field(c).finish(),
-      NodeData::Whitespace(v) => f.debug_tuple("CstWhitespace").field(v).finish(),
-      NodeData::Newline(k) => f.debug_tuple("CstNewline").field(k).finish(),
-      NodeData::Comment(v) => f.debug_tuple("CstComment").field(v).finish(),
+      NodeData::NumberLit(v) => f.debug_tuple("CstNumberLit").field(&self.text(v)).finish(),
+      NodeData::StringLit(v) => f.debug_tuple("CstStringLit").field(&self.text(v)).finish(),
+      NodeData::WordLit(v) => f.debug_tuple("CstWordLit").field(&self.text(v)).finish(),
+      NodeData::Token(c) => f.debug_tuple("CstToken").field(&c).finish(),
+      NodeData::Whitespace(v) => f.debug_tuple("CstWhitespace").field(&self.text(v)).finish(),
+      NodeData::Newline(k) => f.debug_tuple("CstNewline").field(&k).finish(),
+      NodeData::Comment(v) => f.debug_tuple("CstComment").field(&self.text(v)).finish(),
     }
   }
 
@@ -4604,12 +4987,12 @@ impl CstArena {
 
     fn resolve_node<'a>(arena: &'a CstArena, mut id: NodeId) -> Option<Result<serde_json::Value, SerdeFrame<'a>>> {
       loop {
-        match &arena.nodes[id.0].data {
-          NodeData::BooleanLit(v) => return Some(Ok(serde_json::Value::Bool(*v))),
+        match arena.nodes[id.idx()].data {
+          NodeData::BooleanLit(v) => return Some(Ok(serde_json::Value::Bool(v))),
           NodeData::NullKeyword => return Some(Ok(serde_json::Value::Null)),
-          NodeData::NumberLit(raw) => return Some(Ok(crate::common::number_str_to_serde_value(raw))),
+          NodeData::NumberLit(raw) => return Some(Ok(crate::common::number_str_to_serde_value(arena.text(raw)))),
           NodeData::StringLit(raw) => {
-            return crate::string::parse_string(raw)
+            return crate::string::parse_string(arena.text(raw))
               .ok()
               .map(|s| Ok(serde_json::Value::String(s.into_owned())));
           }
@@ -4620,14 +5003,16 @@ impl CstArena {
           | NodeData::Comment(_) => return None,
           NodeData::Root(_) => id = arena.root_value_id()?,
           NodeData::ObjectProp(_) => id = arena.prop_value_id(id)?,
-          NodeData::Object(children) => {
+          NodeData::Object(list_idx) => {
+            let children = &arena.children_lists[list_idx as usize];
             return Some(Err(SerdeFrame::Object {
               map: serde_json::map::Map::new(),
               children: children.iter(),
               pending_key: None,
             }));
           }
-          NodeData::Array(children) => {
+          NodeData::Array(list_idx) => {
+            let children = &arena.children_lists[list_idx as usize];
             let capacity = children.iter().filter(|&&cid| arena.is_element(cid)).count();
             return Some(Err(SerdeFrame::Array {
               elements: Vec::with_capacity(capacity),
@@ -4684,7 +5069,7 @@ impl CstArena {
         } => {
           let mut next_frame = None;
           for &child_id in children.by_ref() {
-            if !matches!(self.nodes[child_id.0].data, NodeData::ObjectProp(_)) {
+            if !matches!(self.nodes[child_id.idx()].data, NodeData::ObjectProp(_)) {
               continue;
             }
             let Some(name) = self.prop_decoded_name(child_id) else {
@@ -4766,23 +5151,6 @@ enum InsertFrame {
     outer_indent: String,
     child_indents: Indents,
   },
-}
-
-fn write_leaf<W: Write>(data: &NodeData, f: &mut W) -> std::fmt::Result {
-  match data {
-    NodeData::BooleanLit(v) => f.write_str(if *v { "true" } else { "false" }),
-    NodeData::NullKeyword => f.write_str("null"),
-    NodeData::NumberLit(v)
-    | NodeData::StringLit(v)
-    | NodeData::WordLit(v)
-    | NodeData::Whitespace(v)
-    | NodeData::Comment(v) => f.write_str(v),
-    NodeData::Token(c) => f.write_char(*c),
-    NodeData::Newline(k) => f.write_str(k.as_str()),
-    NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
-      unreachable!("expected leaf node")
-    }
-  }
 }
 
 fn fmt_handle_debug(
@@ -9584,5 +9952,225 @@ value3: true
     assert!(format!("{root:?}").contains("CstRootNode"));
     assert!(format!("{target_prop:?}").contains("CstObjectProp"));
     assert!(format!("{target_val:?}").contains("CstStringLit"));
+  }
+
+  #[test]
+  fn cst_parser_error_parity_with_ast() {
+    use crate::ParseOptions;
+
+    let strict = ParseOptions {
+      allow_comments: false,
+      allow_trailing_commas: false,
+      allow_loose_object_property_names: false,
+      allow_missing_commas: false,
+      allow_single_quoted_strings: false,
+      allow_hexadecimal_numbers: false,
+      allow_unary_plus_numbers: false,
+      allow_bare_decimal_point_numbers: false,
+      allow_non_finite_numbers: false,
+      allow_extended_string_escapes: false,
+    };
+    let loose_names = ParseOptions {
+      allow_loose_object_property_names: true,
+      ..strict.clone()
+    };
+
+    let cases: &[(&str, &ParseOptions)] = &[
+      ("{ \"a\": 1", &strict),
+      ("[1, 2", &strict),
+      ("{ foo: 1 }", &strict),
+      ("{ 1: 2 }", &strict),
+      ("{ \"a\" 1 }", &strict),
+      ("{ \"a\": }", &strict),
+      ("{ \"a\":", &strict),
+      ("{ \"a\": 1, }", &strict),
+      ("[1, ]", &strict),
+      ("{ \"a\": 1 \"b\": 2 }", &strict),
+      ("{ \"a\": 1 b: 2 }", &loose_names),
+      ("[1 2]", &strict),
+      ("// comment\n{}", &strict),
+      ("/* comment */ {}", &strict),
+      ("{} {}", &strict),
+      ("]", &strict),
+      ("}", &strict),
+      (",", &strict),
+      (":", &strict),
+      ("foo", &strict),
+      ("{ \"a\": ] }", &strict),
+      ("{ \"a\": } }", &strict),
+      ("{ \"a\": , }", &strict),
+      ("{ \"a\": : }", &strict),
+      ("{ \"a\": foo }", &strict),
+      ("['single']", &strict),
+      ("[0x10]", &strict),
+      ("[+1]", &strict),
+      ("[.5]", &strict),
+      ("[NaN]", &strict),
+      ("[\"\\x41\"]", &strict),
+    ];
+
+    for (input, opts) in cases {
+      let ast_err = crate::parse_to_ast(input, &Default::default(), opts)
+        .err()
+        .unwrap_or_else(|| panic!("expected AST error for input: {input:?}"));
+      let cst_err = CstRootNode::parse(input, opts).unwrap_err();
+      assert_eq!(cst_err.kind(), ast_err.kind(), "kind mismatch for input: {input:?}");
+      assert_eq!(cst_err.range(), ast_err.range(), "range mismatch for input: {input:?}");
+    }
+
+    // nesting depth limit matches AST for both objects and arrays
+    let deep_arr = format!("{}{}", "[".repeat(513), "]".repeat(513));
+    let ast_err = crate::parse_to_ast(&deep_arr, &Default::default(), &strict)
+      .err()
+      .unwrap();
+    let cst_err = CstRootNode::parse(&deep_arr, &strict).unwrap_err();
+    assert_eq!(cst_err.kind(), ast_err.kind());
+    assert_eq!(cst_err.range(), ast_err.range());
+
+    let deep_obj = format!("{}{}", "{\"a\":".repeat(513), "}".repeat(513));
+    let ast_err = crate::parse_to_ast(&deep_obj, &Default::default(), &strict)
+      .err()
+      .unwrap();
+    let cst_err = CstRootNode::parse(&deep_obj, &strict).unwrap_err();
+    assert_eq!(cst_err.kind(), ast_err.kind());
+    assert_eq!(cst_err.range(), ast_err.range());
+  }
+
+  #[test]
+  fn prop_has_name_fast_path_edge_cases() {
+    use super::ObjectPropName;
+    use crate::ParseOptions;
+
+    let opts = ParseOptions {
+      allow_loose_object_property_names: true,
+      allow_single_quoted_strings: true,
+      allow_extended_string_escapes: true,
+      ..ParseOptions::default()
+    };
+    let text = "{\n\
+      \"\": 1,\n\
+      '': 2,\n\
+      \"\\u0061\": 3,\n\
+      \"\\x62\": 4,\n\
+      \"c\\\nd\": 5,\n\
+      \"\\é\": 6,\n\
+      \"héllo\": 7,\n\
+      \"日本語\": 8,\n\
+      \"😀\": 9,\n\
+      \"a\\\"b\\\\c\\n\": 10,\n\
+      wordKey: 11,\n\
+      \"same\": 12\n\
+    }";
+    let root = CstRootNode::parse(text, &opts).unwrap();
+    let obj = root.object_value().unwrap();
+
+    assert_eq!(obj.get("").unwrap().value().unwrap().to_string(), "1");
+    assert_eq!(obj.get("a").unwrap().value().unwrap().to_string(), "3");
+    assert_eq!(obj.get("b").unwrap().value().unwrap().to_string(), "4");
+    assert_eq!(obj.get("cd").unwrap().value().unwrap().to_string(), "5");
+    assert_eq!(obj.get("é").unwrap().value().unwrap().to_string(), "6");
+    assert_eq!(obj.get("héllo").unwrap().value().unwrap().to_string(), "7");
+    assert_eq!(obj.get("日本語").unwrap().value().unwrap().to_string(), "8");
+    assert_eq!(obj.get("😀").unwrap().value().unwrap().to_string(), "9");
+    assert_eq!(obj.get("a\"b\\c\n").unwrap().value().unwrap().to_string(), "10");
+    assert_eq!(obj.get("wordKey").unwrap().value().unwrap().to_string(), "11");
+    assert!(obj.get("missing").is_none());
+    assert!(obj.get("samf").is_none());
+    assert!(obj.get("longer_key_than_anything").is_none());
+
+    // malformed raw string values with the same byte length must not match falsely
+    let same_prop = obj.get("same").unwrap();
+    let name_lit = match same_prop.name().unwrap() {
+      ObjectPropName::String(s) => s,
+      ObjectPropName::Word(_) => unreachable!(),
+    };
+    name_lit.set_raw_value("xsamex".to_string());
+    assert!(obj.get("same").is_none());
+    name_lit.set_raw_value("\"a\\x\"".to_string());
+    assert!(obj.get("a\\x").is_none());
+    name_lit.set_raw_value("\"\\u007a\"".to_string());
+    assert!(obj.get("z").is_some());
+    assert!(obj.get("\\u007a").is_none());
+  }
+
+  #[test]
+  fn source_backed_set_node_text_updates_in_place_without_affecting_siblings() {
+    use super::CstLeafNode;
+    use super::CstNode;
+    use super::ObjectPropName;
+    use crate::ParseOptions;
+
+    let opts = ParseOptions {
+      allow_loose_object_property_names: true,
+      ..ParseOptions::default()
+    };
+    let root = CstRootNode::parse(
+      "{\n  // c1\n  // c2\n  \"a\": \"val\",\n  \"b\": \"val\",\n  w1: 123,\n  w2: 123\n}",
+      &opts,
+    )
+    .unwrap();
+    let obj = root.object_value().unwrap();
+
+    // mutate string literal: source -> owned, then owned -> owned in place
+    let a_str = obj.get("a").unwrap().value().unwrap().as_string_lit().unwrap();
+    let b_str = obj.get("b").unwrap().value().unwrap().as_string_lit().unwrap();
+    a_str.set_raw_value("\"first\"".to_string());
+    assert_eq!(a_str.raw_value(), "\"first\"");
+    assert_eq!(b_str.raw_value(), "\"val\"");
+    a_str.set_raw_value("\"second\"".to_string());
+    assert_eq!(a_str.raw_value(), "\"second\"");
+    assert_eq!(b_str.raw_value(), "\"val\"");
+
+    // mutate word literal and number literal: source -> owned -> owned
+    let w1_prop = obj.get("w1").unwrap();
+    let w2_prop = obj.get("w2").unwrap();
+    let ObjectPropName::Word(w1_word) = w1_prop.name().unwrap() else {
+      unreachable!()
+    };
+    w1_word.set_raw_value("renamed1".to_string());
+    w1_word.set_raw_value("renamed2".to_string());
+    assert_eq!(w1_word.to_string(), "renamed2");
+    assert_eq!(w2_prop.decoded_name(), Some("w2".to_string()));
+
+    let n1 = w1_prop.value().unwrap().as_number_lit().unwrap();
+    let n2 = w2_prop.value().unwrap().as_number_lit().unwrap();
+    n1.set_raw_value("456".to_string());
+    n1.set_raw_value("789".to_string());
+    assert_eq!(n1.to_string(), "789");
+    assert_eq!(n2.to_string(), "123");
+
+    // mutate comment and whitespace: source -> owned -> owned
+    let comments: Vec<_> = obj
+      .children()
+      .into_iter()
+      .filter_map(|c| match c {
+        CstNode::Leaf(CstLeafNode::Comment(comment)) => Some(comment),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(comments.len(), 2);
+    comments[0].set_raw_value("// updated1".to_string());
+    comments[0].set_raw_value("// updated2".to_string());
+    assert_eq!(comments[0].raw_value(), "// updated2");
+    assert_eq!(comments[1].raw_value(), "// c2");
+
+    let spaces: Vec<_> = obj
+      .children()
+      .into_iter()
+      .filter_map(|c| match c {
+        CstNode::Leaf(CstLeafNode::Whitespace(ws)) => Some(ws),
+        _ => None,
+      })
+      .collect();
+    assert!(spaces.len() >= 2);
+    spaces[0].set_value("    ".to_string());
+    spaces[0].set_value("\t".to_string());
+    assert_eq!(spaces[0].value(), "\t");
+    assert_eq!(spaces[1].value(), "  ");
+
+    assert_eq!(
+      root.to_string(),
+      "{\n\t// updated2\n  // c2\n  \"a\": \"second\",\n  \"b\": \"val\",\n  renamed2: 789,\n  w2: 123\n}"
+    );
   }
 }
