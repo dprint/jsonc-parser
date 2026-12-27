@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798401443782,
+  "lastUpdate": 1798402727799,
   "repoUrl": "https://github.com/dprint/jsonc-parser",
   "entries": {
     "Benchmark": [
@@ -9031,6 +9031,126 @@ window.BENCHMARK_DATA = {
             "name": "tsconfig_json_value",
             "value": 3551.65,
             "range": "± 58.14",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dsherret@users.noreply.github.com",
+            "name": "David Sherret",
+            "username": "dsherret"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3d6e20b98dff52574c1ee3d313edab2c3afb84d3",
+          "message": "perf(ast)!: replace Rc-backed CommentMap alias with flat sorted CommentMap struct (#173)",
+          "timestamp": "2026-12-27T15:17:03-05:00",
+          "tree_id": "02f26328570d81f93b7f8b67084f6065dc0d4fdf",
+          "url": "https://github.com/dprint/jsonc-parser/commit/3d6e20b98dff52574c1ee3d313edab2c3afb84d3"
+        },
+        "date": 1798402727033,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "citm_catalog_json_large_ast",
+            "value": 9045198.7,
+            "range": "± 44826.64",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_serde",
+            "value": 22168364.3,
+            "range": "± 2124288.39",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_serde_value",
+            "value": 23951751.2,
+            "range": "± 2668856.8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_value",
+            "value": 11135852,
+            "range": "± 185874.12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "comment_heavy_jsonc_ast_with_comments",
+            "value": 201276.73,
+            "range": "± 3200.21",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "comment_heavy_jsonc_ast_with_comments_and_lookups",
+            "value": 317356,
+            "range": "± 4245.32",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "comment_heavy_jsonc_comment_map_lookups",
+            "value": 120653.16,
+            "range": "± 5323.30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "key_heavy_json_serde_struct",
+            "value": 4364553.3,
+            "range": "± 37011.68",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "key_heavy_json_value",
+            "value": 6850090.7,
+            "range": "± 92640.34",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_ast",
+            "value": 9642.01,
+            "range": "± 112.63",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_serde_value",
+            "value": 33038.63,
+            "range": "± 481.57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_value",
+            "value": 14502.82,
+            "range": "± 140.15",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_ast",
+            "value": 3503.43,
+            "range": "± 22.4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_ast_with_comments",
+            "value": 4140.26,
+            "range": "± 53.01",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_serde_value",
+            "value": 3688.62,
+            "range": "± 28.34",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_value",
+            "value": 3649.4,
+            "range": "± 35.5",
             "unit": "ns/iter"
           }
         ]
