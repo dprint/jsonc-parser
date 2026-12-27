@@ -7,6 +7,14 @@ use super::common::Range;
 use super::errors::*;
 use super::tokens::Token;
 
+#[cfg(feature = "serde")]
+pub(crate) enum ParsedNumber<'a> {
+  PosInt(u64),
+  NegInt(i64),
+  /// Float, hex, unary `+`, `-0`, non-finite, or integer outside the fast digit range.
+  Slow(&'a str),
+}
+
 /// Converts text into a stream of tokens.
 pub struct Scanner<'a> {
   byte_index: usize,
@@ -121,33 +129,22 @@ impl<'a> Scanner<'a> {
   /// Skips whitespace and comments, leaving `token_start == byte_index` at the next non-trivia byte.
   #[inline]
   pub(crate) fn skip_trivia(&mut self, allow_comments: bool) -> Result<Option<u8>, ParseError> {
-    loop {
-      self.skip_whitespace();
+    if let Some(&b) = self.bytes.get(self.byte_index)
+      && b > b' '
+      && b < 0x80
+      && b != b'/'
+    {
       self.token_start = self.byte_index;
-      let Some(&b) = self.bytes.get(self.byte_index) else {
-        return Ok(None);
-      };
-      if b == b'/' {
-        match self.bytes.get(self.byte_index + 1) {
-          Some(b'/') => {
-            self.skip_comment_line();
-            if !allow_comments {
-              return Err(self.create_error_for_current_token(ParseErrorKind::CommentsNotAllowed));
-            }
-            continue;
-          }
-          Some(b'*') => {
-            self.skip_comment_block()?;
-            if !allow_comments {
-              return Err(self.create_error_for_current_token(ParseErrorKind::CommentsNotAllowed));
-            }
-            continue;
-          }
-          _ => return Ok(Some(b)),
-        }
-      }
       return Ok(Some(b));
     }
+    self.skip_trivia_slow(allow_comments)
+  }
+
+  /// Peeks the current byte without advancing or skipping trivia.
+  #[cfg(feature = "serde")]
+  #[inline]
+  pub(crate) fn peek_byte(&self) -> Option<u8> {
+    self.bytes.get(self.byte_index).copied()
   }
 
   /// Consumes a single ASCII punctuation byte at the current `byte_index`.
@@ -175,6 +172,83 @@ impl<'a> Scanner<'a> {
   pub(crate) fn scan_number_str(&mut self) -> Result<&'a str, ParseError> {
     self.token_start = self.byte_index;
     self.parse_number_str()
+  }
+
+  /// Scans a number literal, parsing small decimal integers in a single pass.
+  #[cfg(feature = "serde")]
+  #[inline]
+  pub(crate) fn scan_parsed_number(&mut self) -> Result<ParsedNumber<'a>, ParseError> {
+    let start = self.byte_index;
+    self.token_start = start;
+    let bytes = self.bytes;
+    let first = bytes[start];
+
+    if first == b'0' {
+      if !matches!(bytes.get(start + 1), Some(b'.' | b'e' | b'E' | b'x' | b'X')) {
+        self.byte_index = start + 1;
+        return Ok(ParsedNumber::PosInt(0));
+      }
+      return self.parse_number_str().map(ParsedNumber::Slow);
+    }
+
+    if matches!(first, b'1'..=b'9') {
+      let mut value = (first - b'0') as u64;
+      let mut i = start + 1;
+      while i < bytes.len() {
+        let d = bytes[i].wrapping_sub(b'0');
+        if d > 9 {
+          break;
+        }
+        value = value.wrapping_mul(10).wrapping_add(d as u64);
+        i += 1;
+      }
+      if i - start <= 19 && !matches!(bytes.get(i), Some(b'.' | b'e' | b'E')) {
+        self.byte_index = i;
+        return Ok(ParsedNumber::PosInt(value));
+      }
+      self.byte_index = i;
+      return self
+        .parse_number_fraction_and_exponent(start, false, false)
+        .map(ParsedNumber::Slow);
+    }
+
+    if first == b'-'
+      && let Some(&d0 @ b'1'..=b'9') = bytes.get(start + 1)
+    {
+      let mut value = (d0 - b'0') as u64;
+      let mut i = start + 2;
+      while i < bytes.len() {
+        let d = bytes[i].wrapping_sub(b'0');
+        if d > 9 {
+          break;
+        }
+        value = value.wrapping_mul(10).wrapping_add(d as u64);
+        i += 1;
+      }
+      if i - (start + 1) <= 18 && !matches!(bytes.get(i), Some(b'.' | b'e' | b'E')) {
+        self.byte_index = i;
+        return Ok(ParsedNumber::NegInt(-(value as i64)));
+      }
+      self.byte_index = i;
+      return self
+        .parse_number_fraction_and_exponent(start, false, false)
+        .map(ParsedNumber::Slow);
+    }
+
+    self.parse_number_str().map(ParsedNumber::Slow)
+  }
+
+  #[cfg(feature = "serde")]
+  #[inline]
+  pub(crate) fn peek_keyword(&self, text: &str) -> bool {
+    let end = self.byte_index + text.len();
+    if !self.matches_word_at(self.byte_index, text) {
+      return false;
+    }
+    if self.bytes.get(end) == Some(&b'-') && !self.starts_negative_number_at(end) {
+      return false;
+    }
+    true
   }
 
   #[inline]
@@ -579,6 +653,36 @@ impl<'a> Scanner<'a> {
 
     self.byte_index = i;
     Err(self.create_error_for_current_token(ParseErrorKind::UnterminatedCommentBlock))
+  }
+
+  fn skip_trivia_slow(&mut self, allow_comments: bool) -> Result<Option<u8>, ParseError> {
+    loop {
+      self.skip_whitespace();
+      self.token_start = self.byte_index;
+      let Some(&b) = self.bytes.get(self.byte_index) else {
+        return Ok(None);
+      };
+      if b == b'/' {
+        match self.bytes.get(self.byte_index + 1) {
+          Some(b'/') => {
+            self.skip_comment_line();
+            if !allow_comments {
+              return Err(self.create_error_for_current_token(ParseErrorKind::CommentsNotAllowed));
+            }
+            continue;
+          }
+          Some(b'*') => {
+            self.skip_comment_block()?;
+            if !allow_comments {
+              return Err(self.create_error_for_current_token(ParseErrorKind::CommentsNotAllowed));
+            }
+            continue;
+          }
+          _ => return Ok(Some(b)),
+        }
+      }
+      return Ok(Some(b));
+    }
   }
 
   fn skip_whitespace(&mut self) {

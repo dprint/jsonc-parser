@@ -35,7 +35,6 @@ pub(crate) struct JsoncParser<'a> {
   allow_missing_commas: bool,
   allow_loose_object_property_names: bool,
   depth: usize,
-  pending_token: Option<Token<'a>>,
 }
 
 impl<'a> JsoncParser<'a> {
@@ -58,41 +57,22 @@ impl<'a> JsoncParser<'a> {
       allow_missing_commas: options.allow_missing_commas,
       allow_loose_object_property_names: options.allow_loose_object_property_names,
       depth: 0,
-      pending_token: None,
     }
   }
 
   /// Skips whitespace and comments, returning the next non-trivia byte.
   #[inline]
   pub fn skip_trivia(&mut self) -> Result<Option<u8>, ParseError> {
-    debug_assert!(self.pending_token.is_none());
     self.scanner.skip_trivia(self.allow_comments)
   }
 
-  /// Scans the next non-comment token. Returns a pending token if one
-  /// was put back via `put_back`.
+  /// Scans the next non-comment token.
   #[inline]
   pub fn scan(&mut self) -> Result<Option<Token<'a>>, ParseError> {
-    if let Some(token) = self.pending_token.take() {
-      return Ok(Some(token));
-    }
     match self.skip_trivia()? {
       Some(b) => self.scanner.scan_token_from_byte(b).map(Some),
       None => Ok(None),
     }
-  }
-
-  /// Puts a token back so the next `scan()` returns it.
-  #[cfg(feature = "serde")]
-  pub fn put_back(&mut self, token: Token<'a>) {
-    debug_assert!(self.pending_token.is_none(), "put_back called with pending token");
-    self.pending_token = Some(token);
-  }
-
-  /// Returns whether a token put back via `put_back` has not yet been consumed.
-  #[cfg(feature = "serde")]
-  pub fn has_pending_token(&self) -> bool {
-    self.pending_token.is_some()
   }
 
   /// Increments depth and checks the nesting limit.
@@ -135,7 +115,6 @@ impl<'a> JsoncParser<'a> {
   /// Scans the next object entry (key or close brace), handling commas
   /// between entries. Pass `first = true` for the first entry.
   pub fn scan_object_entry(&mut self, first: bool) -> Result<Option<ObjectKey<'a>>, ParseError> {
-    debug_assert!(self.pending_token.is_none());
     if first {
       return match self.skip_trivia()? {
         Some(b'"') => self
@@ -184,7 +163,6 @@ impl<'a> JsoncParser<'a> {
   /// Scans an object property colon separator.
   #[inline]
   pub fn scan_object_colon(&mut self) -> Result<(), ParseError> {
-    debug_assert!(self.pending_token.is_none());
     match self.skip_trivia()? {
       Some(b':') => {
         self.scanner.consume_byte();
@@ -198,7 +176,6 @@ impl<'a> JsoncParser<'a> {
   /// or `None` after consuming `]`.
   #[inline]
   pub fn scan_array_next_byte_after_element(&mut self) -> Result<Option<u8>, ParseError> {
-    debug_assert!(self.pending_token.is_none());
     let after_value_end = self.scanner.token_end();
     match self.skip_trivia()? {
       Some(b',') => {
@@ -228,37 +205,6 @@ impl<'a> JsoncParser<'a> {
         Ok(None)
       }
       other => self.scan_array_no_comma_slow(other, after_value_end),
-    }
-  }
-
-  /// After an array element, scans for the comma/close-bracket and
-  /// returns the next token.
-  #[cfg(feature = "serde")]
-  pub fn scan_array_comma(&mut self) -> Result<Option<Token<'a>>, ParseError> {
-    debug_assert!(self.pending_token.is_none(), "the previous value must be consumed");
-    let after_value_end = self.scanner.token_end();
-    match self.scan()? {
-      Some(Token::Comma) => {
-        let comma_range = Range::new(self.scanner.token_start(), self.scanner.token_end());
-        let next = self.scan()?;
-        if matches!(&next, Some(Token::CloseBracket)) && !self.allow_trailing_commas {
-          return Err(
-            self
-              .scanner
-              .create_error_for_range(comma_range, ParseErrorKind::TrailingCommasNotAllowed),
-          );
-        }
-        Ok(next)
-      }
-      Some(token) if !self.allow_missing_commas && token.is_value_start() => {
-        let range = Range::new(after_value_end, after_value_end);
-        Err(
-          self
-            .scanner
-            .create_error_for_range(range, ParseErrorKind::ExpectedComma),
-        )
-      }
-      token => Ok(token),
     }
   }
 
