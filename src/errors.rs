@@ -4,7 +4,7 @@ use crate::ParseStringErrorKind;
 
 use super::common::Range;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ParseErrorKind {
   BareDecimalPointNumbersNotAllowed,
   CommentsNotAllowed,
@@ -125,7 +125,7 @@ impl std::fmt::Display for ParseErrorKind {
   }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ParseErrorInner {
   range: Range,
   line_display: usize,
@@ -134,7 +134,7 @@ struct ParseErrorInner {
 }
 
 /// Error that could occur while parsing or tokenizing.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError(Box<ParseErrorInner>);
 
 impl std::error::Error for ParseError {}
@@ -169,7 +169,7 @@ impl ParseError {
     self.0.column_display
   }
 
-  /// Error message.
+  /// Error kind.
   pub fn kind(&self) -> &ParseErrorKind {
     &self.0.kind
   }
@@ -239,10 +239,14 @@ fn get_line_and_column_display(range: Range, file_text: &str) -> (usize, usize) 
 
 #[cfg(test)]
 mod tests {
+  use std::collections::HashSet;
+  use std::hash::Hash;
+
   use pretty_assertions::assert_eq;
 
   use crate::CollectOptions;
   use crate::ParseOptions;
+  use crate::ParseStringErrorKind;
   use crate::common::Range;
   use crate::parse_to_ast;
 
@@ -388,6 +392,58 @@ mod tests {
     assert_eq!("👍🏽".width(), 2);
     assert_eq!("#\u{FE0F}".width(), 2);
     assert_eq!("あ".width(), 2);
+  }
+
+  #[test]
+  fn parse_error_and_kind_derives() {
+    fn assert_clone_eq<T: Clone + PartialEq + Eq>() {}
+    fn assert_hash<T: Hash>() {}
+
+    assert_clone_eq::<ParseError>();
+    assert_clone_eq::<ParseErrorKind>();
+    assert_hash::<ParseErrorKind>();
+
+    let kind_a = ParseErrorKind::UnexpectedToken;
+    let kind_b = ParseErrorKind::String(ParseStringErrorKind::InvalidEscape);
+    let kind_c = ParseErrorKind::Custom("bad value".to_string());
+
+    assert_eq!(kind_a.clone(), ParseErrorKind::UnexpectedToken);
+    assert_eq!(
+      kind_b.clone(),
+      ParseErrorKind::String(ParseStringErrorKind::InvalidEscape)
+    );
+    assert_eq!(kind_c.clone(), ParseErrorKind::Custom("bad value".to_string()));
+    assert_ne!(kind_a, kind_b);
+    assert_ne!(kind_c, ParseErrorKind::Custom("other".to_string()));
+
+    let mut kinds = HashSet::new();
+    assert!(kinds.insert(kind_a.clone()));
+    assert!(!kinds.insert(kind_a));
+    assert!(kinds.insert(kind_b.clone()));
+    assert!(!kinds.insert(kind_b));
+    assert!(kinds.insert(kind_c.clone()));
+    assert!(!kinds.insert(kind_c));
+    assert_eq!(kinds.len(), 3);
+
+    let err = ParseError::new(Range::new(1, 2), ParseErrorKind::UnexpectedToken, " @");
+    let cloned = err.clone();
+    assert_eq!(err, cloned);
+    assert_eq!(
+      err,
+      ParseError::new(Range::new(1, 2), ParseErrorKind::UnexpectedToken, " @")
+    );
+    assert_ne!(
+      err,
+      ParseError::new(Range::new(1, 2), ParseErrorKind::UnexpectedComma, " @")
+    );
+    assert_ne!(
+      err,
+      ParseError::new(Range::new(0, 1), ParseErrorKind::UnexpectedToken, " @")
+    );
+    assert_ne!(
+      err,
+      ParseError::new(Range::new(1, 2), ParseErrorKind::UnexpectedToken, "\n@")
+    );
   }
 
   fn parse_err(text: &str) -> ParseError {

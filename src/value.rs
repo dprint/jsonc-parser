@@ -5,7 +5,7 @@ use crate::map::IntoIter as MapIntoIter;
 use crate::map::Map;
 
 /// A JSON value.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum JsonValue<'a> {
   String(Cow<'a, str>),
   Number(&'a str),
@@ -16,7 +16,7 @@ pub enum JsonValue<'a> {
 }
 
 /// A JSON object.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct JsonObject<'a>(Map<Cow<'a, str>, JsonValue<'a>>);
 
 impl<'a> IntoIterator for JsonObject<'a> {
@@ -157,7 +157,7 @@ impl<'a> JsonObject<'a> {
 }
 
 /// A JSON array.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct JsonArray<'a>(Vec<JsonValue<'a>>);
 
 impl<'a> IntoIterator for JsonArray<'a> {
@@ -341,6 +341,41 @@ mod test {
     assert_eq!(obj.take("f"), Some(JsonValue::Null));
     assert_keys(&obj, &[]);
     assert!(obj.is_empty());
+  }
+
+  #[test]
+  fn it_should_implement_eq() {
+    fn assert_eq_trait<T: Eq>() {}
+    assert_eq_trait::<JsonValue<'_>>();
+    assert_eq_trait::<JsonObject<'_>>();
+    assert_eq_trait::<JsonArray<'_>>();
+
+    let arr_a = JsonArray::new(vec![
+      JsonValue::String(Cow::Borrowed("hi")),
+      JsonValue::Number("42"),
+      JsonValue::Boolean(true),
+      JsonValue::Null,
+    ]);
+    let arr_b = JsonArray::new(vec![
+      JsonValue::String(Cow::Owned("hi".to_string())),
+      JsonValue::Number("42"),
+      JsonValue::Boolean(true),
+      JsonValue::Null,
+    ]);
+    assert_eq!(arr_a, arr_b);
+    assert_ne!(arr_a, JsonArray::new(vec![JsonValue::Null]));
+
+    let mut inner_a = Map::default();
+    inner_a.insert(Cow::Borrowed("arr"), JsonValue::Array(arr_a));
+    let obj_a = JsonObject::new(inner_a);
+
+    let mut inner_b = Map::default();
+    inner_b.insert(Cow::Owned("arr".to_string()), JsonValue::Array(arr_b));
+    let obj_b = JsonObject::new(inner_b);
+
+    assert_eq!(obj_a, obj_b);
+    assert_eq!(JsonValue::Object(obj_a), JsonValue::Object(obj_b));
+    assert_ne!(JsonValue::Null, JsonValue::Boolean(false));
   }
 
   fn assert_keys(obj: &JsonObject<'_>, expected: &[&str]) {

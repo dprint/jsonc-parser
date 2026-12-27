@@ -3,7 +3,7 @@ use super::common::Ranged;
 use std::borrow::Cow;
 
 /// A token found while scanning.
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub enum Token<'a> {
   OpenBrace,
   CloseBrace,
@@ -66,6 +66,7 @@ impl<'a> Token<'a> {
 }
 
 /// A token with positional information.
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub struct TokenAndRange<'a> {
   pub range: Range,
   pub token: Token<'a>,
@@ -74,5 +75,55 @@ pub struct TokenAndRange<'a> {
 impl<'a> Ranged for TokenAndRange<'a> {
   fn range(&self) -> Range {
     self.range
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::borrow::Cow;
+  use std::fmt::Debug;
+
+  use super::Range;
+  use super::Token;
+  use super::TokenAndRange;
+
+  #[test]
+  fn token_and_range_derives() {
+    fn assert_traits<T: Debug + Clone + PartialEq + Eq>() {}
+    assert_traits::<Token<'_>>();
+    assert_traits::<TokenAndRange<'_>>();
+
+    let item = TokenAndRange {
+      range: Range::new(0, 5),
+      token: Token::String(Cow::Borrowed("abc")),
+    };
+    let cloned = item.clone();
+    assert_eq!(item, cloned);
+    assert_eq!(
+      item,
+      TokenAndRange {
+        range: Range::new(0, 5),
+        token: Token::String(Cow::Owned("abc".to_string())),
+      }
+    );
+    assert_ne!(
+      item,
+      TokenAndRange {
+        range: Range::new(1, 5),
+        token: Token::String(Cow::Borrowed("abc")),
+      }
+    );
+    assert_ne!(
+      item,
+      TokenAndRange {
+        range: Range::new(0, 5),
+        token: Token::Null,
+      }
+    );
+
+    let debug = format!("{item:?}");
+    assert!(debug.contains("TokenAndRange"));
+    assert!(debug.contains("range"));
+    assert!(debug.contains("token"));
   }
 }
