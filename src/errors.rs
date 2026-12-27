@@ -140,6 +140,8 @@ pub struct ParseError(Box<ParseErrorInner>);
 impl std::error::Error for ParseError {}
 
 impl ParseError {
+  #[cold]
+  #[inline(never)]
   pub(crate) fn new(range: Range, kind: ParseErrorKind, file_text: &str) -> ParseError {
     let (line_display, column_display) = get_line_and_column_display(range, file_text);
     ParseError(Box::new(ParseErrorInner {
@@ -176,6 +178,8 @@ impl ParseError {
 
   /// Creates an error with a custom message and no position info.
   #[cfg(feature = "serde")]
+  #[cold]
+  #[inline(never)]
   pub(crate) fn custom_err(msg: String) -> ParseError {
     ParseError(Box::new(ParseErrorInner {
       range: Range { start: 0, end: 0 },
@@ -187,6 +191,8 @@ impl ParseError {
 
   /// Attaches position info to an error that doesn't have any yet.
   #[cfg(feature = "serde")]
+  #[cold]
+  #[inline(never)]
   pub(crate) fn with_position(mut self, range: Range, file_text: &str) -> ParseError {
     if self.0.range.start == 0 && self.0.range.end == 0 {
       let (line_display, column_display) = get_line_and_column_display(range, file_text);

@@ -69,7 +69,7 @@ impl<'a> JsoncParser<'a> {
       return Ok(Some(token));
     }
     loop {
-      match self.scanner.scan()? {
+      match self.scanner.scan_next()? {
         Some(Token::CommentLine(_) | Token::CommentBlock(_)) => {
           if !self.allow_comments {
             return Err(
@@ -99,6 +99,7 @@ impl<'a> JsoncParser<'a> {
   }
 
   /// Increments depth and checks the nesting limit.
+  #[inline]
   pub fn enter_container(&mut self) -> Result<(), ParseError> {
     self.depth += 1;
     if self.depth > 512 {
@@ -114,11 +115,14 @@ impl<'a> JsoncParser<'a> {
   }
 
   /// Decrements depth.
+  #[inline]
   pub fn exit_container(&mut self) {
     self.depth -= 1;
   }
 
   /// Returns an error appropriate for an unexpected token.
+  #[cold]
+  #[inline(never)]
   pub fn unexpected_token_error(&self, token: &Token) -> ParseError {
     let kind = match token {
       Token::CloseBracket => ParseErrorKind::UnexpectedCloseBracket,
