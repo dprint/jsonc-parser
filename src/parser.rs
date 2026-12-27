@@ -92,6 +92,12 @@ impl<'a> JsoncParser<'a> {
     self.pending_token = Some(token);
   }
 
+  /// Returns whether a token put back via `put_back` has not yet been consumed.
+  #[cfg(feature = "serde")]
+  pub fn has_pending_token(&self) -> bool {
+    self.pending_token.is_some()
+  }
+
   /// Increments depth and checks the nesting limit.
   pub fn enter_container(&mut self) -> Result<(), ParseError> {
     self.depth += 1;
