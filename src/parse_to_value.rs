@@ -19,17 +19,20 @@ use crate::parser::JsoncParser;
 /// let json_value = parse_to_value(r#"{ "test": 5 } // test"#, &Default::default()).expect("Should parse.");
 /// ```
 pub fn parse_to_value<'a>(text: &'a str, options: &ParseOptions) -> Result<Option<JsonValue<'a>>, ParseError> {
-  let mut parser = JsoncParser::new(text, options);
-
-  let token = parser.scan()?;
-  let value = match token {
-    Some(token) => parse_value(&mut parser, token)?,
-    None => return Ok(None),
+  let mut vp = ValueParser {
+    parser: JsoncParser::new(text, options),
+    entries_scratch: Vec::new(),
+    elements_scratch: Vec::new(),
   };
 
-  if parser.scan()?.is_some() {
+  let Some(b) = vp.parser.skip_trivia()? else {
+    return Ok(None);
+  };
+  let value = parse_value_from_byte(&mut vp, b)?;
+
+  if vp.parser.scan()?.is_some() {
     return Err(
-      parser
+      vp.parser
         .scanner
         .create_error_for_current_token(ParseErrorKind::MultipleRootJsonValues),
     );
@@ -38,40 +41,91 @@ pub fn parse_to_value<'a>(text: &'a str, options: &ParseOptions) -> Result<Optio
   Ok(Some(value))
 }
 
+struct ValueParser<'a> {
+  parser: JsoncParser<'a>,
+  entries_scratch: Vec<(Cow<'a, str>, JsonValue<'a>)>,
+  elements_scratch: Vec<JsonValue<'a>>,
+}
+
 // keep non-recursive work in helpers so debug stack frames stay small at depth 512
-fn parse_value<'a>(parser: &mut JsoncParser<'a>, token: Token<'a>) -> Result<JsonValue<'a>, ParseError> {
-  match token {
-    Token::OpenBrace => parse_object(parser),
-    Token::OpenBracket => parse_array(parser),
-    other => parse_non_container_value(parser, other),
+fn parse_value_from_byte<'a>(vp: &mut ValueParser<'a>, b: u8) -> Result<JsonValue<'a>, ParseError> {
+  match b {
+    b'"' => vp.parser.scanner.scan_double_quoted_string().map(JsonValue::String),
+    b'{' => {
+      vp.parser.scanner.consume_byte();
+      parse_object(vp)
+    }
+    b'[' => {
+      vp.parser.scanner.consume_byte();
+      parse_array(vp)
+    }
+    b'0'..=b'9' | b'-' | b'+' => vp.parser.scanner.scan_number_str().map(JsonValue::Number),
+    b't' if vp.parser.scanner.try_scan_keyword("true") => Ok(JsonValue::Boolean(true)),
+    b'f' if vp.parser.scanner.try_scan_keyword("false") => Ok(JsonValue::Boolean(false)),
+    b'n' if vp.parser.scanner.try_scan_keyword("null") => Ok(JsonValue::Null),
+    _ => parse_non_fast_value(vp, b),
   }
 }
 
-fn parse_object<'a>(parser: &mut JsoncParser<'a>) -> Result<JsonValue<'a>, ParseError> {
-  parser.enter_container()?;
-  let mut props = Map::default();
-  let mut first = true;
-
-  while let Some((key, value_token)) = scan_object_entry_and_value_token(parser, first)? {
-    first = false;
-    let value = parse_value(parser, value_token)?;
-    insert_object_prop(&mut props, key, value);
+#[cold]
+#[inline(never)]
+fn parse_non_fast_value<'a>(vp: &mut ValueParser<'a>, b: u8) -> Result<JsonValue<'a>, ParseError> {
+  match vp.parser.scanner.scan_token_from_byte(b)? {
+    Token::String(s) => Ok(JsonValue::String(s)),
+    Token::Number(n) => Ok(JsonValue::Number(n)),
+    Token::Boolean(b) => Ok(JsonValue::Boolean(b)),
+    Token::Null => Ok(JsonValue::Null),
+    other => Err(vp.parser.unexpected_token_error(&other)),
   }
-
-  Ok(finish_object(parser, props))
 }
 
-fn scan_object_entry_and_value_token<'a>(
+fn parse_object<'a>(vp: &mut ValueParser<'a>) -> Result<JsonValue<'a>, ParseError> {
+  let Some((mut key, mut value_byte)) = start_object_or_empty(vp)? else {
+    return Ok(JsonValue::Object(JsonObject::new(Map::new())));
+  };
+  let scratch_start = vp.entries_scratch.len();
+
+  loop {
+    let value = parse_value_from_byte(vp, value_byte)?;
+    push_object_prop(vp, key, value);
+    match scan_next_object_entry_and_value_byte(&mut vp.parser)? {
+      Some((next_key, next_value_byte)) => {
+        key = next_key;
+        value_byte = next_value_byte;
+      }
+      None => return Ok(finish_object(vp, scratch_start)),
+    }
+  }
+}
+
+fn start_object_or_empty<'a>(vp: &mut ValueParser<'a>) -> Result<Option<(Cow<'a, str>, u8)>, ParseError> {
+  vp.parser.enter_container()?;
+  let Some(key) = vp.parser.scan_object_entry(true)? else {
+    vp.parser.exit_container();
+    return Ok(None);
+  };
+  let key_string = key.into_cow();
+  vp.parser.scan_object_colon()?;
+  match vp.parser.skip_trivia()? {
+    Some(value_byte) => Ok(Some((key_string, value_byte))),
+    None => Err(
+      vp.parser
+        .scanner
+        .create_error_for_current_token(ParseErrorKind::ExpectedObjectValue),
+    ),
+  }
+}
+
+fn scan_next_object_entry_and_value_byte<'a>(
   parser: &mut JsoncParser<'a>,
-  first: bool,
-) -> Result<Option<(Cow<'a, str>, Token<'a>)>, ParseError> {
-  let Some(key) = parser.scan_object_entry(first)? else {
+) -> Result<Option<(Cow<'a, str>, u8)>, ParseError> {
+  let Some(key) = parser.scan_object_entry(false)? else {
     return Ok(None);
   };
   let key_string = key.into_cow();
   parser.scan_object_colon()?;
-  match parser.scan()? {
-    Some(value_token) => Ok(Some((key_string, value_token))),
+  match parser.skip_trivia()? {
+    Some(value_byte) => Ok(Some((key_string, value_byte))),
     None => Err(
       parser
         .scanner
@@ -80,58 +134,63 @@ fn scan_object_entry_and_value_token<'a>(
   }
 }
 
-fn insert_object_prop<'a>(props: &mut Map<Cow<'a, str>, JsonValue<'a>>, key: Cow<'a, str>, value: JsonValue<'a>) {
-  props.insert(key, value);
+fn push_object_prop<'a>(vp: &mut ValueParser<'a>, key: Cow<'a, str>, value: JsonValue<'a>) {
+  vp.entries_scratch.push((key, value));
 }
 
-fn finish_object<'a>(parser: &mut JsoncParser<'a>, props: Map<Cow<'a, str>, JsonValue<'a>>) -> JsonValue<'a> {
-  parser.exit_container();
+fn finish_object<'a>(vp: &mut ValueParser<'a>, scratch_start: usize) -> JsonValue<'a> {
+  vp.parser.exit_container();
+  let count = vp.entries_scratch.len() - scratch_start;
+  let mut props = Map::with_capacity(count);
+  for (key, value) in vp.entries_scratch.drain(scratch_start..) {
+    props.insert(key, value);
+  }
   JsonValue::Object(JsonObject::new(props))
 }
 
-fn parse_array<'a>(parser: &mut JsoncParser<'a>) -> Result<JsonValue<'a>, ParseError> {
-  parser.enter_container()?;
-  let mut elements = Vec::new();
-  let mut first = true;
+fn parse_array<'a>(vp: &mut ValueParser<'a>) -> Result<JsonValue<'a>, ParseError> {
+  let Some(mut value_byte) = start_array_or_empty(vp)? else {
+    return Ok(JsonValue::Array(JsonArray::new(Vec::new())));
+  };
+  let scratch_start = vp.elements_scratch.len();
 
-  while let Some(value_token) = scan_array_element_token(parser, first)? {
-    first = false;
-    elements.push(parse_value(parser, value_token)?);
+  loop {
+    let value = parse_value_from_byte(vp, value_byte)?;
+    push_array_element(vp, value);
+    match vp.parser.scan_array_next_byte_after_element()? {
+      Some(next) => value_byte = next,
+      None => return Ok(finish_array(vp, scratch_start)),
+    }
   }
-
-  Ok(finish_array(parser, elements))
 }
 
-fn scan_array_element_token<'a>(parser: &mut JsoncParser<'a>, first: bool) -> Result<Option<Token<'a>>, ParseError> {
-  let token = if first {
-    parser.scan()?
-  } else {
-    parser.scan_array_comma()?
-  };
-  match token {
-    Some(Token::CloseBracket) => Ok(None),
-    Some(value_token) => Ok(Some(value_token)),
+fn start_array_or_empty(vp: &mut ValueParser) -> Result<Option<u8>, ParseError> {
+  vp.parser.enter_container()?;
+  match vp.parser.skip_trivia()? {
+    Some(b']') => {
+      vp.parser.scanner.consume_byte();
+      vp.parser.exit_container();
+      Ok(None)
+    }
+    Some(b) => Ok(Some(b)),
     None => Err(
-      parser
+      vp.parser
         .scanner
         .create_error_for_current_token(ParseErrorKind::UnterminatedArray),
     ),
   }
 }
 
-fn finish_array<'a>(parser: &mut JsoncParser<'a>, elements: Vec<JsonValue<'a>>) -> JsonValue<'a> {
-  parser.exit_container();
-  JsonValue::Array(JsonArray::new(elements))
+fn push_array_element<'a>(vp: &mut ValueParser<'a>, value: JsonValue<'a>) {
+  vp.elements_scratch.push(value);
 }
 
-fn parse_non_container_value<'a>(parser: &JsoncParser<'a>, token: Token<'a>) -> Result<JsonValue<'a>, ParseError> {
-  match token {
-    Token::String(s) => Ok(JsonValue::String(s)),
-    Token::Number(n) => Ok(JsonValue::Number(n)),
-    Token::Boolean(b) => Ok(JsonValue::Boolean(b)),
-    Token::Null => Ok(JsonValue::Null),
-    other => Err(parser.unexpected_token_error(&other)),
-  }
+fn finish_array<'a>(vp: &mut ValueParser<'a>, scratch_start: usize) -> JsonValue<'a> {
+  vp.parser.exit_container();
+  let count = vp.elements_scratch.len() - scratch_start;
+  let mut elements = Vec::with_capacity(count);
+  elements.extend(vp.elements_scratch.drain(scratch_start..));
+  JsonValue::Array(JsonArray::new(elements))
 }
 
 #[cfg(test)]
@@ -1047,6 +1106,21 @@ mod tests {
           };
         }
         assert_eq!(*cursor, JsonValue::Number("1"));
+
+        // empty containers at depth 512 succeed, and at depth 513 error at the 513th delimiter
+        let empty_arr_512 = format!("{}{}", "[".repeat(512), "]".repeat(512));
+        assert!(parse_to_value(&empty_arr_512, &ParseOptions::default()).is_ok());
+        let empty_arr_513 = format!("{}{}", "[".repeat(513), "]".repeat(513));
+        let err = parse_to_value(&empty_arr_513, &ParseOptions::default()).unwrap_err();
+        assert_eq!(*err.kind(), ParseErrorKind::NestingDepthExceeded);
+        assert_eq!(err.range(), crate::common::Range::new(512, 513));
+
+        let empty_obj_512 = format!("{}{{}}{}", "{\"q\":".repeat(511), "}".repeat(511));
+        assert!(parse_to_value(&empty_obj_512, &ParseOptions::default()).is_ok());
+        let empty_obj_513 = format!("{}{{}}{}", "{\"q\":".repeat(512), "}".repeat(512));
+        let err = parse_to_value(&empty_obj_513, &ParseOptions::default()).unwrap_err();
+        assert_eq!(*err.kind(), ParseErrorKind::NestingDepthExceeded);
+        assert_eq!(err.range(), crate::common::Range::new(512 * 5, 512 * 5 + 1));
         drop(arr_val);
 
         for too_deep in [
