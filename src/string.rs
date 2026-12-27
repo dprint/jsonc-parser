@@ -65,8 +65,73 @@ pub trait CharProvider<'a> {
   fn move_to(&mut self, byte_index: usize);
 }
 
+pub(crate) const DOUBLE_QUOTE_TABLE: [u8; 256] = make_string_table(b'"');
+pub(crate) const SINGLE_QUOTE_TABLE: [u8; 256] = make_string_table(b'\'');
+
 #[cfg(feature = "cst")]
 pub fn parse_string(text: &str) -> Result<Cow<'_, str>, ParseStringError> {
+  let bytes = text.as_bytes();
+  let Some(&quote @ (b'"' | b'\'')) = bytes.first() else {
+    return Err(ParseStringError {
+      byte_index: 0,
+      end_byte_index: bytes.len(),
+      kind: ParseStringErrorKind::UnterminatedStringLiteral,
+    });
+  };
+
+  match find_string_special_byte(&bytes[1..], quote) {
+    Some(offset) => {
+      let idx = 1 + offset;
+      let b = bytes[idx];
+      if b == quote {
+        if idx + 1 == bytes.len() {
+          Ok(Cow::Borrowed(&text[1..idx]))
+        } else {
+          Err(ParseStringError {
+            byte_index: idx + 1,
+            end_byte_index: bytes.len(),
+            kind: ParseStringErrorKind::UnterminatedStringLiteral,
+          })
+        }
+      } else if b == b'\\' {
+        parse_string_escaped_str(text, quote, idx)
+      } else {
+        Err(ParseStringError {
+          byte_index: idx,
+          end_byte_index: idx + 1,
+          kind: ParseStringErrorKind::UnexpectedControlCharacter,
+        })
+      }
+    }
+    None => Err(ParseStringError {
+      byte_index: 0,
+      end_byte_index: bytes.len(),
+      kind: ParseStringErrorKind::UnterminatedStringLiteral,
+    }),
+  }
+}
+
+/// Parses a string literal starting from an already-located backslash escape at `escape_index`.
+///
+/// The opening quote must be at `token_start`, and `token_start + 1..escape_index` must contain
+/// no quotes, backslashes, or ASCII control characters.
+#[cold]
+#[inline(never)]
+pub(crate) fn parse_string_from_escape<'a, T: CharProvider<'a>>(
+  chars: &mut T,
+  token_start: usize,
+  quote: u8,
+  escape_index: usize,
+  allow_extended_escapes: bool,
+) -> Result<Cow<'a, str>, ParseStringError> {
+  chars.move_to(escape_index);
+  parse_string_loop(chars, token_start, quote, token_start + 1, true, allow_extended_escapes)
+}
+
+#[cfg(feature = "cst")]
+#[cold]
+#[inline(never)]
+fn parse_string_escaped_str(text: &str, quote: u8, escape_index: usize) -> Result<Cow<'_, str>, ParseStringError> {
   struct StringCharProvider<'a> {
     text: &'a str,
     byte_index: usize,
@@ -102,16 +167,15 @@ pub fn parse_string(text: &str) -> Result<Cow<'_, str>, ParseStringError> {
     }
   }
 
-  let mut chars = text.chars();
   let mut provider = StringCharProvider {
     text,
     byte_index: 0,
-    current_char: chars.next(),
-    chars,
+    current_char: None,
+    chars: "".chars(),
   };
 
   // the scanner already validated this text, or the caller set it raw, so decode it leniently
-  let value = parse_string_with_char_provider(&mut provider, true)?;
+  let value = parse_string_from_escape(&mut provider, 0, quote, escape_index, true)?;
   if provider.byte_index() != text.len() {
     return Err(ParseStringError {
       byte_index: provider.byte_index(),
@@ -122,25 +186,49 @@ pub fn parse_string(text: &str) -> Result<Cow<'_, str>, ParseStringError> {
   Ok(value)
 }
 
-pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
+const fn make_string_table(quote: u8) -> [u8; 256] {
+  let mut table = [0u8; 256];
+  let mut i = 0;
+  while i < 0x20 {
+    table[i] = 3;
+    i += 1;
+  }
+  table[quote as usize] = 1;
+  table[b'\\' as usize] = 2;
+  table
+}
+
+/// Finds the first byte matching `quote`, `'\\'`, or an ASCII control character (`< 0x20`).
+///
+/// Safe to scan raw UTF-8 bytes because all target bytes are `< 0x80` and never occur as UTF-8
+/// continuation bytes.
+#[inline]
+fn find_string_special_byte(bytes: &[u8], quote: u8) -> Option<usize> {
+  let table = if quote == b'"' {
+    &DOUBLE_QUOTE_TABLE
+  } else {
+    &SINGLE_QUOTE_TABLE
+  };
+  let mut i = 0;
+  while i < bytes.len() {
+    if table[bytes[i] as usize] != 0 {
+      return Some(i);
+    }
+    i += 1;
+  }
+  None
+}
+
+fn parse_string_loop<'a, T: CharProvider<'a>>(
   chars: &mut T,
+  token_start: usize,
+  quote: u8,
+  mut last_start_byte_index: usize,
+  mut last_was_backslash: bool,
   allow_extended_escapes: bool,
 ) -> Result<Cow<'a, str>, ParseStringError> {
-  let token_start = chars.byte_index();
-  let (is_double_quote, quote) = match chars.current_char() {
-    Some('"') => (true, b'"'),
-    Some('\'') => (false, b'\''),
-    _ => {
-      return Err(ParseStringError {
-        byte_index: token_start,
-        end_byte_index: chars.text().len(),
-        kind: ParseStringErrorKind::UnterminatedStringLiteral,
-      });
-    }
-  };
-  let mut last_start_byte_index = token_start + 1;
+  let is_double_quote = quote == b'"';
   let mut text: Option<String> = None;
-  let mut last_was_backslash = false;
   let mut found_end_string = false;
 
   while let Some(current_char) = chars.move_next_char() {
@@ -148,7 +236,7 @@ pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
       let escape_start = chars.byte_index() - 1; // -1 for backslash
       if allow_extended_escapes && let Some(decoded) = parse_extended_escape(chars, current_char, escape_start)? {
         let previous_text = &chars.text()[last_start_byte_index..escape_start];
-        let text = text.get_or_insert_with(String::new);
+        let text = text.get_or_insert_with(|| String::with_capacity(previous_text.len() + 16));
         text.push_str(previous_text);
         if let Some(decoded) = decoded {
           text.push(decoded);
@@ -176,10 +264,7 @@ pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
           }
 
           let previous_text = &chars.text()[last_start_byte_index..escape_start];
-          if text.is_none() {
-            text = Some(String::new());
-          }
-          let text = text.as_mut().unwrap();
+          let text = text.get_or_insert_with(|| String::with_capacity(previous_text.len() + 16));
           text.push_str(previous_text);
           if current_char == 'u' {
             let hex_char = parse_hex_char(chars, escape_start)?;
@@ -206,7 +291,7 @@ pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
         }
       }
       last_was_backslash = false;
-    } else if is_double_quote && current_char == '"' || !is_double_quote && current_char == '\'' {
+    } else if current_char == quote as char {
       found_end_string = true;
       break;
     } else if current_char == '\\' {
@@ -223,10 +308,7 @@ pub fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
       // so skip to the last character before it, which is most of a string that has escapes in it
       let text = chars.text();
       let next = chars.byte_index() + current_char.len_utf8();
-      let end = match text.as_bytes()[next..]
-        .iter()
-        .position(|&b| b == quote || b == b'\\' || b < 0x20)
-      {
+      let end = match find_string_special_byte(&text.as_bytes()[next..], quote) {
         Some(offset) => next + offset,
         // unterminated, which is reported once the text runs out
         None => text.len(),
@@ -324,14 +406,19 @@ fn read_four_hex_digits<'a, T: CharProvider<'a>>(
   escape_start: usize,
   buf: &mut [u8; 4],
 ) -> Result<u32, ParseStringError> {
+  let mut value = 0u32;
   let mut end_byte_index = chars.byte_index() + 1;
   for slot in buf.iter_mut() {
-    match chars.move_next_char() {
-      Some(c) if c.is_ascii_hexdigit() => {
-        *slot = c as u8;
+    match chars
+      .move_next_char()
+      .and_then(|c| Some((c as u8, hex_digit_value(c)?)))
+    {
+      Some((byte, digit)) => {
+        *slot = byte;
+        value = (value << 4) | digit;
         end_byte_index = chars.byte_index() + 1;
       }
-      _ => {
+      None => {
         return Err(ParseStringError {
           byte_index: escape_start,
           end_byte_index,
@@ -340,13 +427,17 @@ fn read_four_hex_digits<'a, T: CharProvider<'a>>(
       }
     }
   }
-  // safety: buf contains only ASCII hex digits
-  let hex_str = std::str::from_utf8(buf).unwrap();
-  u32::from_str_radix(hex_str, 16).map_err(|_| ParseStringError {
-    byte_index: escape_start,
-    end_byte_index,
-    kind: ParseStringErrorKind::InvalidUnicodeEscapeSequence(hex_str.to_string()),
-  })
+  Ok(value)
+}
+
+#[inline]
+fn hex_digit_value(c: char) -> Option<u32> {
+  match c {
+    '0'..='9' => Some(c as u32 - '0' as u32),
+    'a'..='f' => Some(c as u32 - 'a' as u32 + 10),
+    'A'..='F' => Some(c as u32 - 'A' as u32 + 10),
+    _ => None,
+  }
 }
 
 fn hex_buf_to_str(buf: &[u8; 4]) -> String {
@@ -460,6 +551,32 @@ fn last_char_start(text: &str, end: usize) -> usize {
 mod tests {
   use super::*;
   use crate::scanner::Scanner;
+
+  fn parse_string_with_char_provider<'a, T: CharProvider<'a>>(
+    chars: &mut T,
+    allow_extended_escapes: bool,
+  ) -> Result<Cow<'a, str>, ParseStringError> {
+    let token_start = chars.byte_index();
+    let quote = match chars.current_char() {
+      Some('"') => b'"',
+      Some('\'') => b'\'',
+      _ => {
+        return Err(ParseStringError {
+          byte_index: token_start,
+          end_byte_index: chars.text().len(),
+          kind: ParseStringErrorKind::UnterminatedStringLiteral,
+        });
+      }
+    };
+    parse_string_loop(
+      chars,
+      token_start,
+      quote,
+      token_start + 1,
+      false,
+      allow_extended_escapes,
+    )
+  }
 
   #[test]
   fn parse_string_with_char_provider_rejects_missing_opening_quote() {
