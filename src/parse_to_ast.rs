@@ -4,17 +4,18 @@ use std::rc::Rc;
 
 use super::ast::*;
 use super::common::Range;
-use super::common::Ranged;
 use super::errors::*;
 use super::scanner::Scanner;
 use super::scanner::ScannerOptions;
 use super::tokens::Token;
 use super::tokens::TokenAndRange;
 
+const MAX_NESTING_DEPTH: usize = 512;
+
 /// Map where the comments are stored in collections where
 /// the key is the previous token end or start of file or
 /// next token start or end of the file.
-pub type CommentMap<'a> = HashMap<usize, Rc<Vec<Comment<'a>>>>;
+pub type CommentMap<'a> = HashMap<usize, Rc<[Comment<'a>]>>;
 
 /// Strategy for handling comments during parsing.
 ///
@@ -111,7 +112,7 @@ pub struct ParseResult<'a> {
 struct Context<'a> {
   scanner: Scanner<'a>,
   comments: Option<CommentMap<'a>>,
-  current_comments: Option<Vec<Comment<'a>>>,
+  current_comments: Vec<Comment<'a>>,
   last_token_end: usize,
   tokens: Option<Vec<TokenAndRange<'a>>>,
   properties_scratch: Vec<ObjectProp<'a>>,
@@ -132,10 +133,10 @@ impl<'a> Context<'a> {
     self.last_token_end = self.scanner.token_end();
 
     // store the comment for the previous token end, and current token start
-    if let Some(current_comments) = self.current_comments.take()
+    if !self.current_comments.is_empty()
       && let Some(comments) = self.comments.as_mut()
     {
-      let current_comments = Rc::new(current_comments);
+      let current_comments: Rc<[Comment<'a>]> = Rc::from_iter(self.current_comments.drain(..));
       comments.insert(previous_end, current_comments.clone());
       comments.insert(self.scanner.token_start(), current_comments);
     }
@@ -234,11 +235,7 @@ impl<'a> Context<'a> {
   }
 
   fn handle_comment(&mut self, comment: Comment<'a>) {
-    if let Some(comments) = self.current_comments.as_mut() {
-      comments.push(comment);
-    } else {
-      self.current_comments = Some(vec![comment]);
-    }
+    self.current_comments.push(comment);
   }
 }
 
@@ -263,6 +260,10 @@ pub fn parse_to_ast<'a>(
   collect_options: &CollectOptions,
   parse_options: &ParseOptions,
 ) -> Result<ParseResult<'a>, ParseError> {
+  if collect_options.comments != CommentCollectionStrategy::Separate && !collect_options.tokens {
+    return parse_to_ast_fast(text, parse_options);
+  }
+
   let mut context = Context {
     scanner: Scanner::new(
       text,
@@ -279,7 +280,7 @@ pub fn parse_to_ast<'a>(
       CommentCollectionStrategy::Separate => Some(Default::default()),
       CommentCollectionStrategy::Off | CommentCollectionStrategy::AsTokens => None,
     },
-    current_comments: None,
+    current_comments: Vec::new(),
     last_token_end: 0,
     tokens: if collect_options.tokens {
       Some(Vec::with_capacity((text.len() / 16).min(4096)))
@@ -294,7 +295,7 @@ pub fn parse_to_ast<'a>(
     allow_missing_commas: parse_options.allow_missing_commas,
     allow_loose_object_property_names: parse_options.allow_loose_object_property_names,
     nesting_depth: 0,
-    maximum_nesting_depth: 512,
+    maximum_nesting_depth: MAX_NESTING_DEPTH,
   };
   let value = match context.scan()? {
     Some(token) => {
@@ -316,6 +317,500 @@ pub fn parse_to_ast<'a>(
     tokens: context.tokens,
     value,
   })
+}
+
+fn parse_to_ast_fast<'a>(text: &'a str, parse_options: &ParseOptions) -> Result<ParseResult<'a>, ParseError> {
+  let mut ctx = FastAstContext {
+    scanner: Scanner::new(
+      text,
+      &ScannerOptions {
+        allow_single_quoted_strings: parse_options.allow_single_quoted_strings,
+        allow_hexadecimal_numbers: parse_options.allow_hexadecimal_numbers,
+        allow_unary_plus_numbers: parse_options.allow_unary_plus_numbers,
+        allow_bare_decimal_point_numbers: parse_options.allow_bare_decimal_point_numbers,
+        allow_non_finite_numbers: parse_options.allow_non_finite_numbers,
+        allow_extended_string_escapes: parse_options.allow_extended_string_escapes,
+      },
+    ),
+    properties_scratch: Vec::new(),
+    elements_scratch: Vec::new(),
+    allow_comments: parse_options.allow_comments,
+    allow_trailing_commas: parse_options.allow_trailing_commas,
+    allow_missing_commas: parse_options.allow_missing_commas,
+    allow_loose_object_property_names: parse_options.allow_loose_object_property_names,
+    nesting_depth: 0,
+  };
+
+  let value = match ctx.skip_trivia()? {
+    Some(b) => {
+      let value = parse_fast_value_from_byte(&mut ctx, b)?;
+      if let Some(trailing_byte) = ctx.skip_trivia()? {
+        let _ = ctx.scanner.scan_token_from_byte(trailing_byte)?;
+        return Err(
+          ctx
+            .scanner
+            .create_error_for_current_token(ParseErrorKind::MultipleRootJsonValues),
+        );
+      }
+      Some(value)
+    }
+    None => None,
+  };
+
+  debug_assert!(ctx.properties_scratch.is_empty());
+  debug_assert!(ctx.elements_scratch.is_empty());
+  debug_assert_eq!(ctx.nesting_depth, 0);
+
+  Ok(ParseResult {
+    comments: None,
+    tokens: None,
+    value,
+  })
+}
+
+// keep non-recursive work in helpers so debug stack frames stay small at depth 512
+fn parse_fast_value_from_byte<'a>(ctx: &mut FastAstContext<'a>, b: u8) -> Result<Value<'a>, ParseError> {
+  match b {
+    b'{' => {
+      ctx.scanner.consume_byte();
+      parse_fast_object(ctx)
+    }
+    b'[' => {
+      ctx.scanner.consume_byte();
+      parse_fast_array(ctx)
+    }
+    b => parse_fast_non_container_value(ctx, b),
+  }
+}
+
+#[inline]
+fn parse_fast_non_container_value<'a>(ctx: &mut FastAstContext<'a>, b: u8) -> Result<Value<'a>, ParseError> {
+  match b {
+    b'"' => {
+      let value = ctx.scanner.scan_double_quoted_string()?;
+      Ok(Value::StringLit(StringLit {
+        range: ctx.token_range(),
+        value,
+      }))
+    }
+    b'0'..=b'9' | b'-' | b'+' => {
+      let value = ctx.scanner.scan_number_str()?;
+      Ok(Value::NumberLit(NumberLit {
+        range: ctx.token_range(),
+        value,
+      }))
+    }
+    b't' if ctx.scanner.try_scan_keyword("true") => Ok(Value::BooleanLit(BooleanLit {
+      range: ctx.token_range(),
+      value: true,
+    })),
+    b'f' if ctx.scanner.try_scan_keyword("false") => Ok(Value::BooleanLit(BooleanLit {
+      range: ctx.token_range(),
+      value: false,
+    })),
+    b'n' if ctx.scanner.try_scan_keyword("null") => Ok(Value::NullKeyword(NullKeyword {
+      range: ctx.token_range(),
+    })),
+    _ => parse_fast_non_fast_value(ctx, b),
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_fast_non_fast_value<'a>(ctx: &mut FastAstContext<'a>, b: u8) -> Result<Value<'a>, ParseError> {
+  let token = ctx.scanner.scan_token_from_byte(b)?;
+  let range = ctx.token_range();
+  match token {
+    Token::String(value) => Ok(Value::StringLit(StringLit { range, value })),
+    Token::Boolean(value) => Ok(Value::BooleanLit(BooleanLit { range, value })),
+    Token::Number(value) => Ok(Value::NumberLit(NumberLit { range, value })),
+    Token::Null => Ok(Value::NullKeyword(NullKeyword { range })),
+    Token::CloseBracket => Err(
+      ctx
+        .scanner
+        .create_error_for_current_token(ParseErrorKind::UnexpectedCloseBracket),
+    ),
+    Token::CloseBrace => Err(
+      ctx
+        .scanner
+        .create_error_for_current_token(ParseErrorKind::UnexpectedCloseBrace),
+    ),
+    Token::Comma => Err(
+      ctx
+        .scanner
+        .create_error_for_current_token(ParseErrorKind::UnexpectedComma),
+    ),
+    Token::Colon => Err(
+      ctx
+        .scanner
+        .create_error_for_current_token(ParseErrorKind::UnexpectedColon),
+    ),
+    Token::Word(_) => Err(
+      ctx
+        .scanner
+        .create_error_for_current_token(ParseErrorKind::UnexpectedWord),
+    ),
+    Token::OpenBrace | Token::OpenBracket | Token::CommentLine(_) | Token::CommentBlock(_) => unreachable!(),
+  }
+}
+
+fn parse_fast_object<'a>(ctx: &mut FastAstContext<'a>) -> Result<Value<'a>, ParseError> {
+  let (object_start, scratch_start) = start_fast_object(ctx)?;
+  let mut first = true;
+
+  while let Some((name, value_byte)) = scan_fast_object_entry_and_value_byte(ctx, object_start, first)? {
+    first = false;
+    let value = parse_fast_value_from_byte(ctx, value_byte)?;
+    push_fast_object_prop(ctx, name, value);
+  }
+
+  Ok(finish_fast_object(ctx, object_start, scratch_start))
+}
+
+fn start_fast_object(ctx: &mut FastAstContext<'_>) -> Result<(usize, usize), ParseError> {
+  ctx.enter_container()?;
+  Ok((ctx.scanner.token_start(), ctx.properties_scratch.len()))
+}
+
+fn scan_fast_object_entry_and_value_byte<'a>(
+  ctx: &mut FastAstContext<'a>,
+  object_start: usize,
+  first: bool,
+) -> Result<Option<(ObjectPropName<'a>, u8)>, ParseError> {
+  let name = if first {
+    match ctx.skip_trivia()? {
+      Some(b'"') => {
+        let value = ctx.scanner.scan_double_quoted_string()?;
+        ObjectPropName::String(StringLit {
+          range: ctx.token_range(),
+          value,
+        })
+      }
+      Some(b'}') => {
+        ctx.scanner.consume_byte();
+        return Ok(None);
+      }
+      other => scan_fast_object_key_slow(ctx, object_start, other)?,
+    }
+  } else {
+    let after_value_end = ctx.scanner.token_end();
+    match ctx.skip_trivia()? {
+      Some(b',') => {
+        let comma_start = ctx.scanner.token_start();
+        ctx.scanner.consume_byte();
+        match ctx.skip_trivia()? {
+          Some(b'"') => {
+            let value = ctx.scanner.scan_double_quoted_string()?;
+            ObjectPropName::String(StringLit {
+              range: ctx.token_range(),
+              value,
+            })
+          }
+          Some(b'}') => {
+            ctx.scanner.consume_byte();
+            if !ctx.allow_trailing_commas {
+              return Err(ctx.scanner.create_error_for_range(
+                Range::new(comma_start, comma_start + 1),
+                ParseErrorKind::TrailingCommasNotAllowed,
+              ));
+            }
+            return Ok(None);
+          }
+          other => scan_fast_object_key_slow(ctx, object_start, other)?,
+        }
+      }
+      Some(b'}') => {
+        ctx.scanner.consume_byte();
+        return Ok(None);
+      }
+      other => scan_fast_object_no_comma_slow(ctx, object_start, other, after_value_end)?,
+    }
+  };
+
+  match ctx.skip_trivia()? {
+    Some(b':') => ctx.scanner.consume_byte(),
+    other => return scan_fast_colon_slow(ctx, other),
+  }
+
+  match ctx.skip_trivia()? {
+    Some(value_byte) => Ok(Some((name, value_byte))),
+    None => Err(
+      ctx
+        .scanner
+        .create_error_for_current_token(ParseErrorKind::ExpectedObjectValue),
+    ),
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn scan_fast_object_key_slow<'a>(
+  ctx: &mut FastAstContext<'a>,
+  object_start: usize,
+  byte: Option<u8>,
+) -> Result<ObjectPropName<'a>, ParseError> {
+  let token = match byte {
+    Some(b) => Some(ctx.scanner.scan_token_from_byte(b)?),
+    None => None,
+  };
+  fast_object_key_from_token(ctx, object_start, token)
+}
+
+#[cold]
+#[inline(never)]
+fn scan_fast_object_no_comma_slow<'a>(
+  ctx: &mut FastAstContext<'a>,
+  object_start: usize,
+  byte: Option<u8>,
+  after_value_end: usize,
+) -> Result<ObjectPropName<'a>, ParseError> {
+  let token = match byte {
+    Some(b) => Some(ctx.scanner.scan_token_from_byte(b)?),
+    None => None,
+  };
+  if let Some(ref token) = token
+    && !ctx.allow_missing_commas
+    && (matches!(token, Token::String(_)) || token.as_loose_property_name().is_some())
+  {
+    return Err(ctx.scanner.create_error_for_range(
+      Range::new(after_value_end, after_value_end),
+      ParseErrorKind::ExpectedComma,
+    ));
+  }
+  fast_object_key_from_token(ctx, object_start, token)
+}
+
+fn fast_object_key_from_token<'a>(
+  ctx: &FastAstContext<'a>,
+  object_start: usize,
+  token: Option<Token<'a>>,
+) -> Result<ObjectPropName<'a>, ParseError> {
+  match token {
+    Some(Token::String(value)) => Ok(ObjectPropName::String(StringLit {
+      range: ctx.token_range(),
+      value,
+    })),
+    None => Err(ctx.scanner.create_error_for_range(
+      Range::new(object_start, ctx.scanner.token_end()),
+      ParseErrorKind::UnterminatedObject,
+    )),
+    Some(token) => match token.as_loose_property_name() {
+      Some(value) if ctx.allow_loose_object_property_names => Ok(ObjectPropName::Word(WordLit {
+        range: ctx.token_range(),
+        value,
+      })),
+      Some(_) => Err(
+        ctx
+          .scanner
+          .create_error_for_current_token(ParseErrorKind::ExpectedStringObjectProperty),
+      ),
+      None => Err(
+        ctx
+          .scanner
+          .create_error_for_current_token(ParseErrorKind::UnexpectedTokenInObject),
+      ),
+    },
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn scan_fast_colon_slow<T>(ctx: &mut FastAstContext<'_>, byte: Option<u8>) -> Result<T, ParseError> {
+  if let Some(b) = byte {
+    let _ = ctx.scanner.scan_token_from_byte(b)?;
+  }
+  Err(
+    ctx
+      .scanner
+      .create_error_for_current_token(ParseErrorKind::ExpectedColonAfterObjectKey),
+  )
+}
+
+fn push_fast_object_prop<'a>(ctx: &mut FastAstContext<'a>, name: ObjectPropName<'a>, value: Value<'a>) {
+  ctx.properties_scratch.push(ObjectProp { name, value });
+}
+
+fn finish_fast_object<'a>(ctx: &mut FastAstContext<'a>, object_start: usize, scratch_start: usize) -> Value<'a> {
+  ctx.exit_container();
+  let count = ctx.properties_scratch.len() - scratch_start;
+  let properties = if count == 0 {
+    Vec::new()
+  } else {
+    let mut properties = Vec::with_capacity(count);
+    properties.extend(ctx.properties_scratch.drain(scratch_start..));
+    properties
+  };
+  Value::Object(Object {
+    range: Range::new(object_start, ctx.scanner.token_end()),
+    properties,
+  })
+}
+
+fn parse_fast_array<'a>(ctx: &mut FastAstContext<'a>) -> Result<Value<'a>, ParseError> {
+  let (array_start, scratch_start) = start_fast_array(ctx)?;
+  let mut first = true;
+
+  while let Some(value_byte) = scan_fast_array_element_byte(ctx, array_start, first)? {
+    first = false;
+    let value = parse_fast_value_from_byte(ctx, value_byte)?;
+    push_fast_array_element(ctx, value);
+  }
+
+  Ok(finish_fast_array(ctx, array_start, scratch_start))
+}
+
+fn start_fast_array(ctx: &mut FastAstContext<'_>) -> Result<(usize, usize), ParseError> {
+  ctx.enter_container()?;
+  Ok((ctx.scanner.token_start(), ctx.elements_scratch.len()))
+}
+
+fn scan_fast_array_element_byte(
+  ctx: &mut FastAstContext<'_>,
+  array_start: usize,
+  first: bool,
+) -> Result<Option<u8>, ParseError> {
+  if first {
+    return match ctx.skip_trivia()? {
+      Some(b']') => {
+        ctx.scanner.consume_byte();
+        Ok(None)
+      }
+      Some(b) => Ok(Some(b)),
+      None => Err(ctx.scanner.create_error_for_range(
+        Range::new(array_start, ctx.scanner.token_end()),
+        ParseErrorKind::UnterminatedArray,
+      )),
+    };
+  }
+
+  let after_value_end = ctx.scanner.token_end();
+  match ctx.skip_trivia()? {
+    Some(b',') => {
+      let comma_start = ctx.scanner.token_start();
+      ctx.scanner.consume_byte();
+      match ctx.skip_trivia()? {
+        Some(b']') => {
+          ctx.scanner.consume_byte();
+          if !ctx.allow_trailing_commas {
+            return Err(ctx.scanner.create_error_for_range(
+              Range::new(comma_start, comma_start + 1),
+              ParseErrorKind::TrailingCommasNotAllowed,
+            ));
+          }
+          Ok(None)
+        }
+        Some(b) => Ok(Some(b)),
+        None => Err(ctx.scanner.create_error_for_range(
+          Range::new(array_start, ctx.scanner.token_end()),
+          ParseErrorKind::UnterminatedArray,
+        )),
+      }
+    }
+    Some(b']') => {
+      ctx.scanner.consume_byte();
+      Ok(None)
+    }
+    other => scan_fast_array_no_comma_slow(ctx, array_start, other, after_value_end),
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn scan_fast_array_no_comma_slow(
+  ctx: &mut FastAstContext<'_>,
+  array_start: usize,
+  byte: Option<u8>,
+  after_value_end: usize,
+) -> Result<Option<u8>, ParseError> {
+  let Some(b) = byte else {
+    return Err(ctx.scanner.create_error_for_range(
+      Range::new(array_start, ctx.scanner.token_end()),
+      ParseErrorKind::UnterminatedArray,
+    ));
+  };
+  let saved_byte_index = ctx.scanner.token_start();
+  let token = ctx.scanner.scan_token_from_byte(b)?;
+  if !ctx.allow_missing_commas && token.is_value_start() {
+    return Err(ctx.scanner.create_error_for_range(
+      Range::new(after_value_end, after_value_end),
+      ParseErrorKind::ExpectedComma,
+    ));
+  }
+  if !token.is_value_start() {
+    let kind = match token {
+      Token::CloseBrace => ParseErrorKind::UnexpectedCloseBrace,
+      Token::Colon => ParseErrorKind::UnexpectedColon,
+      Token::Word(_) => ParseErrorKind::UnexpectedWord,
+      _ => ParseErrorKind::UnexpectedToken,
+    };
+    return Err(ctx.scanner.create_error_for_current_token(kind));
+  }
+  ctx.scanner.rewind_to(saved_byte_index);
+  Ok(Some(b))
+}
+
+fn push_fast_array_element<'a>(ctx: &mut FastAstContext<'a>, value: Value<'a>) {
+  ctx.elements_scratch.push(value);
+}
+
+fn finish_fast_array<'a>(ctx: &mut FastAstContext<'a>, array_start: usize, scratch_start: usize) -> Value<'a> {
+  ctx.exit_container();
+  let count = ctx.elements_scratch.len() - scratch_start;
+  let elements = if count == 0 {
+    Vec::new()
+  } else {
+    let mut elements = Vec::with_capacity(count);
+    elements.extend(ctx.elements_scratch.drain(scratch_start..));
+    elements
+  };
+  Value::Array(Array {
+    range: Range::new(array_start, ctx.scanner.token_end()),
+    elements,
+  })
+}
+
+struct FastAstContext<'a> {
+  scanner: Scanner<'a>,
+  properties_scratch: Vec<ObjectProp<'a>>,
+  elements_scratch: Vec<Value<'a>>,
+  allow_comments: bool,
+  allow_trailing_commas: bool,
+  allow_missing_commas: bool,
+  allow_loose_object_property_names: bool,
+  nesting_depth: usize,
+}
+
+impl<'a> FastAstContext<'a> {
+  #[inline]
+  fn skip_trivia(&mut self) -> Result<Option<u8>, ParseError> {
+    self.scanner.skip_trivia(self.allow_comments)
+  }
+
+  #[inline]
+  fn token_range(&self) -> Range {
+    Range {
+      start: self.scanner.token_start(),
+      end: self.scanner.token_end(),
+    }
+  }
+
+  #[inline]
+  fn enter_container(&mut self) -> Result<(), ParseError> {
+    if self.nesting_depth >= MAX_NESTING_DEPTH {
+      return Err(
+        self
+          .scanner
+          .create_error_for_current_token(ParseErrorKind::NestingDepthExceeded),
+      );
+    }
+    self.nesting_depth += 1;
+    Ok(())
+  }
+
+  #[inline]
+  fn exit_container(&mut self) {
+    self.nesting_depth -= 1;
+  }
 }
 
 // keep non-recursive work in helpers so debug stack frames stay small at depth 512
@@ -380,11 +875,7 @@ fn parse_object_property_name_and_value_token<'a>(
 }
 
 fn finish_object_property<'a>(context: &mut Context<'a>, name: ObjectPropName<'a>, value: Value<'a>) {
-  let range = Range {
-    start: name.start(),
-    end: context.scanner.token_end(),
-  };
-  context.properties_scratch.push(ObjectProp { range, name, value });
+  context.properties_scratch.push(ObjectProp { name, value });
 }
 
 fn scan_object_comma<'a>(context: &mut Context<'a>) -> Result<Option<Token<'a>>, ParseError> {
@@ -613,10 +1104,18 @@ mod tests {
   }
 
   fn assert_has_error(text: &str, message: &str) {
-    let result = parse_to_ast(text, &Default::default(), &Default::default());
-    match result {
-      Ok(_) => panic!("Expected error, but did not find one."),
-      Err(err) => assert_eq!(err.to_string(), message),
+    for collect_options in [
+      CollectOptions::default(),
+      CollectOptions {
+        comments: CommentCollectionStrategy::Separate,
+        tokens: true,
+      },
+    ] {
+      let result = parse_to_ast(text, &collect_options, &Default::default());
+      match result {
+        Ok(_) => panic!("Expected error, but did not find one."),
+        Err(err) => assert_eq!(err.to_string(), message),
+      }
     }
   }
 
@@ -1396,14 +1895,206 @@ mod tests {
   fn depth_512_parse_to_ast_fits_in_1mb_stack() {
     let arrays = format!("{}1{}", "[".repeat(512), "]".repeat(512));
     let objects = format!("{}1{}", "{\"a\":".repeat(512), "}".repeat(512));
+    let collecting = CollectOptions {
+      comments: CommentCollectionStrategy::Separate,
+      tokens: true,
+    };
     std::thread::Builder::new()
       .stack_size(1024 * 1024)
       .spawn(move || {
         assert!(parse_to_ast(&arrays, &Default::default(), &Default::default()).is_ok());
         assert!(parse_to_ast(&objects, &Default::default(), &Default::default()).is_ok());
+        assert!(parse_to_ast(&arrays, &collecting, &Default::default()).is_ok());
+        assert!(parse_to_ast(&objects, &collecting, &Default::default()).is_ok());
       })
       .unwrap()
       .join()
       .unwrap();
+  }
+
+  #[test]
+  fn fast_and_collecting_paths_have_identical_ast_and_errors() {
+    use crate::common::Ranged;
+
+    let collecting = CollectOptions {
+      comments: CommentCollectionStrategy::Separate,
+      tokens: true,
+    };
+    let loose = ParseOptions::default();
+    let strict = strict_options();
+    let comments_no_missing = ParseOptions {
+      allow_comments: true,
+      allow_missing_commas: false,
+      ..strict.clone()
+    };
+    let comments_no_trailing = ParseOptions {
+      allow_comments: true,
+      allow_trailing_commas: false,
+      ..strict.clone()
+    };
+    let missing_no_loose = ParseOptions {
+      allow_missing_commas: true,
+      allow_loose_object_property_names: false,
+      ..strict.clone()
+    };
+
+    let valid_cases = [
+      "",
+      "   // comment only\n/* block */",
+      "\u{FEFF}{}",
+      "[]",
+      "{ \"a\": 1, \"b\": \"hi\", \"c\": [true, false, null, -0.5, +2, 0x1F, .5, 5., NaN, Infinity, -Infinity] }",
+      "{ word: 'single', true: 1, false: 2, null: 3, 123: 4, }",
+      "{ \"a\": 1 \"b\": [1 2 { \"c\": 3 } [4]] }",
+      "{ /* c1 */ \"k\": /* c2 */ { \"inner\": /* c3 */ [1, 2,] } // trailing\n}",
+      "[true-1]",
+      "[01]",
+    ];
+    for input in valid_cases {
+      let slow = parse_to_ast(input, &collecting, &loose).unwrap();
+      for collect_options in [
+        CollectOptions {
+          comments: CommentCollectionStrategy::Off,
+          tokens: false,
+        },
+        CollectOptions {
+          comments: CommentCollectionStrategy::Off,
+          tokens: true,
+        },
+        CollectOptions {
+          comments: CommentCollectionStrategy::Separate,
+          tokens: false,
+        },
+        CollectOptions {
+          comments: CommentCollectionStrategy::AsTokens,
+          tokens: false,
+        },
+        CollectOptions {
+          comments: CommentCollectionStrategy::AsTokens,
+          tokens: true,
+        },
+      ] {
+        let res = parse_to_ast(input, &collect_options, &loose).unwrap();
+        assert_eq!(res.value, slow.value, "AST mismatch for input: {input:?}");
+        assert_eq!(
+          res.comments.is_some(),
+          collect_options.comments == CommentCollectionStrategy::Separate
+        );
+        assert_eq!(res.tokens.is_some(), collect_options.tokens);
+      }
+    }
+
+    // verify concrete ObjectProp::range/start/end spans across all name and value variants
+    let span_input = "{ \"s\" /* c1 */ : /* c2 */ \"v\", w: 42, \"b\": true, \"n\": null, \"eo\": {}, \"ea\": [], \"o\": { inner: [1] } }";
+    let span_ast = parse_to_ast(span_input, &Default::default(), &loose).unwrap();
+    let root_obj = span_ast.value.as_ref().unwrap().as_object().unwrap();
+    let prop_texts: Vec<_> = root_obj
+      .properties
+      .iter()
+      .map(|p| (p.text(span_input), p.start(), p.end()))
+      .collect();
+    assert_eq!(
+      prop_texts,
+      vec![
+        ("\"s\" /* c1 */ : /* c2 */ \"v\"", 2, 29),
+        ("w: 42", 31, 36),
+        ("\"b\": true", 38, 47),
+        ("\"n\": null", 49, 58),
+        ("\"eo\": {}", 60, 68),
+        ("\"ea\": []", 70, 78),
+        ("\"o\": { inner: [1] }", 80, 99),
+      ]
+    );
+    let inner_prop = &root_obj.get_object("o").unwrap().properties[0];
+    assert_eq!(inner_prop.text(span_input), "inner: [1]");
+    assert_eq!(inner_prop.range(), Range::new(87, 97));
+
+    let error_cases: &[(&str, &ParseOptions)] = &[
+      ("{", &strict),
+      ("{   ", &strict),
+      ("[", &strict),
+      ("[ /* c */", &loose),
+      ("{ \"a\": 1", &strict),
+      ("{ \"a\": 1,", &strict),
+      ("{ \"a\": 1, ", &loose),
+      ("[1, 2", &strict),
+      ("[1, ", &loose),
+      ("{,}", &loose),
+      ("[,]", &loose),
+      ("{ \"a\": 1,, }", &loose),
+      ("[1,,2]", &loose),
+      ("{ foo: 1 }", &strict),
+      ("{ 1: 2 }", &strict),
+      ("{ [] }", &strict),
+      ("{ : 1 }", &strict),
+      ("{ \"a\": 1 [2] }", &loose),
+      ("{ \"a\" 1 }", &strict),
+      ("{ \"a\" ", &strict),
+      ("{ \"a\" \"unterminated }", &strict),
+      ("{ \"a\": }", &strict),
+      ("{ \"a\":", &strict),
+      ("{ \"a\": 1, }", &strict),
+      ("[1, ]", &strict),
+      ("{ \"a\": 1, /* c */ }", &comments_no_trailing),
+      ("[1, /* c */ ]", &comments_no_trailing),
+      ("{ \"a\": 1 \"b\": 2 }", &strict),
+      ("{ \"a\": 1 /* c */ \"b\": 2 }", &comments_no_missing),
+      ("{ \"a\": 1 foo: 2 }", &strict),
+      ("{ \"a\": 1 foo: 2 }", &missing_no_loose),
+      ("{ \"a\": 1 \"unterminated }", &strict),
+      ("[1 2]", &strict),
+      ("[1 /* c */ 2]", &comments_no_missing),
+      ("[1 \"unterminated]", &strict),
+      ("[1 ] }", &strict),
+      ("[1 }]", &strict),
+      ("[1 :]", &strict),
+      ("[1 foo]", &strict),
+      ("[true-1]", &strict),
+      ("[true-key]", &loose),
+      ("[01]", &strict),
+      ("// comment\n{}", &strict),
+      ("/* comment */ {}", &strict),
+      ("{} // c", &strict),
+      ("{} /* c */", &strict),
+      ("/* c", &loose),
+      ("{ /* c", &loose),
+      ("{} /* c", &loose),
+      ("[1, /* c */ ]", &strict),
+      ("{} {}", &strict),
+      ("{} \"unterminated", &strict),
+      ("{} /a", &loose),
+      ("\u{200B}", &loose),
+      ("]", &strict),
+      ("}", &strict),
+      (",", &strict),
+      (":", &strict),
+      ("foo", &strict),
+      ("['single']", &strict),
+      ("[0x10]", &strict),
+      ("[+1]", &strict),
+      ("[.5]", &strict),
+      ("[NaN]", &strict),
+      ("[\"\\x41\"]", &strict),
+    ];
+    for (input, opts) in error_cases {
+      let fast_err = parse_to_ast(input, &Default::default(), opts)
+        .err()
+        .unwrap_or_else(|| panic!("expected fast error for {input:?}"));
+      let slow_err = parse_to_ast(input, &collecting, opts)
+        .err()
+        .unwrap_or_else(|| panic!("expected collecting error for {input:?}"));
+      assert_eq!(fast_err.kind(), slow_err.kind(), "kind mismatch for {input:?}");
+      assert_eq!(fast_err.range(), slow_err.range(), "range mismatch for {input:?}");
+    }
+
+    // nesting depth boundary error parity
+    let deep_arr = format!("{}{}", "[".repeat(513), "]".repeat(513));
+    let deep_obj = format!("{}{}", "{\"a\":".repeat(513), "}".repeat(513));
+    for deep in [&deep_arr, &deep_obj] {
+      let fast_err = parse_to_ast(deep, &Default::default(), &strict).err().unwrap();
+      let slow_err = parse_to_ast(deep, &collecting, &strict).err().unwrap();
+      assert_eq!(fast_err.kind(), slow_err.kind());
+      assert_eq!(fast_err.range(), slow_err.range());
+    }
   }
 }
