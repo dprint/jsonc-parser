@@ -115,6 +115,77 @@ impl<'a> Scanner<'a> {
     let Some(&b) = self.bytes.get(self.byte_index) else {
       return Ok(None);
     };
+    self.scan_token_from_byte(b).map(Some)
+  }
+
+  /// Skips whitespace and comments, leaving `token_start == byte_index` at the next non-trivia byte.
+  #[inline]
+  pub(crate) fn skip_trivia(&mut self, allow_comments: bool) -> Result<Option<u8>, ParseError> {
+    loop {
+      self.skip_whitespace();
+      self.token_start = self.byte_index;
+      let Some(&b) = self.bytes.get(self.byte_index) else {
+        return Ok(None);
+      };
+      if b == b'/' {
+        match self.bytes.get(self.byte_index + 1) {
+          Some(b'/') => {
+            self.skip_comment_line();
+            if !allow_comments {
+              return Err(self.create_error_for_current_token(ParseErrorKind::CommentsNotAllowed));
+            }
+            continue;
+          }
+          Some(b'*') => {
+            self.skip_comment_block()?;
+            if !allow_comments {
+              return Err(self.create_error_for_current_token(ParseErrorKind::CommentsNotAllowed));
+            }
+            continue;
+          }
+          _ => return Ok(Some(b)),
+        }
+      }
+      return Ok(Some(b));
+    }
+  }
+
+  /// Consumes a single ASCII punctuation byte at the current `byte_index`.
+  #[inline]
+  pub(crate) fn consume_byte(&mut self) {
+    debug_assert!(self.byte_index < self.bytes.len() && self.bytes[self.byte_index] < 0x80);
+    self.token_start = self.byte_index;
+    self.byte_index += 1;
+  }
+
+  /// Rewinds the scanner cursor back to a previously saved byte index.
+  #[inline]
+  pub(crate) fn rewind_to(&mut self, byte_index: usize) {
+    self.byte_index = byte_index;
+    self.token_start = byte_index;
+  }
+
+  #[inline]
+  pub(crate) fn scan_double_quoted_string(&mut self) -> Result<Cow<'a, str>, ParseError> {
+    self.token_start = self.byte_index;
+    self.parse_string_inner::<b'"'>()
+  }
+
+  #[inline]
+  pub(crate) fn scan_number_str(&mut self) -> Result<&'a str, ParseError> {
+    self.token_start = self.byte_index;
+    self.parse_number_str()
+  }
+
+  #[inline]
+  pub(crate) fn try_scan_keyword(&mut self, text: &str) -> bool {
+    self.token_start = self.byte_index;
+    self.try_move_keyword(text)
+  }
+
+  #[inline]
+  pub(crate) fn scan_token_from_byte(&mut self, b: u8) -> Result<Token<'a>, ParseError> {
+    self.token_start = self.byte_index;
     let token = match b {
       b'{' => {
         self.byte_index += 1;
@@ -142,19 +213,21 @@ impl<'a> Scanner<'a> {
       }
       b'\'' => {
         if self.allow_single_quoted_strings {
-          self.parse_string::<b'\''>()?
+          Token::String(self.parse_string_inner::<b'\''>()?)
         } else {
           return Err(self.create_error_for_current_token(ParseErrorKind::SingleQuotedStringsNotAllowed));
         }
       }
-      b'"' => self.parse_string::<b'"'>()?,
+      b'"' => Token::String(self.parse_string_inner::<b'"'>()?),
       b'/' => match self.bytes.get(self.byte_index + 1) {
         Some(b'/') => self.parse_comment_line(),
         Some(b'*') => self.parse_comment_block()?,
         _ => return Err(self.create_error_for_current_token(ParseErrorKind::UnexpectedToken)),
       },
-      b'-' | b'+' | b'0'..=b'9' => self.parse_number()?,
-      b'.' if matches!(self.bytes.get(self.byte_index + 1), Some(b'0'..=b'9')) => self.parse_number()?,
+      b'-' | b'+' | b'0'..=b'9' => Token::Number(self.parse_number_str()?),
+      b'.' if matches!(self.bytes.get(self.byte_index + 1), Some(b'0'..=b'9')) => {
+        Token::Number(self.parse_number_str()?)
+      }
       b'I' if self.allow_non_finite_numbers && self.try_move_keyword("Infinity") => Token::Number("Infinity"),
       b'N' if self.allow_non_finite_numbers && self.try_move_keyword("NaN") => Token::Number("NaN"),
       b't' if self.try_move_keyword("true") => Token::Boolean(true),
@@ -162,7 +235,7 @@ impl<'a> Scanner<'a> {
       b'n' if self.try_move_keyword("null") => Token::Null,
       _ => self.parse_word()?,
     };
-    Ok(Some(token))
+    Ok(token)
   }
 
   #[cold]
@@ -210,7 +283,7 @@ impl<'a> Scanner<'a> {
     ParseError::new(range, kind, self.file_text)
   }
 
-  fn parse_string<const QUOTE: u8>(&mut self) -> Result<Token<'a>, ParseError> {
+  fn parse_string_inner<const QUOTE: u8>(&mut self) -> Result<Cow<'a, str>, ParseError> {
     let token_start = self.byte_index;
     let start = token_start + 1;
     let bytes = self.bytes;
@@ -227,7 +300,7 @@ impl<'a> Scanner<'a> {
         if cls == 1 {
           let s = &self.file_text[start..i];
           self.byte_index = i + 1;
-          return Ok(Token::String(Cow::Borrowed(s)));
+          return Ok(Cow::Borrowed(s));
         }
         if cls == 2 {
           return self.parse_string_escaped(token_start, QUOTE, i);
@@ -254,19 +327,19 @@ impl<'a> Scanner<'a> {
     token_start: usize,
     quote: u8,
     escape_index: usize,
-  ) -> Result<Token<'a>, ParseError> {
+  ) -> Result<Cow<'a, str>, ParseError> {
     let allow_extended_escapes = self.allow_extended_string_escapes;
-    crate::string::parse_string_from_escape(self, token_start, quote, escape_index, allow_extended_escapes)
-      .map(Token::String)
-      .map_err(|err| {
+    crate::string::parse_string_from_escape(self, token_start, quote, escape_index, allow_extended_escapes).map_err(
+      |err| {
         self.create_error_for_range(
           Range::new(err.byte_index, err.end_byte_index),
           ParseErrorKind::String(err.kind),
         )
-      })
+      },
+    )
   }
 
-  fn parse_number(&mut self) -> Result<Token<'a>, ParseError> {
+  fn parse_number_str(&mut self) -> Result<&'a str, ParseError> {
     let start_byte_index = self.byte_index;
     let bytes = self.bytes;
     let mut i = start_byte_index;
@@ -287,7 +360,7 @@ impl<'a> Scanner<'a> {
       }
       if !matches!(bytes.get(i), Some(b'.' | b'e' | b'E')) {
         self.byte_index = i;
-        return Ok(Token::Number(&self.file_text[start_byte_index..i]));
+        return Ok(&self.file_text[start_byte_index..i]);
       }
       self.byte_index = i;
       return self.parse_number_fraction_and_exponent(start_byte_index, false, false);
@@ -343,7 +416,7 @@ impl<'a> Scanner<'a> {
         if !self.allow_non_finite_numbers {
           return Err(self.create_error_for_current_token(ParseErrorKind::NonFiniteNumbersNotAllowed));
         }
-        return Ok(Token::Number(&self.file_text[start_byte_index..self.byte_index]));
+        return Ok(&self.file_text[start_byte_index..self.byte_index]);
       }
       _ => {
         self.byte_index = i;
@@ -362,7 +435,7 @@ impl<'a> Scanner<'a> {
 
   #[cold]
   #[inline(never)]
-  fn parse_hex_number(&mut self, start_byte_index: usize, has_unary_plus: bool) -> Result<Token<'a>, ParseError> {
+  fn parse_hex_number(&mut self, start_byte_index: usize, has_unary_plus: bool) -> Result<&'a str, ParseError> {
     let bytes = self.bytes;
     debug_assert!(matches!(bytes[self.byte_index], b'x' | b'X'));
     let mut i = self.byte_index + 1;
@@ -385,7 +458,7 @@ impl<'a> Scanner<'a> {
       return Err(self.create_error_for_current_char(ParseErrorKind::ExpectedDigit));
     }
 
-    Ok(Token::Number(&self.file_text[start_byte_index..i]))
+    Ok(&self.file_text[start_byte_index..i])
   }
 
   fn parse_number_fraction_and_exponent(
@@ -393,7 +466,7 @@ impl<'a> Scanner<'a> {
     start_byte_index: usize,
     has_unary_plus: bool,
     mut has_bare_decimal_point: bool,
-  ) -> Result<Token<'a>, ParseError> {
+  ) -> Result<&'a str, ParseError> {
     let bytes = self.bytes;
     let mut i = self.byte_index;
 
@@ -451,16 +524,21 @@ impl<'a> Scanner<'a> {
       return Err(self.create_error_for_current_token(ParseErrorKind::BareDecimalPointNumbersNotAllowed));
     }
 
-    Ok(Token::Number(&self.file_text[start_byte_index..i]))
+    Ok(&self.file_text[start_byte_index..i])
   }
 
   fn parse_comment_line(&mut self) -> Token<'a> {
+    let start_byte_index = self.byte_index + 2;
+    self.skip_comment_line();
+    Token::CommentLine(&self.file_text[start_byte_index..self.byte_index])
+  }
+
+  fn skip_comment_line(&mut self) {
     let bytes = self.bytes;
     let mut i = self.byte_index;
     debug_assert!(bytes[i] == b'/');
     debug_assert!(bytes[i + 1] == b'/');
     i += 2;
-    let start_byte_index = i;
 
     // scan byte-by-byte for \n or \r, which are ASCII and can never appear as UTF-8 continuation bytes;
     // U+2028 and U+2029 do not end the comment, matching other JSONC parsers
@@ -473,22 +551,28 @@ impl<'a> Scanner<'a> {
     }
 
     self.byte_index = i;
-    Token::CommentLine(&self.file_text[start_byte_index..i])
   }
 
   fn parse_comment_block(&mut self) -> Result<Token<'a>, ParseError> {
+    let start_byte_index = self.byte_index + 2;
+    self.skip_comment_block()?;
+    Ok(Token::CommentBlock(
+      &self.file_text[start_byte_index..self.byte_index - 2],
+    ))
+  }
+
+  fn skip_comment_block(&mut self) -> Result<(), ParseError> {
     let bytes = self.bytes;
     let mut i = self.byte_index;
     debug_assert!(bytes[i] == b'/');
     debug_assert!(bytes[i + 1] == b'*');
     i += 2;
-    let start_byte_index = i;
 
     // scan byte-by-byte for */; both are ASCII and safe to scan through UTF-8
     while i < bytes.len() {
       if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
         self.byte_index = i + 2;
-        return Ok(Token::CommentBlock(&self.file_text[start_byte_index..i]));
+        return Ok(());
       }
       i += 1;
     }

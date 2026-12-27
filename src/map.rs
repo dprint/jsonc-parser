@@ -191,6 +191,30 @@ impl<K: Hash + Eq, V> Map<K, V> {
       self.0.remove_entry(key)
     }
   }
+
+  pub(crate) fn remove_if<Q>(&mut self, key: &Q, predicate: impl FnOnce(&V) -> bool) -> Option<V>
+  where
+    K: Borrow<Q>,
+    Q: Hash + Eq + ?Sized,
+  {
+    #[cfg(feature = "preserve_order")]
+    {
+      let (index, _, value) = self.0.get_full(key)?;
+      if predicate(value) {
+        self.0.shift_remove_index(index).map(|(_, v)| v)
+      } else {
+        None
+      }
+    }
+    #[cfg(not(feature = "preserve_order"))]
+    {
+      if self.0.get(key).is_some_and(predicate) {
+        self.0.remove(key)
+      } else {
+        None
+      }
+    }
+  }
 }
 
 impl<K, V> Default for Map<K, V> {
@@ -611,13 +635,32 @@ impl_iter!(ValuesMut<'a, K, V>, &'a mut V, PhantomData);
 impl_iter!(IntoKeys<K, V>, K, PhantomData);
 impl_iter!(IntoValues<K, V>, V, PhantomData);
 
+// zero-sized BuildHasher backed by a single process-wide RandomState so Map doesn't
+// embed 16 bytes of RandomState or re-seed on every parsed object
+#[cfg(not(feature = "fast_hash"))]
+#[derive(Clone, Copy, Default)]
+struct ProcessRandomState;
+
+#[cfg(not(feature = "fast_hash"))]
+impl std::hash::BuildHasher for ProcessRandomState {
+  type Hasher = std::collections::hash_map::DefaultHasher;
+
+  #[inline]
+  fn build_hasher(&self) -> Self::Hasher {
+    static STATE: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+    STATE
+      .get_or_init(std::collections::hash_map::RandomState::new)
+      .build_hasher()
+  }
+}
+
 // the concrete backing map, selected by the enabled cargo features
 #[cfg(all(not(feature = "preserve_order"), not(feature = "fast_hash")))]
-type MapInner<K, V> = std::collections::HashMap<K, V>;
+type MapInner<K, V> = std::collections::HashMap<K, V, ProcessRandomState>;
 #[cfg(all(not(feature = "preserve_order"), feature = "fast_hash"))]
 type MapInner<K, V> = std::collections::HashMap<K, V, rustc_hash::FxBuildHasher>;
 #[cfg(all(feature = "preserve_order", not(feature = "fast_hash")))]
-type MapInner<K, V> = indexmap::IndexMap<K, V>;
+type MapInner<K, V> = indexmap::IndexMap<K, V, ProcessRandomState>;
 #[cfg(all(feature = "preserve_order", feature = "fast_hash"))]
 type MapInner<K, V> = indexmap::IndexMap<K, V, rustc_hash::FxBuildHasher>;
 

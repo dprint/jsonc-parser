@@ -37,13 +37,9 @@ impl<'a> From<Map<Cow<'a, str>, JsonValue<'a>>> for JsonObject<'a> {
 macro_rules! generate_take {
   ($self:ident, $name:ident, $value_type:ident) => {
     // check before removing so mismatched lookups don't disturb entry order under preserve_order
-    if matches!($self.0.get($name), Some(JsonValue::$value_type(_))) {
-      match $self.0.remove($name) {
-        Some(JsonValue::$value_type(value)) => Some(value),
-        _ => None,
-      }
-    } else {
-      None
+    match $self.0.remove_if($name, |v| matches!(v, JsonValue::$value_type(_))) {
+      Some(JsonValue::$value_type(value)) => Some(value),
+      _ => None,
     }
   };
 }

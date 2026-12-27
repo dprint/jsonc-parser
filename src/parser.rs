@@ -62,26 +62,23 @@ impl<'a> JsoncParser<'a> {
     }
   }
 
+  /// Skips whitespace and comments, returning the next non-trivia byte.
+  #[inline]
+  pub fn skip_trivia(&mut self) -> Result<Option<u8>, ParseError> {
+    debug_assert!(self.pending_token.is_none());
+    self.scanner.skip_trivia(self.allow_comments)
+  }
+
   /// Scans the next non-comment token. Returns a pending token if one
   /// was put back via `put_back`.
+  #[inline]
   pub fn scan(&mut self) -> Result<Option<Token<'a>>, ParseError> {
     if let Some(token) = self.pending_token.take() {
       return Ok(Some(token));
     }
-    loop {
-      match self.scanner.scan_next()? {
-        Some(Token::CommentLine(_) | Token::CommentBlock(_)) => {
-          if !self.allow_comments {
-            return Err(
-              self
-                .scanner
-                .create_error_for_current_token(ParseErrorKind::CommentsNotAllowed),
-            );
-          }
-          continue;
-        }
-        token => return Ok(token),
-      }
+    match self.skip_trivia()? {
+      Some(b) => self.scanner.scan_token_from_byte(b).map(Some),
+      None => Ok(None),
     }
   }
 
@@ -138,56 +135,105 @@ impl<'a> JsoncParser<'a> {
   /// Scans the next object entry (key or close brace), handling commas
   /// between entries. Pass `first = true` for the first entry.
   pub fn scan_object_entry(&mut self, first: bool) -> Result<Option<ObjectKey<'a>>, ParseError> {
+    debug_assert!(self.pending_token.is_none());
     if first {
-      let token = self.scan()?;
-      return self.object_key(token);
+      return match self.skip_trivia()? {
+        Some(b'"') => self
+          .scanner
+          .scan_double_quoted_string()
+          .map(|s| Some(ObjectKey::String(s))),
+        Some(b'}') => {
+          self.scanner.consume_byte();
+          Ok(None)
+        }
+        other => self.scan_object_key_slow(other),
+      };
     }
 
     let after_value_end = self.scanner.token_end();
-    let token = self.scan()?;
-    match token {
-      Some(Token::Comma) => {
-        let comma_range = Range::new(self.scanner.token_start(), self.scanner.token_end());
-        let token = self.scan()?;
-        let key = self.object_key(token)?;
-        if key.is_none() && !self.allow_trailing_commas {
-          return Err(
-            self
-              .scanner
-              .create_error_for_range(comma_range, ParseErrorKind::TrailingCommasNotAllowed),
-          );
-        }
-        Ok(key)
-      }
-      Some(ref token)
-        if !self.allow_missing_commas
-          && (matches!(token, Token::String(_)) || token.as_loose_property_name().is_some()) =>
-      {
-        let range = Range::new(after_value_end, after_value_end);
-        Err(
-          self
+    match self.skip_trivia()? {
+      Some(b',') => {
+        let comma_start = self.scanner.token_start();
+        self.scanner.consume_byte();
+        match self.skip_trivia()? {
+          Some(b'"') => self
             .scanner
-            .create_error_for_range(range, ParseErrorKind::ExpectedComma),
-        )
+            .scan_double_quoted_string()
+            .map(|s| Some(ObjectKey::String(s))),
+          Some(b'}') => {
+            self.scanner.consume_byte();
+            if !self.allow_trailing_commas {
+              return Err(self.scanner.create_error_for_range(
+                Range::new(comma_start, comma_start + 1),
+                ParseErrorKind::TrailingCommasNotAllowed,
+              ));
+            }
+            Ok(None)
+          }
+          other => self.scan_object_key_slow(other),
+        }
       }
-      token => self.object_key(token),
+      Some(b'}') => {
+        self.scanner.consume_byte();
+        Ok(None)
+      }
+      other => self.scan_object_entry_no_comma_slow(other, after_value_end),
     }
   }
 
   /// Scans an object property colon separator.
+  #[inline]
   pub fn scan_object_colon(&mut self) -> Result<(), ParseError> {
-    match self.scan()? {
-      Some(Token::Colon) => Ok(()),
-      _ => Err(
-        self
-          .scanner
-          .create_error_for_current_token(ParseErrorKind::ExpectedColonAfterObjectKey),
-      ),
+    debug_assert!(self.pending_token.is_none());
+    match self.skip_trivia()? {
+      Some(b':') => {
+        self.scanner.consume_byte();
+        Ok(())
+      }
+      other => self.scan_object_colon_slow(other),
+    }
+  }
+
+  /// After an array element, skips trivia and returns the next byte if another element follows,
+  /// or `None` after consuming `]`.
+  #[inline]
+  pub fn scan_array_next_byte_after_element(&mut self) -> Result<Option<u8>, ParseError> {
+    debug_assert!(self.pending_token.is_none());
+    let after_value_end = self.scanner.token_end();
+    match self.skip_trivia()? {
+      Some(b',') => {
+        let comma_start = self.scanner.token_start();
+        self.scanner.consume_byte();
+        match self.skip_trivia()? {
+          Some(b']') => {
+            self.scanner.consume_byte();
+            if !self.allow_trailing_commas {
+              return Err(self.scanner.create_error_for_range(
+                Range::new(comma_start, comma_start + 1),
+                ParseErrorKind::TrailingCommasNotAllowed,
+              ));
+            }
+            Ok(None)
+          }
+          Some(b) => Ok(Some(b)),
+          None => Err(
+            self
+              .scanner
+              .create_error_for_current_token(ParseErrorKind::UnterminatedArray),
+          ),
+        }
+      }
+      Some(b']') => {
+        self.scanner.consume_byte();
+        Ok(None)
+      }
+      other => self.scan_array_no_comma_slow(other, after_value_end),
     }
   }
 
   /// After an array element, scans for the comma/close-bracket and
   /// returns the next token.
+  #[cfg(feature = "serde")]
   pub fn scan_array_comma(&mut self) -> Result<Option<Token<'a>>, ParseError> {
     debug_assert!(self.pending_token.is_none(), "the previous value must be consumed");
     let after_value_end = self.scanner.token_end();
@@ -214,6 +260,82 @@ impl<'a> JsoncParser<'a> {
       }
       token => Ok(token),
     }
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn scan_object_key_slow(&mut self, byte: Option<u8>) -> Result<Option<ObjectKey<'a>>, ParseError> {
+    let token = match byte {
+      Some(b) => Some(self.scanner.scan_token_from_byte(b)?),
+      None => None,
+    };
+    self.object_key(token)
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn scan_object_entry_no_comma_slow(
+    &mut self,
+    byte: Option<u8>,
+    after_value_end: usize,
+  ) -> Result<Option<ObjectKey<'a>>, ParseError> {
+    let token = match byte {
+      Some(b) => Some(self.scanner.scan_token_from_byte(b)?),
+      None => None,
+    };
+    if let Some(ref token) = token
+      && !self.allow_missing_commas
+      && (matches!(token, Token::String(_)) || token.as_loose_property_name().is_some())
+    {
+      let range = Range::new(after_value_end, after_value_end);
+      return Err(
+        self
+          .scanner
+          .create_error_for_range(range, ParseErrorKind::ExpectedComma),
+      );
+    }
+    self.object_key(token)
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn scan_object_colon_slow(&mut self, byte: Option<u8>) -> Result<(), ParseError> {
+    if let Some(b) = byte {
+      let _ = self.scanner.scan_token_from_byte(b)?;
+    }
+    Err(
+      self
+        .scanner
+        .create_error_for_current_token(ParseErrorKind::ExpectedColonAfterObjectKey),
+    )
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn scan_array_no_comma_slow(&mut self, byte: Option<u8>, after_value_end: usize) -> Result<Option<u8>, ParseError> {
+    let Some(b) = byte else {
+      return Err(
+        self
+          .scanner
+          .create_error_for_current_token(ParseErrorKind::UnterminatedArray),
+      );
+    };
+    let saved_byte_index = self.scanner.token_start();
+    let token = self.scanner.scan_token_from_byte(b)?;
+    if !self.allow_missing_commas && token.is_value_start() {
+      let range = Range::new(after_value_end, after_value_end);
+      return Err(
+        self
+          .scanner
+          .create_error_for_range(range, ParseErrorKind::ExpectedComma),
+      );
+    }
+    if !token.is_value_start() {
+      return Err(self.unexpected_token_error(&token));
+    }
+    // missing commas allowed: rewind to the start of the value token so the caller parses it
+    self.scanner.rewind_to(saved_byte_index);
+    Ok(Some(b))
   }
 
   fn object_key(&self, token: Option<Token<'a>>) -> Result<Option<ObjectKey<'a>>, ParseError> {
