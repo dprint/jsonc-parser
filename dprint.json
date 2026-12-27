@@ -11,8 +11,8 @@
     "./benches/json"
   ],
   "plugins": [
-    "https://plugins.dprint.dev/markdown-0.22.1.wasm",
-    "https://plugins.dprint.dev/json-0.22.0.wasm",
+    "npm:@dprint/markdown@0.31.1",
+    "npm:@dprint/json@0.28.3",
     "npm:@dprint/rustfmt@0.7.1"
   ]
 }
