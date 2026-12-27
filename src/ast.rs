@@ -340,7 +340,6 @@ impl<'a> Object<'a> {
 /// Represents an object property (ex. `"prop": []`).
 #[derive(Debug, PartialEq, Clone)]
 pub struct ObjectProp<'a> {
-  pub range: Range,
   pub name: ObjectPropName<'a>,
   pub value: Value<'a>,
 }
@@ -480,16 +479,21 @@ macro_rules! impl_ranged_lifetime {
   };
 }
 
-impl_ranged_lifetime![
-  WordLit,
-  Object,
-  ObjectProp,
-  Array,
-  CommentLine,
-  CommentBlock,
-  NumberLit,
-  StringLit
-];
+impl_ranged_lifetime![WordLit, Object, Array, CommentLine, CommentBlock, NumberLit, StringLit];
+
+impl<'a> Ranged for ObjectProp<'a> {
+  fn range(&self) -> Range {
+    Range::new(self.name.start(), self.value.end())
+  }
+
+  fn start(&self) -> usize {
+    self.name.start()
+  }
+
+  fn end(&self) -> usize {
+    self.value.end()
+  }
+}
 
 impl<'a> Ranged for Value<'a> {
   fn range(&self) -> Range {

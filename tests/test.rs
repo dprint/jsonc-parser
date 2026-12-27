@@ -27,6 +27,10 @@ fn test_specs() {
     let expected_text = fs::read_to_string(&text_file_path).unwrap().replace("\r\n", "\n");
     // fs::write(&text_file_path, result_text.clone()).unwrap();
     assert_eq!(result_text.trim(), expected_text.trim());
+
+    let fast_result = parse_to_ast(&json_file_text, &CollectOptions::default(), &Default::default())
+      .expect("Expected no error on fast path.");
+    assert_eq!(fast_result.value, result.value);
   }
 }
 
@@ -166,7 +170,7 @@ fn object_prop_to_test_str(obj_prop: &ObjectProp) -> String {
   text.push_str("  \"type\": \"objectProp\",\n");
   text.push_str(&format!(
     "  {},\n",
-    range_to_test_str(obj_prop.range).replace("\n", "\n  ")
+    range_to_test_str(obj_prop.range()).replace("\n", "\n  ")
   ));
   text.push_str(&format!(
     "  \"name\": {},\n",
@@ -218,7 +222,7 @@ fn null_keyword_to_test_str(null_keyword: &NullKeyword) -> String {
   text
 }
 
-fn comments_to_test_str(comments: (&usize, &Rc<Vec<Comment>>)) -> String {
+fn comments_to_test_str(comments: (&usize, &Rc<[Comment]>)) -> String {
   let mut text = String::new();
   text.push_str("{\n");
   text.push_str(&format!("  \"pos\": {},\n", comments.0));
