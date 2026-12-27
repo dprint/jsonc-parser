@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798305021733,
+  "lastUpdate": 1798330413208,
   "repoUrl": "https://github.com/dprint/jsonc-parser",
   "entries": {
     "Benchmark": [
@@ -8551,6 +8551,102 @@ window.BENCHMARK_DATA = {
             "name": "tsconfig_json_value",
             "value": 5067.5,
             "range": "± 177.07",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dsherret@users.noreply.github.com",
+            "name": "David Sherret",
+            "username": "dsherret"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2f3acb85a7c81b67819e8630294a3a25b8e3caf2",
+          "message": "fix(serde): fix map key dispatch, float key overflow, and enum variant borrowing (#133)",
+          "timestamp": "2026-12-26T19:11:33-05:00",
+          "tree_id": "b2b0ac2f02bd41ddfda7116740bdb7d7f5ea504d",
+          "url": "https://github.com/dprint/jsonc-parser/commit/2f3acb85a7c81b67819e8630294a3a25b8e3caf2"
+        },
+        "date": 1798330412449,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "citm_catalog_json_large_ast",
+            "value": 35175500.9,
+            "range": "± 1967468.92",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_serde",
+            "value": 36679102.6,
+            "range": "± 772339.51",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_serde_value",
+            "value": 49214589.6,
+            "range": "± 948248.16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "citm_catalog_json_large_value",
+            "value": 30075634.8,
+            "range": "± 1270198.89",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "key_heavy_json_serde_struct",
+            "value": 11884647.3,
+            "range": "± 293619.91",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "key_heavy_json_value",
+            "value": 15442930.8,
+            "range": "± 1088190.15",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_ast",
+            "value": 23584.66,
+            "range": "± 298.01",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_serde_value",
+            "value": 50136.55,
+            "range": "± 700.59",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "package_json_value",
+            "value": 35864.44,
+            "range": "± 818.67",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_ast",
+            "value": 5213.1,
+            "range": "± 66.23",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_serde_value",
+            "value": 5161.29,
+            "range": "± 82",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "tsconfig_json_value",
+            "value": 5147.8,
+            "range": "± 63.73",
             "unit": "ns/iter"
           }
         ]
