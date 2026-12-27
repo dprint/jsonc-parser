@@ -35,6 +35,7 @@
 //! ```
 //!
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -138,58 +139,28 @@ macro_rules! add_parent_info_methods {
 
     /// Returns the indentation text if it can be determined.
     pub fn indent_text(&self) -> Option<String> {
-      indent_text(&self.clone().into())
+      self.arena().borrow().indent_text_cow(self.id()).map(Cow::into_owned)
     }
 
     /// Whether a blank line separates this node, and the comments written above it, from
     /// whatever came before them.
     pub fn has_blank_line_before(&self) -> bool {
-      has_blank_line_before(&self.clone().into())
+      self.arena().borrow().has_blank_line_before(self.id())
     }
 
     /// Gets the trailing comma token of the node, if it exists.
     pub fn trailing_comma(&self) -> Option<CstToken> {
-      find_trailing_comma(&self.clone().into())
+      let arena_ref = self.arena();
+      let arena = arena_ref.borrow();
+      let comma_id = arena.find_trailing_comma_id(self.id())?;
+      Some(CstToken(NodeHandle::new(arena_ref, comma_id)))
     }
 
     /// Infers if the node or appropriate ancestor uses trailing commas.
     pub fn uses_trailing_commas(&self) -> bool {
-      uses_trailing_commas(self.clone().into())
+      self.arena().borrow().uses_trailing_commas(self.id())
     }
   };
-}
-
-/// Whether a blank line separates the node, and the comments written above it, from what came
-/// before them.
-fn has_blank_line_before(node: &CstNode) -> bool {
-  has_blank_line(node.previous_siblings().take_while(|n| n.is_trivia()))
-}
-
-fn find_trailing_comma(node: &CstNode) -> Option<CstToken> {
-  for next_sibling in node.next_siblings() {
-    match next_sibling {
-      CstNode::Container(_) => return None,
-      CstNode::Leaf(leaf) => match leaf {
-        CstLeafNode::BooleanLit(_)
-        | CstLeafNode::NullKeyword(_)
-        | CstLeafNode::NumberLit(_)
-        | CstLeafNode::StringLit(_)
-        | CstLeafNode::WordLit(_) => return None,
-        CstLeafNode::Token(token) => {
-          if token.value() == ',' {
-            return Some(token);
-          } else {
-            return None;
-          }
-        }
-        CstLeafNode::Whitespace(_) | CstLeafNode::Newline(_) | CstLeafNode::Comment(_) => {
-          // skip over
-        }
-      },
-    }
-  }
-
-  None
 }
 
 macro_rules! impl_node_handle_traits {
@@ -329,59 +300,73 @@ impl CstNode {
 
   /// Comments that come before this one on the same line.
   pub fn leading_comments_same_line(&self) -> impl Iterator<Item = CstComment> {
-    self
-      .previous_siblings()
-      .take_while(|n| match n {
-        CstNode::Leaf(CstLeafNode::Whitespace(_)) => true,
-        CstNode::Leaf(CstLeafNode::Comment(comment)) => !comment_has_newline(comment),
-        _ => false,
-      })
-      .filter_map(|n| match n {
-        CstNode::Leaf(CstLeafNode::Comment(comment)) => Some(comment.clone()),
-        _ => None,
-      })
+    let arena_ref = self.arena();
+    let arena = arena_ref.borrow();
+    let mut comments = Vec::new();
+    if let Some(parent_info) = arena.parent_info(self.id()) {
+      let children = arena.children(parent_info.parent);
+      for &prev_id in children[..parent_info.child_index].iter().rev() {
+        match arena.nodes[prev_id.idx()].data {
+          NodeData::Whitespace(_) => {}
+          NodeData::Comment(_) if !arena.is_multiline_comment(prev_id) => {
+            comments.push(CstComment(NodeHandle::new(arena_ref, prev_id)));
+          }
+          _ => break,
+        }
+      }
+    }
+    comments.into_iter()
   }
 
   /// Comments that come after this one on the same line.
   ///
   /// Only returns owned trailing comments on the same line and not if owned by the next node.
   pub fn trailing_comments_same_line(&self) -> impl Iterator<Item = CstComment> {
+    let arena_ref = self.arena();
+    let arena = arena_ref.borrow();
     let mut comments = Vec::new();
-    let mut siblings = self.next_siblings();
-    while let Some(sibling) = siblings.next() {
-      match sibling {
-        CstNode::Leaf(CstLeafNode::Whitespace(_)) => {}
-        CstNode::Leaf(CstLeafNode::Newline(_)) => break,
-        CstNode::Leaf(CstLeafNode::Comment(comment)) => {
-          if comment_has_newline(&comment) {
-            // earlier single-line comments precede the embedded newline, while this comment is
-            // owned only if nothing non-trivia shares its closing line
-            let mut has_following_non_trivia = false;
-            for rest in siblings {
-              match rest {
-                CstNode::Leaf(CstLeafNode::Whitespace(_)) => {}
-                CstNode::Leaf(CstLeafNode::Newline(_)) => break,
-                CstNode::Leaf(CstLeafNode::Comment(next_comment)) => {
-                  if comment_has_newline(&next_comment) {
+    if let Some(parent_info) = arena.parent_info(self.id()) {
+      let children = arena.children(parent_info.parent);
+      let mut idx = parent_info.child_index + 1;
+      while idx < children.len() {
+        let sibling_id = children[idx];
+        match arena.nodes[sibling_id.idx()].data {
+          NodeData::Whitespace(_) => {
+            idx += 1;
+          }
+          NodeData::Newline(_) => break,
+          NodeData::Comment(_) => {
+            if arena.is_multiline_comment(sibling_id) {
+              // earlier single-line comments precede the embedded newline, while this comment is
+              // owned only if nothing non-trivia shares its closing line
+              let mut has_following_non_trivia = false;
+              for &rest_id in &children[idx + 1..] {
+                match arena.nodes[rest_id.idx()].data {
+                  NodeData::Whitespace(_) => {}
+                  NodeData::Newline(_) => break,
+                  NodeData::Comment(_) => {
+                    if arena.is_multiline_comment(rest_id) {
+                      break;
+                    }
+                  }
+                  _ => {
+                    has_following_non_trivia = true;
                     break;
                   }
                 }
-                _ => {
-                  has_following_non_trivia = true;
-                  break;
-                }
               }
+              if !has_following_non_trivia {
+                comments.push(CstComment(NodeHandle::new(arena_ref, sibling_id)));
+              }
+              break;
             }
-            if !has_following_non_trivia {
-              comments.push(comment);
-            }
+            comments.push(CstComment(NodeHandle::new(arena_ref, sibling_id)));
+            idx += 1;
+          }
+          _ => {
+            comments.clear();
             break;
           }
-          comments.push(comment);
-        }
-        _ => {
-          comments.clear();
-          break;
         }
       }
     }
@@ -751,10 +736,6 @@ impl CstContainerNode {
     }
   }
 
-  fn remove_child_set_no_parent(&self, index: usize) {
-    self.arena().borrow_mut().remove_child_set_no_parent(self.id(), index);
-  }
-
   /// Removes the node from the JSON.
   pub fn remove(self) {
     match self {
@@ -783,53 +764,15 @@ impl CstContainerNode {
     }
   }
 
+  #[cfg(test)]
   fn raw_append_child(&self, child: CstNode) {
     self.raw_insert_child(None, child);
   }
 
+  #[cfg(test)]
   fn raw_insert_child(&self, index: Option<&mut usize>, child: CstNode) {
     debug_assert!(Rc::ptr_eq(self.arena(), child.arena()));
     self.arena().borrow_mut().insert_child(self.id(), index, child.id());
-  }
-
-  /// Replaces every child of this container, reparenting the new children.
-  fn raw_set_children(&self, children: Vec<CstNode>) {
-    let child_ids = children
-      .into_iter()
-      .map(|child| {
-        debug_assert!(Rc::ptr_eq(self.arena(), child.arena()));
-        child.id()
-      })
-      .collect();
-    self.arena().borrow_mut().set_children(self.id(), child_ids);
-  }
-
-  fn raw_insert_children(&self, index: Option<&mut usize>, children: Vec<CstNode>) {
-    if children.is_empty() {
-      return;
-    }
-
-    let child_ids = children
-      .into_iter()
-      .map(|child| {
-        debug_assert!(Rc::ptr_eq(self.arena(), child.arena()));
-        child.id()
-      })
-      .collect();
-    self.arena().borrow_mut().insert_children(self.id(), index, child_ids);
-  }
-
-  fn raw_insert_value_with_internal_indent(
-    &self,
-    insert_index: Option<&mut usize>,
-    value: InsertValue,
-    style_info: &StyleInfo,
-    indents: &Indents,
-  ) {
-    self
-      .arena()
-      .borrow_mut()
-      .insert_value_with_internal_indent(self.id(), insert_index, value, style_info, indents);
   }
 
   /// Converts a CST container node to a `serde_json::Value`.
@@ -1005,35 +948,12 @@ impl CstRootNode {
 
   /// Computes the single indentation text of the file.
   pub fn single_indent_text(&self) -> Option<String> {
-    let root_value = self.value()?;
-    let root_indent = root_value.indent_text().unwrap_or_default();
-    for child in root_value.children_exclude_trivia_and_tokens() {
-      if let Some(child_indent) = child.indent_text()
-        && let Some(single_indent) = child_indent.strip_prefix(&root_indent)
-        && !single_indent.is_empty()
-      {
-        return Some(single_indent.to_string());
-      }
-    }
-    None
+    self.0.borrow().single_indent_text()
   }
 
   /// Newline kind used within the JSON text.
   pub fn newline_kind(&self) -> CstNewlineKind {
-    let arena = self.0.borrow();
-    let mut current_children: VecDeque<NodeId> = VecDeque::from([ROOT_NODE_ID]);
-    while let Some(container_id) = current_children.pop_front() {
-      for &child_id in arena.children(container_id) {
-        match arena.nodes[child_id.idx()].data {
-          NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
-            current_children.push_back(child_id);
-          }
-          NodeData::Newline(kind) => return kind,
-          _ => {}
-        }
-      }
-    }
-    CstNewlineKind::LineFeed
+    self.0.borrow().newline_kind()
   }
 
   /// Gets the root value found in the file.
@@ -1044,49 +964,7 @@ impl CstRootNode {
 
   /// Sets potentially replacing the root value found in the JSON document.
   pub fn set_value(&self, root_value: CstInputValue) {
-    let container: CstContainerNode = self.clone().into();
-    let style_info = StyleInfo {
-      newline_kind: self.newline_kind(),
-      uses_trailing_commas: uses_trailing_commas(self.clone().into()),
-    };
-    let mut indents = compute_indents(&self.clone().into());
-    let mut insert_index = if let Some(root_value) = self.value() {
-      let index = root_value.child_index();
-      root_value.remove_raw();
-      index
-    } else {
-      let children = self.children();
-      let mut index = match children.last() {
-        Some(CstNode::Leaf(CstLeafNode::Newline(_))) => children.len() - 1,
-        _ => children.len(),
-      };
-      let previous_node = if index == 0 { None } else { children.get(index - 1) };
-      if let Some(CstNode::Leaf(CstLeafNode::Comment(_))) = previous_node {
-        // insert a newline if the last node before is a comment
-        container.raw_insert_child(
-          Some(&mut index),
-          CstNewline::new(&self.0, style_info.newline_kind).into(),
-        );
-      }
-      if self.child_at_index(index).is_none() {
-        // insert a trailing newline
-        container.raw_insert_child(
-          Some(&mut index),
-          CstNewline::new(&self.0, style_info.newline_kind).into(),
-        );
-        index -= 1;
-      }
-      if let Some(line_indent) = indent_text_from_siblings(self.children()[..index].iter().rev().cloned(), true) {
-        indents.current_indent = line_indent;
-      }
-      index
-    };
-    container.raw_insert_value_with_internal_indent(
-      Some(&mut insert_index),
-      InsertValue::Value(root_value),
-      &style_info,
-      &indents,
-    );
+    self.0.borrow_mut().set_root_value(root_value);
   }
 
   /// Gets the root value if its an object.
@@ -1165,8 +1043,11 @@ impl CstRootNode {
   /// That will always be determined based on whether the file uses
   /// trailing commas or not, so it's probably best to do this last.
   pub fn set_trailing_commas(&self, mode: TrailingCommaMode) {
-    if let Some(CstNode::Container(container)) = self.value() {
-      set_trailing_commas(mode, container);
+    let mut arena = self.0.borrow_mut();
+    if let Some(value_id) = arena.root_value_id()
+      && arena.is_container(value_id)
+    {
+      arena.set_trailing_commas(mode, value_id);
     }
   }
 
@@ -1234,12 +1115,12 @@ impl CstStringLit {
 
   /// Replaces this node with a new value.
   pub fn replace_with(self, replacement: CstInputValue) -> Option<CstNode> {
-    replace_with(self.into(), InsertValue::Value(replacement))
+    replace_with(self.0, InsertValue::Value(replacement))
   }
 
   /// Removes the node from the JSON.
   pub fn remove(self) {
-    remove_comma_separated(self.into())
+    self.0.arena.borrow_mut().remove_comma_separated(self.0.id);
   }
 
   /// Converts a CST string literal to a `serde_json::Value`.
@@ -1275,12 +1156,12 @@ impl CstWordLit {
 
   /// Replaces this node with a new value.
   pub fn replace_with(self, replacement: CstInputValue) -> Option<CstNode> {
-    replace_with(self.into(), InsertValue::Value(replacement))
+    replace_with(self.0, InsertValue::Value(replacement))
   }
 
   /// Removes the node from the JSON.
   pub fn remove(self) {
-    remove_comma_separated(self.into())
+    self.0.arena.borrow_mut().remove_comma_separated(self.0.id);
   }
 }
 
@@ -1307,12 +1188,12 @@ impl CstNumberLit {
 
   /// Replaces this node with a new value.
   pub fn replace_with(self, replacement: CstInputValue) -> Option<CstNode> {
-    replace_with(self.into(), InsertValue::Value(replacement))
+    replace_with(self.0, InsertValue::Value(replacement))
   }
 
   /// Removes the node from the JSON.
   pub fn remove(self) {
-    remove_comma_separated(self.into())
+    self.0.arena.borrow_mut().remove_comma_separated(self.0.id);
   }
 
   /// Converts a CST number literal to a `serde_json::Value`.
@@ -1353,12 +1234,12 @@ impl CstBooleanLit {
 
   /// Replaces this node with a new value.
   pub fn replace_with(self, replacement: CstInputValue) -> Option<CstNode> {
-    replace_with(self.into(), InsertValue::Value(replacement))
+    replace_with(self.0, InsertValue::Value(replacement))
   }
 
   /// Removes the node from the JSON.
   pub fn remove(self) {
-    remove_comma_separated(self.into())
+    self.0.arena.borrow_mut().remove_comma_separated(self.0.id);
   }
 
   /// Converts a CST boolean literal to a `serde_json::Value`.
@@ -1377,12 +1258,12 @@ pub struct CstNullKeyword(NodeHandle);
 impl CstNullKeyword {
   /// Replaces this node with a new value.
   pub fn replace_with(self, replacement: CstInputValue) -> Option<CstNode> {
-    replace_with(self.into(), InsertValue::Value(replacement))
+    replace_with(self.0, InsertValue::Value(replacement))
   }
 
   /// Removes the node from the JSON.
   pub fn remove(self) {
-    remove_comma_separated(self.into())
+    self.0.arena.borrow_mut().remove_comma_separated(self.0.id);
   }
 
   /// Converts a CST null keyword to a `serde_json::Value`.
@@ -1440,10 +1321,7 @@ impl CstObject {
         CstNode::Container(CstContainerNode::Array(node)) => Some(node),
         _ => None,
       },
-      None => {
-        self.append(name, CstInputValue::Array(Vec::new()));
-        self.array_value(name)
-      }
+      None => self.append(name, CstInputValue::Array(Vec::new())).array_value(),
     }
   }
 
@@ -1454,10 +1332,10 @@ impl CstObject {
   pub fn array_value_or_set(&self, name: &str) -> CstArray {
     match self.get(name) {
       Some(prop) => prop.array_value_or_set(),
-      None => {
-        self.append(name, CstInputValue::Array(Vec::new()));
-        self.array_value(name).unwrap()
-      }
+      None => self
+        .append(name, CstInputValue::Array(Vec::new()))
+        .array_value()
+        .unwrap(),
     }
   }
 
@@ -1483,10 +1361,7 @@ impl CstObject {
         CstNode::Container(CstContainerNode::Object(node)) => Some(node),
         _ => None,
       },
-      None => {
-        self.append(name, CstInputValue::Object(Vec::new()));
-        self.object_value(name)
-      }
+      None => self.append(name, CstInputValue::Object(Vec::new())).object_value(),
     }
   }
 
@@ -1497,10 +1372,10 @@ impl CstObject {
   pub fn object_value_or_set(&self, name: &str) -> CstObject {
     match self.get(name) {
       Some(prop) => prop.object_value_or_set(),
-      None => {
-        self.append(name, CstInputValue::Object(Vec::new()));
-        self.object_value(name).unwrap()
-      }
+      None => self
+        .append(name, CstInputValue::Object(Vec::new()))
+        .object_value()
+        .unwrap(),
     }
   }
 
@@ -1544,28 +1419,28 @@ impl CstObject {
   }
 
   fn insert_or_append(&self, index: Option<usize>, prop_name: &str, value: CstInputValue) -> CstObjectProp {
-    let container = CstContainerNode::Object(self.clone());
-    // infer before ensure_multiline turns a single-line object into a multiline one without trailing commas
-    let uses_trailing_commas = uses_trailing_commas(container.clone().into());
-    let expanded_to_multiline = ensure_multiline(&container);
-    let properties: Vec<CstNode> = self.properties().into_iter().map(|c| c.into()).collect();
-    if expanded_to_multiline
-      && uses_trailing_commas
-      && let Some(last_prop) = properties.last()
-      && last_prop.trailing_comma().is_none()
-    {
-      let mut comma_index = last_prop.child_index() + 1;
-      container.raw_insert_child(Some(&mut comma_index), CstToken::new(self.arena(), ',').into());
-    }
-    insert_or_append_to_container(
-      &container,
-      properties,
-      index,
-      InsertValue::Property(prop_name, value),
-      uses_trailing_commas,
-    )
-    .as_object_prop()
-    .unwrap()
+    let inserted_id = {
+      let mut arena = self.0.arena.borrow_mut();
+      // infer before ensure_multiline turns a single-line object into a multiline one without trailing commas
+      let uses_trailing_commas = arena.uses_trailing_commas(self.0.id);
+      let expanded_to_multiline = arena.ensure_multiline(self.0.id);
+      if expanded_to_multiline
+        && uses_trailing_commas
+        && let Some(last_prop_id) = arena.last_container_item(self.0.id)
+        && arena.find_trailing_comma_id(last_prop_id).is_none()
+      {
+        let mut comma_index = arena.nodes[last_prop_id.idx()].child_index as usize + 1;
+        let comma = arena.alloc(NodeData::Token(','));
+        arena.insert_child(self.0.id, Some(&mut comma_index), comma);
+      }
+      arena.insert_or_append_to_container(
+        self.0.id,
+        index,
+        InsertValue::Property(prop_name, value),
+        uses_trailing_commas,
+      )
+    };
+    CstObjectProp(NodeHandle::new(&self.0.arena, inserted_id))
   }
 
   /// Sorts the properties of the object.
@@ -1614,22 +1489,22 @@ impl CstObject {
 
   /// Replaces this node with a new value.
   pub fn replace_with(self, replacement: CstInputValue) -> Option<CstNode> {
-    replace_with(self.into(), InsertValue::Value(replacement))
+    replace_with(self.0, InsertValue::Value(replacement))
   }
 
   /// Sets trailing commas on this object and all its descendants according to `mode`.
   pub fn set_trailing_commas(&self, mode: TrailingCommaMode) {
-    set_trailing_commas(mode, self.clone().into());
+    self.0.arena.borrow_mut().set_trailing_commas(mode, self.0.id);
   }
 
   /// Ensures the object spans multiple lines.
   pub fn ensure_multiline(&self) {
-    ensure_multiline(&self.clone().into());
+    self.0.arena.borrow_mut().ensure_multiline(self.0.id);
   }
 
   /// Removes the node from the JSON.
   pub fn remove(self) {
-    remove_comma_separated(self.into())
+    self.0.arena.borrow_mut().remove_comma_separated(self.0.id);
   }
 
   /// Converts a CST object to a `serde_json::Value`.
@@ -1694,24 +1569,7 @@ impl CstObjectProp {
   }
 
   pub fn set_value(&self, replacement: CstInputValue) {
-    let maybe_value = self.value();
-    let mut value_index = maybe_value
-      .as_ref()
-      .map(|v| v.child_index())
-      .unwrap_or_else(|| self.children().len());
-    let container: CstContainerNode = self.clone().into();
-    let indents = compute_indents(&container.clone().into());
-    let style_info = &StyleInfo {
-      newline_kind: container.root_node().map(|v| v.newline_kind()).unwrap_or_default(),
-      uses_trailing_commas: uses_trailing_commas(maybe_value.unwrap_or_else(|| container.clone().into())),
-    };
-    container.remove_child_set_no_parent(value_index);
-    container.raw_insert_value_with_internal_indent(
-      Some(&mut value_index),
-      InsertValue::Value(replacement),
-      style_info,
-      &indents,
-    );
+    self.0.arena.borrow_mut().set_object_prop_value(self.0.id, replacement);
   }
 
   /// Value of the object property.
@@ -1758,9 +1616,12 @@ impl CstObjectProp {
 
   /// Sibling object property coming before this one.
   pub fn previous_property(&self) -> Option<CstObjectProp> {
-    for sibling in self.previous_siblings() {
-      if let CstNode::Container(CstContainerNode::ObjectProp(prop)) = sibling {
-        return Some(prop);
+    let arena = self.0.arena.borrow();
+    let parent_info = arena.parent_info(self.0.id)?;
+    let children = arena.children(parent_info.parent);
+    for &prev_id in children[..parent_info.child_index].iter().rev() {
+      if matches!(arena.nodes[prev_id.idx()].data, NodeData::ObjectProp(_)) {
+        return Some(CstObjectProp(NodeHandle::new(&self.0.arena, prev_id)));
       }
     }
     None
@@ -1768,9 +1629,12 @@ impl CstObjectProp {
 
   /// Sibling object property coming after this one.
   pub fn next_property(&self) -> Option<CstObjectProp> {
-    for sibling in self.next_siblings() {
-      if let CstNode::Container(CstContainerNode::ObjectProp(prop)) = sibling {
-        return Some(prop);
+    let arena = self.0.arena.borrow();
+    let parent_info = arena.parent_info(self.0.id)?;
+    let children = arena.children(parent_info.parent);
+    for &next_id in &children[parent_info.child_index + 1..] {
+      if matches!(arena.nodes[next_id.idx()].data, NodeData::ObjectProp(_)) {
+        return Some(CstObjectProp(NodeHandle::new(&self.0.arena, next_id)));
       }
     }
     None
@@ -1778,12 +1642,12 @@ impl CstObjectProp {
 
   /// Replaces this node with a new value.
   pub fn replace_with(self, key: &str, replacement: CstInputValue) -> Option<CstNode> {
-    replace_with(self.into(), InsertValue::Property(key, replacement))
+    replace_with(self.0, InsertValue::Property(key, replacement))
   }
 
   /// Removes the node from the JSON.
   pub fn remove(self) {
-    remove_comma_separated(self.into())
+    self.0.arena.borrow_mut().remove_comma_separated(self.0.id);
   }
 
   /// Converts a CST object property to a `serde_json::Value`.
@@ -1797,15 +1661,15 @@ impl CstObjectProp {
   }
 
   fn replace_value_node(&self, existing: Option<CstNode>, replacement: CstNode) {
-    let container: CstContainerNode = self.clone().into();
+    debug_assert!(Rc::ptr_eq(&self.0.arena, replacement.arena()));
+    let mut arena = self.0.arena.borrow_mut();
     match existing {
       Some(node) => {
-        let mut index = node.child_index();
-        node.remove_raw();
-        container.raw_insert_child(Some(&mut index), replacement);
+        let index = arena.nodes[node.id().idx()].child_index as usize;
+        arena.replace_child_at(self.0.id, index, replacement.id());
       }
       None => {
-        container.raw_append_child(replacement);
+        arena.append_child(self.0.id, replacement.id());
       }
     }
   }
@@ -1955,34 +1819,31 @@ impl CstArray {
 
   /// Ensures the array spans multiple lines.
   pub fn ensure_multiline(&self) {
-    ensure_multiline(&self.clone().into());
+    self.0.arena.borrow_mut().ensure_multiline(self.0.id);
   }
 
   /// Sets trailing commas on this array and all its descendants according to `mode`.
   pub fn set_trailing_commas(&self, mode: TrailingCommaMode) {
-    set_trailing_commas(mode, self.clone().into());
+    self.0.arena.borrow_mut().set_trailing_commas(mode, self.0.id);
   }
 
   fn insert_or_append(&self, index: Option<usize>, value: CstInputValue) -> CstNode {
-    let container = CstContainerNode::Array(self.clone());
-    let uses_trailing_commas = uses_trailing_commas(container.clone().into());
-    insert_or_append_to_container(
-      &container,
-      self.elements(),
-      index,
-      InsertValue::Value(value),
-      uses_trailing_commas,
-    )
+    let inserted_id = {
+      let mut arena = self.0.arena.borrow_mut();
+      let uses_trailing_commas = arena.uses_trailing_commas(self.0.id);
+      arena.insert_or_append_to_container(self.0.id, index, InsertValue::Value(value), uses_trailing_commas)
+    };
+    self.0.arena.borrow().node(&self.0.arena, inserted_id)
   }
 
   /// Replaces this node with a new value.
   pub fn replace_with(self, replacement: CstInputValue) -> Option<CstNode> {
-    replace_with(self.into(), InsertValue::Value(replacement))
+    replace_with(self.0, InsertValue::Value(replacement))
   }
 
   /// Removes the node from the JSON.
   pub fn remove(self) {
-    remove_comma_separated(self.into())
+    self.0.arena.borrow_mut().remove_comma_separated(self.0.id);
   }
 
   /// Converts a CST array to a `serde_json::Value`.
@@ -2003,6 +1864,7 @@ pub struct CstToken(NodeHandle);
 impl_leaf_methods!(CstToken, Token);
 
 impl CstToken {
+  #[cfg(test)]
   fn new(arena: &ArenaRef, value: char) -> Self {
     let id = arena.borrow_mut().alloc(NodeData::Token(value));
     Self(NodeHandle::new(arena, id))
@@ -2039,6 +1901,7 @@ pub struct CstWhitespace(NodeHandle);
 impl_leaf_methods!(CstWhitespace, Whitespace);
 
 impl CstWhitespace {
+  #[cfg(test)]
   fn new(arena: &ArenaRef, value: String) -> Self {
     let id = {
       let mut arena = arena.borrow_mut();
@@ -2090,11 +1953,6 @@ pub struct CstNewline(NodeHandle);
 impl_leaf_methods!(CstNewline, Newline);
 
 impl CstNewline {
-  fn new(arena: &ArenaRef, kind: CstNewlineKind) -> Self {
-    let id = arena.borrow_mut().alloc(NodeData::Newline(kind));
-    Self(NodeHandle::new(arena, id))
-  }
-
   /// Whether this is a line feed (LF), carriage return line feed (CRLF), or carriage return (CR).
   pub fn kind(&self) -> CstNewlineKind {
     let arena = self.0.arena.borrow();
@@ -2653,7 +2511,7 @@ impl<'a> CstParser<'a> {
   fn source_text(&mut self, start: usize, end: usize) -> TextRef {
     let len = end - start;
     if let (Ok(start), Ok(len)) = (u32::try_from(start), u32::try_from(len))
-      && len != OWNED_TEXT_TAG
+      && len < STATIC_TEXT_TAG
     {
       TextRef { start, len }
     } else {
@@ -2739,7 +2597,7 @@ impl<'a> PropertySort<'a> {
   /// }"#);
   /// ```
   pub fn pin_comment_headers(mut self) -> Self {
-    self.options.header_rule = Some(Box::new(blank_line_header_rule));
+    self.options.header_rule = HeaderRule::BlankLine;
     self
   }
 
@@ -2762,9 +2620,9 @@ impl<'a> PropertySort<'a> {
   /// The rule must not change the object's children. Doing so leaves the sort with nothing safe to
   /// write back, so it gives up and leaves the object as the rule left it.
   pub fn pin_comment_headers_with(mut self, mut rule: impl FnMut(&CstObjectProp, &[CstComment]) -> usize + 'a) -> Self {
-    self.options.header_rule = Some(Box::new(move |element, comments| match element.as_object_prop() {
-      Some(prop) => rule(&prop, comments),
-      None => 0,
+    self.options.header_rule = HeaderRule::Custom(Box::new(move |element, comments| match element {
+      CstNode::Container(CstContainerNode::ObjectProp(prop)) => rule(prop, comments),
+      _ => 0,
     }));
     self
   }
@@ -2818,17 +2676,17 @@ impl<'a> PropertySort<'a> {
   /// isn't a property, which is only possible if the tree has been manipulated into holding
   /// something else, sorts above every property.
   pub fn by(self, mut compare: impl FnMut(&CstObjectProp, &CstObjectProp) -> Ordering) {
-    let object = self.object.clone().into();
-    sort_comma_separated_children(&object, self.options, |groups| {
-      groups.sort_by(|left, right| {
-        match (left.element.as_object_prop(), right.element.as_object_prop()) {
-          (Some(left), Some(right)) => compare(&left, &right),
-          // an object holds properties, so non-properties only appear if the tree was manipulated;
-          // ordering them before properties keeps the comparator transitive and matches `by_key`
-          (None, None) => Ordering::Equal,
-          (None, Some(_)) => Ordering::Less,
-          (Some(_), None) => Ordering::Greater,
-        }
+    sort_comma_separated_children(&self.object.0.arena, self.object.0.id, self.options, |groups| {
+      groups.sort_by(|left, right| match (&left.element, &right.element) {
+        (
+          CstNode::Container(CstContainerNode::ObjectProp(left)),
+          CstNode::Container(CstContainerNode::ObjectProp(right)),
+        ) => compare(left, right),
+        // an object holds properties, so non-properties only appear if the tree was manipulated;
+        // ordering them before properties keeps the comparator transitive and matches `by_key`
+        (CstNode::Container(CstContainerNode::ObjectProp(_)), _) => Ordering::Greater,
+        (_, CstNode::Container(CstContainerNode::ObjectProp(_))) => Ordering::Less,
+        _ => Ordering::Equal,
       })
     });
   }
@@ -2839,9 +2697,11 @@ impl<'a> PropertySort<'a> {
   /// holding something else, has no key and sorts above every property. Behaves like
   /// [`PropertySort::by`] in every other respect.
   pub fn by_key<K: Ord>(self, mut key: impl FnMut(&CstObjectProp) -> K) {
-    let object = self.object.clone().into();
-    sort_comma_separated_children(&object, self.options, |groups| {
-      groups.sort_by_cached_key(|group| group.element.as_object_prop().map(|prop| key(&prop)))
+    sort_comma_separated_children(&self.object.0.arena, self.object.0.id, self.options, |groups| {
+      groups.sort_by_cached_key(|group| match &group.element {
+        CstNode::Container(CstContainerNode::ObjectProp(prop)) => Some(key(prop)),
+        _ => None,
+      })
     });
   }
 }
@@ -2859,8 +2719,9 @@ impl<'a> ElementSort<'a> {
   /// Leaves a comment that heads a group of elements where it was written.
   ///
   /// Behaves like [`PropertySort::pin_comment_headers`].
-  pub fn pin_comment_headers(self) -> Self {
-    self.pin_comment_headers_with(blank_line_header_rule)
+  pub fn pin_comment_headers(mut self) -> Self {
+    self.options.header_rule = HeaderRule::BlankLine;
+    self
   }
 
   /// Decides for each element how much of what was written above it is a heading for what follows
@@ -2868,7 +2729,7 @@ impl<'a> ElementSort<'a> {
   ///
   /// Behaves like [`PropertySort::pin_comment_headers_with`].
   pub fn pin_comment_headers_with(mut self, rule: impl FnMut(&CstNode, &[CstComment]) -> usize + 'a) -> Self {
-    self.options.header_rule = Some(Box::new(rule));
+    self.options.header_rule = HeaderRule::Custom(Box::new(rule));
     self
   }
 
@@ -2884,8 +2745,7 @@ impl<'a> ElementSort<'a> {
   ///
   /// Behaves like [`PropertySort::by`].
   pub fn by(self, mut compare: impl FnMut(&CstNode, &CstNode) -> Ordering) {
-    let array = self.array.clone().into();
-    sort_comma_separated_children(&array, self.options, |groups| {
+    sort_comma_separated_children(&self.array.0.arena, self.array.0.id, self.options, |groups| {
       groups.sort_by(|left, right| compare(&left.element, &right.element))
     });
   }
@@ -2894,41 +2754,28 @@ impl<'a> ElementSort<'a> {
   ///
   /// Behaves like [`PropertySort::by_key`].
   pub fn by_key<K: Ord>(self, mut key: impl FnMut(&CstNode) -> K) {
-    let array = self.array.clone().into();
-    sort_comma_separated_children(&array, self.options, |groups| {
+    sort_comma_separated_children(&self.array.0.arena, self.array.0.id, self.options, |groups| {
       groups.sort_by_cached_key(|group| key(&group.element))
     });
   }
 }
 
+type HeaderRuleFn<'a> = Box<dyn FnMut(&CstNode, &[CstComment]) -> usize + 'a>;
+
 /// Decides how many of the comments written above an element stay where they are when it moves.
-type HeaderRule<'a> = Box<dyn FnMut(&CstNode, &[CstComment]) -> usize + 'a>;
+#[derive(Default)]
+enum HeaderRule<'a> {
+  #[default]
+  None,
+  BlankLine,
+  Custom(HeaderRuleFn<'a>),
+}
 
 /// What a sort does with the trivia it moves past, set through [`PropertySort`] and [`ElementSort`].
 #[derive(Default)]
 struct SortOptions<'a> {
-  header_rule: Option<HeaderRule<'a>>,
+  header_rule: HeaderRule<'a>,
   within_groups: bool,
-}
-
-impl SortOptions<'_> {
-  /// How many of `comments` stay where they were written rather than travelling with `element`.
-  fn pinned_comment_count(&mut self, element: &CstNode, comments: &[CstComment]) -> usize {
-    match &mut self.header_rule {
-      Some(rule) => rule(element, comments),
-      None => 0,
-    }
-  }
-}
-
-/// The rule [`PropertySort::pin_comment_headers`] and [`ElementSort::pin_comment_headers`] use: a
-/// comment with a blank line above it heads what follows rather than describing the first of them.
-fn blank_line_header_rule(element: &CstNode, comments: &[CstComment]) -> usize {
-  if element.has_blank_line_before() {
-    comments.len()
-  } else {
-    0
-  }
 }
 
 /// What sits between two elements and stays where it is, because it positions whatever comes next
@@ -2971,6 +2818,7 @@ struct SortableGroup {
   /// Inline trivia written directly before the element on its own line (such as a block comment).
   inline_leading: Range<usize>,
   element: CstNode,
+  element_id: NodeId,
   /// Whatever separates the element from its comma, the comma, and any comment written after that
   /// on the same line.
   trailing: Range<usize>,
@@ -2985,51 +2833,31 @@ struct SortableGroup {
 /// expected to sort them stably. Without [`SortOptions::within_groups`] there is a single group
 /// holding everything.
 fn sort_comma_separated_children(
-  container: &CstContainerNode,
+  arena_ref: &ArenaRef,
+  container_id: NodeId,
   mut options: SortOptions<'_>,
   mut sort: impl FnMut(&mut [SortableGroup]),
 ) {
-  let children = container.children();
-  // the surrounding tokens are what the elements sit between, so there's nothing to sort without them
-  if !has_surrounding_tokens(container, &children) {
-    return;
-  }
+  let children: Vec<NodeId> = {
+    let arena = arena_ref.borrow();
+    let current = arena.children(container_id);
+    // the surrounding tokens are what the elements sit between, so there's nothing to sort without them
+    if !arena.has_surrounding_tokens_in_slice(container_id, current) {
+      return;
+    }
+    current.to_vec()
+  };
   let region = &children[1..children.len() - 1];
 
   // Split the region into the groups that move and the separators that stay put. Each group is
   // preceded by exactly one separator, so the two line up.
   let mut separators: Vec<Separator> = Vec::new();
   let mut groups: Vec<SortableGroup> = Vec::new();
-  let mut index = 0;
-  let tail = loop {
-    let run_start = index;
-    while index < region.len() && !is_sortable_element(&region[index]) {
-      index += 1;
-    }
-    if index == region.len() {
-      // what follows the last element belongs to no element and stays where it is
-      break run_start..region.len();
-    }
-    let run = run_start..index;
-    let starts_group = has_blank_line(region[run.clone()].iter().cloned());
-    let (separator, leading) = split_separator(region, run, &region[index], starts_group, &mut options);
-    let original_indent = separator.indent.clone();
-    separators.push(separator);
-    let trailing = index + 1..trailing_run_end(region, index + 1);
-    groups.push(SortableGroup {
-      index: groups.len(),
-      starts_group,
-      leading_lines: leading.lines,
-      original_indent,
-      inline_leading: leading.inline,
-      element: region[index].clone(),
-      comma: region[trailing.clone()]
-        .iter()
-        .position(|n| n.is_comma())
-        .map(|at| trailing.start + at),
-      trailing: trailing.clone(),
-    });
-    index = trailing.end;
+  let tail = if matches!(options.header_rule, HeaderRule::Custom(_)) {
+    split_groups_with_custom_rule(arena_ref, region, &mut options, &mut separators, &mut groups)
+  } else {
+    let arena = arena_ref.borrow();
+    split_groups_fast(&arena, arena_ref, region, &options, &mut separators, &mut groups)
   };
 
   if groups.len() < 2 {
@@ -3046,19 +2874,12 @@ fn sort_comma_separated_children(
   } else {
     sort(&mut groups);
   }
+
+  let mut arena = arena_ref.borrow_mut();
   // Changing the container while the sort runs would leave the ranges worked out above pointing
   // at children that have moved, so writing them back would undo the change and detach whatever
   // the caller is holding.
-  let unchanged = {
-    let arena = container.arena().borrow();
-    let current = arena.children(container.id());
-    current.len() == children.len()
-      && current
-        .iter()
-        .zip(&children)
-        .all(|(&current_id, child)| current_id == child.id())
-  };
-  if !unchanged {
+  if arena.children(container_id) != children.as_slice() {
     return;
   }
   if groups
@@ -3073,30 +2894,32 @@ fn sort_comma_separated_children(
   // the element that follows, so it doesn't travel with a different element that sorted to the top
   if groups[0].index != 0 {
     let first_leading = &mut groups[0].leading_lines;
-    first_leading.start += leading_blank_line_len(&region[first_leading.clone()]);
+    first_leading.start += leading_blank_line_len(&arena, &region[first_leading.clone()]);
   }
 
-  let newline_kind = container
-    .root_node()
-    .map(|root| root.newline_kind())
-    .unwrap_or(CstNewlineKind::LineFeed);
-  let arena = container.arena();
+  let newline_kind = if arena.is_connected_to_root(container_id) {
+    arena.newline_kind()
+  } else {
+    CstNewlineKind::LineFeed
+  };
   let last_index = groups.len() - 1;
   let mut new_children = Vec::with_capacity(children.len());
-  new_children.push(children[0].clone());
+  new_children.push(children[0]);
   for (position, (separator, group)) in separators.into_iter().zip(groups).enumerate() {
     if !separator.starts_line && !group.leading_lines.is_empty() {
       // an inline slot cannot hold full-line leading trivia on the previous line, so break onto a
       // new line and copy the element's own line indentation as fresh whitespace nodes (the
       // original nodes belong to the element's original slot separator)
-      new_children.push(CstNewline::new(arena, newline_kind).into());
+      let nl = arena.alloc(NodeData::Newline(newline_kind));
+      new_children.push(nl);
       new_children.extend_from_slice(&region[group.leading_lines]);
-      for node in &region[group.original_indent] {
-        if let CstNode::Leaf(CstLeafNode::Whitespace(ws)) = node {
-          let value = ws.value();
-          if !value.is_empty() {
-            new_children.push(CstWhitespace::new(arena, value).into());
-          }
+      for &ws_id in &region[group.original_indent] {
+        if let NodeData::Whitespace(text_ref) = arena.nodes[ws_id.idx()].data
+          && !arena.text(text_ref).is_empty()
+        {
+          let copied = arena.copy_whitespace_text(text_ref);
+          let ws = arena.alloc(NodeData::Whitespace(copied));
+          new_children.push(ws);
         }
       }
     } else {
@@ -3105,10 +2928,10 @@ fn sort_comma_separated_children(
       new_children.extend_from_slice(&region[separator.indent]);
     }
     new_children.extend_from_slice(&region[group.inline_leading]);
-    new_children.push(group.element);
+    new_children.push(group.element_id);
     let wants_comma = position < last_index || ends_with_comma;
     push_trailing(
-      arena,
+      &mut arena,
       &mut new_children,
       region,
       group.trailing,
@@ -3117,30 +2940,193 @@ fn sort_comma_separated_children(
     );
   }
   new_children.extend_from_slice(&region[tail]);
-  new_children.push(children[children.len() - 1].clone());
-  restore_line_comment_line_ends(arena, &mut new_children, newline_kind);
-  container.raw_set_children(new_children);
+  new_children.push(children[children.len() - 1]);
+  restore_line_comment_line_ends(&mut arena, &mut new_children, newline_kind);
+  arena.set_children(container_id, new_children);
 }
 
-/// Whether the node is something an object or array holds rather than the punctuation and trivia
-/// written around it.
-fn is_sortable_element(node: &CstNode) -> bool {
-  !node.is_trivia() && !node.is_token()
+fn split_groups_fast(
+  arena: &CstArena,
+  arena_ref: &ArenaRef,
+  region: &[NodeId],
+  options: &SortOptions<'_>,
+  separators: &mut Vec<Separator>,
+  groups: &mut Vec<SortableGroup>,
+) -> Range<usize> {
+  let mut index = 0;
+  loop {
+    let run_start = index;
+    while index < region.len() && !arena.is_element(region[index]) {
+      index += 1;
+    }
+    if index == region.len() {
+      // what follows the last element belongs to no element and stays where it is
+      return run_start..region.len();
+    }
+    let run = run_start..index;
+    let starts_group = arena.has_blank_line_ids(region[run.clone()].iter().copied());
+    let (separator, leading) = split_separator_fast(arena, region, run, starts_group, options);
+    let original_indent = separator.indent.clone();
+    separators.push(separator);
+    let trailing = index + 1..trailing_run_end(arena, region, index + 1);
+    let element_id = region[index];
+    groups.push(SortableGroup {
+      index: groups.len(),
+      starts_group,
+      leading_lines: leading.lines,
+      original_indent,
+      inline_leading: leading.inline,
+      element: arena.node(arena_ref, element_id),
+      element_id,
+      comma: region[trailing.clone()]
+        .iter()
+        .position(|&id| arena.is_comma(id))
+        .map(|at| trailing.start + at),
+      trailing: trailing.clone(),
+    });
+    index = trailing.end;
+  }
+}
+
+fn split_groups_with_custom_rule(
+  arena_ref: &ArenaRef,
+  region: &[NodeId],
+  options: &mut SortOptions<'_>,
+  separators: &mut Vec<Separator>,
+  groups: &mut Vec<SortableGroup>,
+) -> Range<usize> {
+  let mut index = 0;
+  loop {
+    let (run_start, next_index) = {
+      let arena = arena_ref.borrow();
+      let run_start = index;
+      while index < region.len() && !arena.is_element(region[index]) {
+        index += 1;
+      }
+      (run_start, index)
+    };
+    if next_index == region.len() {
+      return run_start..region.len();
+    }
+    let run = run_start..next_index;
+    let element_id = region[next_index];
+    let (starts_group, element, maybe_split_inputs) = {
+      let arena = arena_ref.borrow();
+      let starts_group = arena.has_blank_line_ids(region[run.clone()].iter().copied());
+      let element = arena.node(arena_ref, element_id);
+      let nodes = &region[run.clone()];
+      let split_inputs = if let Some(first_newline) = nodes.iter().position(|&id| arena.is_newline(id)) {
+        let last_newline = nodes
+          .iter()
+          .rposition(|&id| arena.is_newline(id))
+          .expect("at least one newline exists");
+        let own_line_start = last_newline + 1;
+        let above_lines = &nodes[first_newline + 1..own_line_start];
+        let comments = if starts_group && options.within_groups {
+          None
+        } else {
+          Some(
+            above_lines
+              .iter()
+              .copied()
+              .filter(|&id| arena.is_comment(id))
+              .map(|id| CstComment(NodeHandle::new(arena_ref, id)))
+              .collect::<Vec<_>>(),
+          )
+        };
+        Some((first_newline, own_line_start, comments))
+      } else {
+        None
+      };
+      (starts_group, element, split_inputs)
+    };
+
+    let pinned_count = match (&mut options.header_rule, &maybe_split_inputs) {
+      (HeaderRule::Custom(rule), Some((_, _, Some(comments)))) => Some(rule(&element, comments)),
+      _ => None,
+    };
+
+    let (separator, leading, trailing, comma) = {
+      let arena = arena_ref.borrow();
+      let nodes = &region[run.clone()];
+      let (separator, leading) = match maybe_split_inputs {
+        None => {
+          let before = nodes.iter().take_while(|&&id| arena.is_whitespace(id)).count();
+          (
+            Separator {
+              before: run.start..run.start + before,
+              indent: run.end..run.end,
+              starts_line: false,
+            },
+            LeadingTrivia {
+              lines: run.end..run.end,
+              inline: run.start + before..run.end,
+            },
+          )
+        }
+        Some((first_newline, own_line_start, comments)) => {
+          let above_lines = &nodes[first_newline + 1..own_line_start];
+          let header_len = match (pinned_count, comments) {
+            (Some(pinned), Some(comments)) => header_len_for_pinned(&arena, above_lines, pinned, comments.len()),
+            _ => above_lines.len(),
+          };
+          let leading_start = first_newline + 1 + header_len;
+          let indent_len = nodes[own_line_start..]
+            .iter()
+            .take_while(|&&id| arena.is_whitespace(id))
+            .count();
+          let inline_start = own_line_start + indent_len;
+          (
+            Separator {
+              before: run.start..run.start + leading_start,
+              indent: run.start + own_line_start..run.start + inline_start,
+              starts_line: true,
+            },
+            LeadingTrivia {
+              lines: run.start + leading_start..run.start + own_line_start,
+              inline: run.start + inline_start..run.end,
+            },
+          )
+        }
+      };
+      let trailing = next_index + 1..trailing_run_end(&arena, region, next_index + 1);
+      let comma = region[trailing.clone()]
+        .iter()
+        .position(|&id| arena.is_comma(id))
+        .map(|at| trailing.start + at);
+      (separator, leading, trailing, comma)
+    };
+
+    let original_indent = separator.indent.clone();
+    separators.push(separator);
+    groups.push(SortableGroup {
+      index: groups.len(),
+      starts_group,
+      leading_lines: leading.lines,
+      original_indent,
+      inline_leading: leading.inline,
+      element,
+      element_id,
+      comma,
+      trailing: trailing.clone(),
+    });
+    index = trailing.end;
+  }
 }
 
 /// How much of the start of a run is blank lines, counting a line of nothing but whitespace as one.
 ///
 /// Stops at the first line holding anything, so the indentation in front of a comment is left for
 /// the comment rather than counted as a blank line of its own.
-fn leading_blank_line_len(run: &[CstNode]) -> usize {
+fn leading_blank_line_len(arena: &CstArena, run: &[NodeId]) -> usize {
   let mut len = 0;
   let mut index = 0;
   while index < run.len() {
     let mut end = index;
-    while end < run.len() && run[end].is_whitespace() {
+    while end < run.len() && arena.is_whitespace(run[end]) {
       end += 1;
     }
-    if end < run.len() && run[end].is_newline() {
+    if end < run.len() && arena.is_newline(run[end]) {
       index = end + 1;
       len = index;
     } else {
@@ -3148,25 +3134,6 @@ fn leading_blank_line_len(run: &[CstNode]) -> usize {
     }
   }
   len
-}
-
-/// Whether a run of trivia leaves a line empty, which is what marks a group boundary and what
-/// tells a comment heading a group from one describing the element beneath it.
-///
-/// Reads the same either way round, so the run may be walked forwards or backwards.
-fn has_blank_line(run: impl IntoIterator<Item = CstNode>) -> bool {
-  let mut ended_a_line = false;
-  for node in run {
-    if node.is_newline() {
-      if ended_a_line {
-        return true;
-      }
-      ended_a_line = true;
-    } else if !node.is_whitespace() {
-      ended_a_line = false;
-    }
-  }
-  false
 }
 
 /// Splits what was written between two elements into the separator, which stays where it is, and
@@ -3177,17 +3144,17 @@ fn has_blank_line(run: impl IntoIterator<Item = CstNode>) -> bool {
 /// position whatever comes next, so they belong to the slot rather than to either element. What
 /// sits between them came with the element that follows and travels with it, except for however
 /// much of it the sort's header rule says was written as a header for what comes next.
-fn split_separator(
-  region: &[CstNode],
+fn split_separator_fast(
+  arena: &CstArena,
+  region: &[NodeId],
   run: Range<usize>,
-  element: &CstNode,
   starts_group: bool,
-  options: &mut SortOptions<'_>,
+  options: &SortOptions<'_>,
 ) -> (Separator, LeadingTrivia) {
   let nodes = &region[run.clone()];
-  let Some(first_newline) = nodes.iter().position(|n| n.is_newline()) else {
+  let Some(first_newline) = nodes.iter().position(|&id| arena.is_newline(id)) else {
     // nothing indents anything on a single line, so all that is here is the space between the two
-    let before = nodes.iter().take_while(|n| n.is_whitespace()).count();
+    let before = nodes.iter().take_while(|&&id| arena.is_whitespace(id)).count();
     return (
       Separator {
         before: run.start..run.start + before,
@@ -3202,7 +3169,7 @@ fn split_separator(
   };
   let last_newline = nodes
     .iter()
-    .rposition(|n| n.is_newline())
+    .rposition(|&id| arena.is_newline(id))
     .expect("at least one newline exists");
   let own_line_start = last_newline + 1;
   let above_lines = &nodes[first_newline + 1..own_line_start];
@@ -3211,10 +3178,31 @@ fn split_separator(
     // boundary is not something an element sorts past, so none of it travels
     above_lines.len()
   } else {
-    header_len(above_lines, element, options)
+    match options.header_rule {
+      HeaderRule::None => 0,
+      HeaderRule::BlankLine => {
+        if !above_lines.iter().any(|&id| arena.is_comment(id))
+          || arena.has_blank_line_ids(
+            region[..run.end]
+              .iter()
+              .rev()
+              .copied()
+              .take_while(|&id| arena.is_trivia(id)),
+          )
+        {
+          above_lines.len()
+        } else {
+          leading_blank_line_len(arena, above_lines)
+        }
+      }
+      HeaderRule::Custom(_) => unreachable!(),
+    }
   };
   let leading_start = first_newline + 1 + header_len;
-  let indent_len = nodes[own_line_start..].iter().take_while(|n| n.is_whitespace()).count();
+  let indent_len = nodes[own_line_start..]
+    .iter()
+    .take_while(|&&id| arena.is_whitespace(id))
+    .count();
   let inline_start = own_line_start + indent_len;
   (
     Separator {
@@ -3234,39 +3222,27 @@ fn split_separator(
 ///
 /// The header runs up to the line the first comment that isn't part of it begins on, so that the
 /// blank line under a header stays with the header where it reads.
-fn header_len(leading: &[CstNode], element: &CstNode, options: &mut SortOptions<'_>) -> usize {
-  // the common sort sets no rule at all, and then nothing above an element ever stays
-  if options.header_rule.is_none() {
-    return 0;
-  }
-  let comments = leading
-    .iter()
-    .filter_map(|node| match node {
-      CstNode::Leaf(CstLeafNode::Comment(comment)) => Some(comment.clone()),
-      _ => None,
-    })
-    .collect::<Vec<_>>();
-  let pinned = options.pinned_comment_count(element, &comments);
-  if pinned >= comments.len() {
+fn header_len_for_pinned(arena: &CstArena, leading: &[NodeId], pinned: usize, total_comments: usize) -> usize {
+  if pinned >= total_comments {
     return leading.len();
   }
   // A blank line is how the container was laid out rather than something written with the element,
   // so it stays put whenever the caller is deciding what travels, even when no comment does.
-  let blank_lines = leading_blank_line_len(leading);
+  let blank_lines = leading_blank_line_len(arena, leading);
   if pinned == 0 {
     return blank_lines;
   }
   let first_travelling = leading
     .iter()
     .enumerate()
-    .filter(|(_, node)| node.is_comment())
+    .filter(|(_, id)| arena.is_comment(**id))
     .map(|(index, _)| index)
     .nth(pinned)
     .expect("a comment past the pinned ones, since fewer were pinned than there are");
   // back up to the start of that comment's line, so that a header never ends part way along one
   // and leaves what follows glued to it
   let mut split = first_travelling;
-  while split > 0 && !leading[split - 1].is_newline() {
+  while split > 0 && !arena.is_newline(leading[split - 1]) {
     split -= 1;
   }
   split.max(blank_lines)
@@ -3277,30 +3253,30 @@ fn header_len(leading: &[CstNode], element: &CstNode, options: &mut SortOptions<
 ///
 /// The comma comes along wherever the author put it, including on a later line, so that it can
 /// never be mistaken for something belonging to the element that follows.
-fn trailing_run_end(region: &[CstNode], start: usize) -> usize {
+fn trailing_run_end(arena: &CstArena, region: &[NodeId], start: usize) -> usize {
   let mut end = start;
-  for (index, node) in region.iter().enumerate().skip(start) {
-    if is_sortable_element(node) {
+  for (index, &id) in region.iter().enumerate().skip(start) {
+    if arena.is_element(id) {
       break;
-    } else if node.is_comma() {
+    } else if arena.is_comma(id) {
       end = index + 1;
       break;
     }
   }
   // a comment after that was written with the element too, but only when nothing else shares its line
-  if rest_of_line_is_trivia(region, end) {
-    for (index, node) in region.iter().enumerate().skip(end) {
-      if node.is_newline() {
+  if rest_of_line_is_trivia(arena, region, end) {
+    for (index, &id) in region.iter().enumerate().skip(end) {
+      if arena.is_newline(id) {
         break;
-      } else if is_multiline_comment(node) {
+      } else if arena.is_multiline_comment(id) {
         // a multiline block comment ends on a later line, so it belongs to this element only if
         // nothing non-trivia shares its closing line
-        if rest_of_line_is_trivia(region, index + 1) {
+        if rest_of_line_is_trivia(arena, region, index + 1) {
           end = index + 1;
         } else {
           break;
         }
-      } else if node.is_comment() {
+      } else if arena.is_comment(id) {
         end = index + 1;
       }
     }
@@ -3312,12 +3288,12 @@ fn trailing_run_end(region: &[CstNode], start: usize) -> usize {
 /// whether a comment there was written with what precedes it or with what follows.
 ///
 /// Stops at a newline or a multiline block comment, whose embedded newline ends the current line.
-fn rest_of_line_is_trivia(region: &[CstNode], start: usize) -> bool {
-  for node in &region[start..] {
-    if node.is_newline() || is_multiline_comment(node) {
+fn rest_of_line_is_trivia(arena: &CstArena, region: &[NodeId], start: usize) -> bool {
+  for &id in &region[start..] {
+    if arena.is_newline(id) || arena.is_multiline_comment(id) {
       return true;
     }
-    if !node.is_whitespace() && !node.is_comment() {
+    if !arena.is_whitespace(id) && !arena.is_comment(id) {
       return false;
     }
   }
@@ -3326,9 +3302,9 @@ fn rest_of_line_is_trivia(region: &[CstNode], start: usize) -> bool {
 
 /// Writes out what followed the element, with its comma added or dropped to suit its new position.
 fn push_trailing(
-  arena: &ArenaRef,
-  out: &mut Vec<CstNode>,
-  region: &[CstNode],
+  arena: &mut CstArena,
+  out: &mut Vec<NodeId>,
+  region: &[NodeId],
   trailing: Range<usize>,
   comma: Option<usize>,
   wants_comma: bool,
@@ -3337,14 +3313,14 @@ fn push_trailing(
     Some(comma) if !wants_comma => {
       let has_after = comma + 1 < trailing.end;
       let mut ws_before_start = comma;
-      while ws_before_start > trailing.start && region[ws_before_start - 1].is_whitespace() {
+      while ws_before_start > trailing.start && arena.is_whitespace(region[ws_before_start - 1]) {
         ws_before_start -= 1;
       }
       let mut ws_after_end = comma + 1;
-      while ws_after_end < trailing.end && region[ws_after_end].is_whitespace() {
+      while ws_after_end < trailing.end && arena.is_whitespace(region[ws_after_end]) {
         ws_after_end += 1;
       }
-      let after_newline = ws_before_start > trailing.start && region[ws_before_start - 1].is_newline();
+      let after_newline = ws_before_start > trailing.start && arena.is_newline(region[ws_before_start - 1]);
       // keep line indentation when trivia follows a line-leading comma, and drop the space that
       // offset the comma from that trivia instead
       let end = if !(after_newline && has_after) {
@@ -3361,7 +3337,7 @@ fn push_trailing(
       out.extend_from_slice(&region[after_start..trailing.end]);
     }
     None if wants_comma => {
-      out.push(CstToken::new(arena, ',').into());
+      out.push(arena.alloc(NodeData::Token(',')));
       out.extend_from_slice(&region[trailing]);
     }
     _ => out.extend_from_slice(&region[trailing]),
@@ -3372,16 +3348,16 @@ fn push_trailing(
 ///
 /// A line comment runs to the end of its line, so moving one can leave it in front of what used to
 /// come earlier, commenting out the next element or the closing token.
-fn restore_line_comment_line_ends(arena: &ArenaRef, children: &mut Vec<CstNode>, newline_kind: CstNewlineKind) {
+fn restore_line_comment_line_ends(arena: &mut CstArena, children: &mut Vec<NodeId>, newline_kind: CstNewlineKind) {
   let mut insert_after = Vec::new();
   let mut next_is_non_newline = false;
-  for (index, node) in children.iter().enumerate().rev() {
-    if is_line_comment(node) && next_is_non_newline {
+  for (index, &id) in children.iter().enumerate().rev() {
+    if arena.is_line_comment(id) && next_is_non_newline {
       insert_after.push(index);
     }
-    if node.is_newline() {
+    if arena.is_newline(id) {
       next_is_non_newline = false;
-    } else if !node.is_whitespace() {
+    } else if !arena.is_whitespace(id) {
       next_is_non_newline = true;
     }
   }
@@ -3391,294 +3367,19 @@ fn restore_line_comment_line_ends(arena: &ArenaRef, children: &mut Vec<CstNode>,
 
   let mut rebuilt = Vec::with_capacity(children.len() + insert_after.len());
   let mut next_insert = insert_after.pop();
-  for (index, node) in children.drain(..).enumerate() {
-    rebuilt.push(node);
+  for (index, id) in children.drain(..).enumerate() {
+    rebuilt.push(id);
     if next_insert == Some(index) {
-      rebuilt.push(CstNewline::new(arena, newline_kind).into());
+      rebuilt.push(arena.alloc(NodeData::Newline(newline_kind)));
       next_insert = insert_after.pop();
     }
   }
   *children = rebuilt;
 }
 
-fn is_line_comment(node: &CstNode) -> bool {
-  matches!(node, CstNode::Leaf(CstLeafNode::Comment(comment)) if comment.is_line_comment())
-}
-
-fn comment_has_newline(comment: &CstComment) -> bool {
-  comment.0.arena.borrow().node_text(comment.0.id).contains(['\n', '\r'])
-}
-
-fn is_multiline_comment(node: &CstNode) -> bool {
-  matches!(
-    node,
-    CstNode::Leaf(CstLeafNode::Comment(comment)) if comment_has_newline(comment)
-  )
-}
-
-fn remove_comma_separated(node: CstNode) {
-  fn first_non_trivia_same_line(start: &CstNode) -> Option<CstNode> {
-    for sibling in start.next_siblings() {
-      if sibling.is_newline() {
-        return None;
-      } else if !sibling.is_trivia() {
-        return Some(sibling);
-      }
-    }
-
-    None
-  }
-
-  let parent = node.parent();
-  let trailing_comma = node.trailing_comma();
-  let closing_token = parent
-    .as_ref()
-    .and_then(container_delimiter_tokens)
-    .map(|(_, close)| close);
-  let is_in_array_or_obj = closing_token.is_some();
-  let has_next_element = is_in_array_or_obj
-    && node
-      .next_siblings()
-      .find(|n| !n.is_trivia() && !n.is_comma())
-      .is_some_and(|n| n.token_char() != closing_token);
-  let comma_on_same_line = trailing_comma.is_none()
-    || !node
-      .next_siblings()
-      .take_while(|n| !n.is_comma())
-      .any(|n| n.is_newline());
-  let after_node = trailing_comma
-    .as_ref()
-    .map(|c| CstNode::from(c.clone()))
-    .unwrap_or_else(|| node.clone());
-  let next_same_line = first_non_trivia_same_line(&after_node);
-  let next_same_line_is_close =
-    is_in_array_or_obj && next_same_line.as_ref().is_some_and(|n| n.token_char() == closing_token);
-  let next_same_line_is_element = next_same_line.is_some() && !next_same_line_is_close;
-
-  let mut prev_trivia = Vec::new();
-  let mut prev_boundary = None;
-  for previous in node.previous_siblings() {
-    if previous.is_trivia()
-      && !previous.is_newline()
-      && !matches!(&previous, CstNode::Leaf(CstLeafNode::Comment(c)) if comment_has_newline(c))
-    {
-      prev_trivia.push(previous);
-    } else {
-      prev_boundary = Some(previous);
-      break;
-    }
-  }
-  let starts_own_line = match &prev_boundary {
-    Some(boundary) => boundary.is_newline(),
-    None => matches!(parent, Some(CstContainerNode::Root(_))),
-  };
-  let preserve_leading_indent = starts_own_line && comma_on_same_line && next_same_line_is_element;
-
-  let keep_separator_before_node = is_in_array_or_obj
-    && !preserve_leading_indent
-    && prev_boundary.as_ref().is_some_and(|n| !n.is_trivia() && !n.is_token())
-    && after_node
-      .next_sibling()
-      .is_some_and(|n| !n.is_trivia() && !n.is_token());
-
-  if preserve_leading_indent || keep_separator_before_node {
-    while prev_trivia.last().is_some_and(|n| n.is_whitespace()) {
-      prev_trivia.pop();
-    }
-  }
-  for previous in prev_trivia {
-    previous.remove_raw();
-  }
-
-  let mut found_newline = false;
-
-  // remove up to the trailing comma
-  if trailing_comma.is_some() {
-    let mut next_siblings = node.next_siblings();
-    for next in next_siblings.by_ref() {
-      let is_comma = next.is_comma();
-      if next.is_newline() {
-        found_newline = true;
-      }
-      next.remove_raw();
-      if is_comma {
-        break;
-      }
-    }
-  } else if is_in_array_or_obj && !has_next_element {
-    for previous in node.previous_siblings() {
-      if previous.is_comma() {
-        previous.remove();
-        break;
-      } else if !previous.is_trivia() {
-        break;
-      }
-    }
-  }
-
-  if preserve_leading_indent {
-    while let Some(next) = node.next_sibling()
-      && next.is_whitespace()
-    {
-      next.remove_raw();
-    }
-  } else if !found_newline && !next_same_line_is_element {
-    // remove owned trailing trivia on the line, and the newline only when the node started its own line
-    let mut next_siblings = node.next_siblings().peekable();
-    while let Some(sibling) = next_siblings.next() {
-      if sibling.is_trivia() {
-        if sibling.is_newline() {
-          if starts_own_line {
-            sibling.remove_raw();
-          }
-          break;
-        } else if sibling.is_whitespace() && next_siblings.peek().is_some_and(|n| !n.is_trivia()) {
-          break;
-        }
-        sibling.remove_raw();
-      } else {
-        break;
-      }
-    }
-  }
-
-  // prevent adjacent comma-less elements or properties from fusing into one token
-  if is_in_array_or_obj
-    && node.previous_sibling().is_some_and(|n| !n.is_trivia() && !n.is_token())
-    && node.next_sibling().is_some_and(|n| !n.is_trivia() && !n.is_token())
-    && let Some(parent) = &parent
-  {
-    let mut index = node.child_index();
-    parent.raw_insert_child(
-      Some(&mut index),
-      CstWhitespace::new(parent.arena(), " ".to_string()).into(),
-    );
-  }
-
-  node.remove_raw();
-
-  if let Some(parent) = parent {
-    match parent {
-      CstContainerNode::Root(n) => {
-        if n.children().iter().all(|c| c.is_whitespace() || c.is_newline()) {
-          n.clear_children();
-        }
-      }
-      CstContainerNode::Object(_) | CstContainerNode::Array(_) => {
-        let children = parent.children();
-        if children.len() > 2
-          && has_surrounding_tokens(&parent, &children)
-          && children[1..children.len() - 1]
-            .iter()
-            .all(|c| c.is_whitespace() || c.is_newline())
-        {
-          parent.raw_set_children(vec![children[0].clone(), children[children.len() - 1].clone()]);
-        }
-      }
-      CstContainerNode::ObjectProp(_) => {}
-    }
-  }
-}
-
-fn indent_text(node: &CstNode) -> Option<String> {
-  indent_text_from_siblings(node.previous_siblings(), node.parent().is_none_or(|p| p.is_root()))
-}
-
-fn indent_text_from_siblings(
-  previous_siblings: impl Iterator<Item = CstNode>,
-  allow_start_of_file: bool,
-) -> Option<String> {
-  let mut last_whitespace: Option<String> = None;
-  for previous_sibling in previous_siblings {
-    match previous_sibling {
-      CstNode::Container(_) => return None,
-      CstNode::Leaf(leaf) => match leaf {
-        CstLeafNode::Newline(_) => {
-          return last_whitespace.filter(|s| !s.is_empty());
-        }
-        CstLeafNode::Whitespace(whitespace) => {
-          last_whitespace = match last_whitespace {
-            Some(last_whitespace) => Some(format!("{}{}", whitespace.value(), last_whitespace)),
-            None => Some(whitespace.value()),
-          };
-        }
-        CstLeafNode::Comment(_) => {
-          last_whitespace = None;
-        }
-        _ => return None,
-      },
-    }
-  }
-  if !allow_start_of_file {
-    return None;
-  }
-  // a leading BOM at the start of the file is not indentation
-  let text = last_whitespace?;
-  let trimmed = text.trim_start_matches('\u{FEFF}');
-  if trimmed.is_empty() {
-    None
-  } else if trimmed.len() == text.len() {
-    Some(text)
-  } else {
-    Some(trimmed.to_string())
-  }
-}
-
-fn uses_trailing_commas(node: CstNode) -> bool {
-  fn container_uses_trailing_commas(node: &CstContainerNode) -> Option<bool> {
-    let last_element: CstNode = match node {
-      CstContainerNode::Object(object) => object.properties().pop()?.into(),
-      CstContainerNode::Array(array) => array.elements().pop()?,
-      CstContainerNode::Root(_) | CstContainerNode::ObjectProp(_) => return None,
-    };
-    if last_element.trailing_comma().is_some() {
-      Some(true)
-    } else if node.children().iter().any(|c| c.is_newline()) {
-      Some(false)
-    } else {
-      None
-    }
-  }
-
-  if let CstNode::Container(container) = &node {
-    let mut pending_nodes: VecDeque<CstContainerNode> = VecDeque::from([container.clone()]);
-    while let Some(current) = pending_nodes.pop_front() {
-      if let Some(result) = container_uses_trailing_commas(&current) {
-        return result;
-      }
-
-      for child in current.children() {
-        if let CstNode::Container(child) = child {
-          pending_nodes.push_back(child);
-        }
-      }
-    }
-  }
-
-  for ancestor in node.ancestors() {
-    if let Some(result) = container_uses_trailing_commas(&ancestor) {
-      return result;
-    }
-  }
-
-  false // default to false
-}
-
-fn replace_with(node: CstNode, replacement: InsertValue) -> Option<CstNode> {
-  let mut child_index = node.child_index();
-  let parent = node.parent()?;
-  let indents = if parent.is_object_prop() {
-    compute_indents(&parent.clone().into())
-  } else {
-    compute_indents(&node)
-  };
-  let style_info = StyleInfo {
-    newline_kind: parent.root_node().map(|r| r.newline_kind()).unwrap_or_default(),
-    uses_trailing_commas: uses_trailing_commas(node),
-  };
-  parent.remove_child_set_no_parent(child_index);
-  parent.raw_insert_value_with_internal_indent(Some(&mut child_index), replacement, &style_info, &indents);
-  parent.child_at_index(child_index - 1)
+fn replace_with(handle: NodeHandle, replacement: InsertValue) -> Option<CstNode> {
+  let new_id = handle.arena.borrow_mut().replace_node(handle.id, replacement)?;
+  Some(handle.arena.borrow().node(&handle.arena, new_id))
 }
 
 enum InsertValue<'a> {
@@ -3686,490 +3387,73 @@ enum InsertValue<'a> {
   Property(&'a str, CstInputValue),
 }
 
-fn insert_or_append_to_container(
-  container: &CstContainerNode,
-  elements: Vec<CstNode>,
-  index: Option<usize>,
-  value: InsertValue,
-  uses_trailing_commas: bool,
-) -> CstNode {
-  fn has_separating_newline(siblings: impl Iterator<Item = CstNode>) -> bool {
-    for sibling in siblings {
-      if sibling.is_newline() {
-        return true;
-      } else if sibling.is_trivia() {
-        continue;
-      } else {
-        break;
-      }
-    }
-    false
-  }
-
-  fn trailing_owned_comment_end(anchor: &CstNode) -> usize {
-    let mut current = anchor.clone();
-    while let Some(last) = current.trailing_comments_same_line().last() {
-      let multiline = comment_has_newline(&last);
-      current = last.into();
-      if !multiline {
-        break;
-      }
-    }
-    current.child_index() + 1
-  }
-
-  trim_inner_start_and_end_blanklines(container);
-
-  let children = container.children();
-  let index = index.unwrap_or(elements.len());
-  let index = std::cmp::min(index, elements.len());
-  let next_node = elements.get(index);
-  let previous_node = if index == 0 { None } else { elements.get(index - 1) };
-  let style_info = StyleInfo {
-    newline_kind: container.root_node().map(|r| r.newline_kind()).unwrap_or_default(),
-    uses_trailing_commas,
-  };
-  let indents = compute_indents(&container.clone().into());
-  let child_indents = elements
-    .first()
-    .map(compute_indents)
-    .unwrap_or_else(|| indents.indent());
-  let has_newline = children.iter().any(|child| child.is_newline());
-  let force_multiline = has_newline
-    || match &value {
-      InsertValue::Value(v) => v.force_multiline(),
-      InsertValue::Property(..) => true,
-    };
-  let arena = container.arena();
-  let mut insert_index: usize;
-  let inserted_node: CstNode;
-  if let Some(previous_node) = previous_node {
-    if previous_node.trailing_comma().is_none() {
-      let mut index = previous_node.child_index() + 1;
-      container.raw_insert_child(Some(&mut index), CstToken::new(arena, ',').into());
-    }
-
-    let trailing_comma: CstNode = previous_node.trailing_comma().unwrap().into();
-    insert_index = trailing_owned_comment_end(&trailing_comma);
-    if force_multiline {
-      container.raw_insert_children(
-        Some(&mut insert_index),
-        newline_and_indent(arena, style_info.newline_kind, &child_indents.current_indent),
-      );
-      container.raw_insert_value_with_internal_indent(Some(&mut insert_index), value, &style_info, &child_indents);
-      inserted_node = container.child_at_index(insert_index - 1).unwrap();
-    } else {
-      container.raw_insert_child(
-        Some(&mut insert_index),
-        CstWhitespace::new(arena, " ".to_string()).into(),
-      );
-      container.raw_insert_value_with_internal_indent(Some(&mut insert_index), value, &style_info, &child_indents);
-      inserted_node = container.child_at_index(insert_index - 1).unwrap();
-    }
-  } else {
-    let delimiters = container_delimiter_tokens(container);
-    insert_index = if elements.is_empty() {
-      let has_close = delimiters.is_some_and(|(_, close)| children.last().and_then(|c| c.token_char()) == Some(close));
-      if has_close {
-        children
-          .iter()
-          .rev()
-          .skip(1)
-          .take_while(|t| t.is_whitespace() || t.is_newline())
-          .last()
-          .or_else(|| children.last())
-          .map(|n| n.child_index())
-          .unwrap_or(0)
-      } else {
-        children
-          .iter()
-          .rev()
-          .take_while(|t| t.is_whitespace() || t.is_newline())
-          .last()
-          .map(|n| n.child_index())
-          .unwrap_or(children.len())
-      }
-    } else if delimiters.is_some_and(|(open, _)| children.first().and_then(|c| c.token_char()) == Some(open)) {
-      trailing_owned_comment_end(&children[0])
-    } else {
-      0
-    };
-    if force_multiline {
-      container.raw_insert_children(
-        Some(&mut insert_index),
-        newline_and_indent(arena, style_info.newline_kind, &child_indents.current_indent),
-      );
-      container.raw_insert_value_with_internal_indent(Some(&mut insert_index), value, &style_info, &child_indents);
-      inserted_node = container.child_at_index(insert_index - 1).unwrap();
-    } else {
-      container.raw_insert_value_with_internal_indent(Some(&mut insert_index), value, &style_info, &child_indents);
-      inserted_node = container.child_at_index(insert_index - 1).unwrap();
-    }
-  }
-
-  if next_node.is_some() {
-    container.raw_insert_child(Some(&mut insert_index), CstToken::new(arena, ',').into());
-
-    if force_multiline {
-      let comma_token = container.child_at_index(insert_index - 1).unwrap();
-      if !has_separating_newline(comma_token.next_siblings()) {
-        while let Some(next) = container.child_at_index(insert_index)
-          && next.is_whitespace()
-        {
-          next.remove_raw();
-        }
-        container.raw_insert_children(
-          Some(&mut insert_index),
-          newline_and_indent(arena, style_info.newline_kind, &child_indents.current_indent),
-        );
-      }
-    } else if !container
-      .child_at_index(insert_index)
-      .is_some_and(|n| n.is_whitespace())
-    {
-      container.raw_insert_child(
-        Some(&mut insert_index),
-        CstWhitespace::new(arena, " ".to_string()).into(),
-      );
-    }
-  } else {
-    if style_info.uses_trailing_commas && force_multiline {
-      container.raw_insert_child(Some(&mut insert_index), CstToken::new(arena, ',').into());
-    }
-    if elements.is_empty() && force_multiline {
-      while let Some(next) = container.child_at_index(insert_index)
-        && next.is_whitespace()
-      {
-        next.remove_raw();
-      }
-      if !has_separating_newline(container.child_at_index(insert_index - 1).unwrap().next_siblings()) {
-        container.raw_insert_children(
-          Some(&mut insert_index),
-          newline_and_indent(arena, style_info.newline_kind, &indents.current_indent),
-        );
-      }
-    }
-  }
-
-  inserted_node
-}
-
-fn set_trailing_commas(mode: TrailingCommaMode, container: CstContainerNode) {
-  let mut stack = vec![container];
-  while let Some(parent) = stack.pop() {
-    let elems_or_props: Vec<CstNode> = match &parent {
-      CstContainerNode::Object(object) => object.properties().into_iter().map(Into::into).collect(),
-      CstContainerNode::Array(array) => array.elements(),
-      CstContainerNode::Root(_) | CstContainerNode::ObjectProp(_) => continue,
-    };
-
-    // handle last element
-    if let Some(last) = elems_or_props.last() {
-      let should_have_trailing_comma = match mode {
-        TrailingCommaMode::Never => false,
-        TrailingCommaMode::IfMultiline => parent.children().iter().any(|c| c.is_newline()),
-      };
-      if should_have_trailing_comma {
-        if last.trailing_comma().is_none() {
-          let mut insert_index = last.child_index() + 1;
-          parent.raw_insert_child(Some(&mut insert_index), CstToken::new(parent.arena(), ',').into());
-        }
-      } else if let Some(trailing_comma) = last.trailing_comma() {
-        trailing_comma.remove();
-      }
-    }
-
-    // handle children
-    for element in elems_or_props.into_iter().rev() {
-      let maybe_prop_value = element.as_object_prop().and_then(|p| p.value());
-      if let CstNode::Container(child @ (CstContainerNode::Array(_) | CstContainerNode::Object(_))) =
-        maybe_prop_value.unwrap_or(element)
-      {
-        stack.push(child);
-      }
-    }
-  }
-}
-
-fn trim_inner_start_and_end_blanklines(node: &CstContainerNode) {
-  let children = node.children();
-  if !has_surrounding_tokens(node, &children) {
-    return;
-  }
-
-  let inner_end = children.len() - 1;
-  let mut i = 1;
-
-  // scan forward past the first newline, then mark immediately following blank lines
-  let mut front_remove = 0..0;
-  while i < inner_end && children[i].is_whitespace() {
-    i += 1;
-  }
-  if i < inner_end {
-    if children[i].is_newline() {
-      i += 1;
-      let start = i;
-      let mut end = i;
-      while i < inner_end {
-        if children[i].is_whitespace() {
-          i += 1;
-        } else if children[i].is_newline() {
-          i += 1;
-          end = i;
-        } else {
-          i += 1;
-          break;
-        }
-      }
-      front_remove = start..end;
-    } else {
-      i += 1;
-    }
-  }
-
-  // scan backward over the unconsumed remainder past the last newline, then mark preceding blank lines
-  let mut back_remove = 0..0;
-  let mut j = inner_end;
-  while j > i && children[j - 1].is_whitespace() {
-    j -= 1;
-  }
-  if j > i && children[j - 1].is_newline() {
-    j -= 1;
-    let end = j;
-    let mut start = j;
-    while j > i {
-      if children[j - 1].is_whitespace() {
-        j -= 1;
-      } else if children[j - 1].is_newline() {
-        j -= 1;
-        start = j;
-      } else {
-        break;
-      }
-    }
-    back_remove = start..end;
-  }
-
-  if front_remove.is_empty() && back_remove.is_empty() {
-    return;
-  }
-
-  let mut new_children = Vec::with_capacity(children.len() - front_remove.len() - back_remove.len());
-  for (index, child) in children.into_iter().enumerate() {
-    if !front_remove.contains(&index) && !back_remove.contains(&index) {
-      new_children.push(child);
-    }
-  }
-  node.raw_set_children(new_children);
-}
-
-fn ensure_multiline(container: &CstContainerNode) -> bool {
-  let children = container.children();
-  if !has_surrounding_tokens(container, &children) || children.iter().any(|c| c.is_newline()) {
-    return false;
-  }
-
-  let indents = compute_indents(&container.clone().into());
-  let child_indents = indents.indent();
-  let newline_kind = container
-    .root_node()
-    .map(|r| r.newline_kind())
-    .unwrap_or(CstNewlineKind::LineFeed);
-
-  let arena = container.arena();
-  let mut new_children = Vec::with_capacity(children.len() * 2 + 2);
-  let mut iter = children.into_iter();
-  let (Some(open), Some(close)) = (iter.next(), iter.next_back()) else {
-    return false;
-  };
-  new_children.push(open);
-
-  // insert a newline at the start of every part
-  while let Some(child) = iter.next() {
-    if child.is_whitespace() {
-      continue;
-    }
-
-    new_children.push(CstNewline::new(arena, newline_kind).into());
-    if !child_indents.current_indent.is_empty() {
-      new_children.push(CstWhitespace::new(arena, child_indents.current_indent.clone()).into());
-    }
-    new_children.push(child);
-
-    // consume the next tokens until the next comma
-    let mut trailing_whitespace = Vec::new();
-    for next_child in iter.by_ref() {
-      if next_child.is_whitespace() {
-        trailing_whitespace.push(next_child);
-      } else {
-        new_children.append(&mut trailing_whitespace);
-        let is_comma = next_child.token_char() == Some(',');
-        new_children.push(next_child);
-        if is_comma {
-          break;
-        }
-      }
-    }
-  }
-
-  // insert the last newline
-  new_children.push(CstNewline::new(arena, newline_kind).into());
-  if !indents.current_indent.is_empty() {
-    new_children.push(CstWhitespace::new(arena, indents.current_indent).into());
-  }
-  new_children.push(close);
-
-  container.raw_set_children(new_children);
-  true
-}
-
-/// Whether an object or array starts and ends with its opening and closing delimiter tokens.
-fn has_surrounding_tokens(container: &CstContainerNode, children: &[CstNode]) -> bool {
-  let Some((open, close)) = container_delimiter_tokens(container) else {
-    return false;
-  };
-  children.len() >= 2
-    && children.first().and_then(|c| c.token_char()) == Some(open)
-    && children.last().and_then(|c| c.token_char()) == Some(close)
-}
-
-fn container_delimiter_tokens(container: &CstContainerNode) -> Option<(char, char)> {
-  match container {
-    CstContainerNode::Object(_) => Some(('{', '}')),
-    CstContainerNode::Array(_) => Some(('[', ']')),
-    CstContainerNode::Root(_) | CstContainerNode::ObjectProp(_) => None,
-  }
-}
-
 #[derive(Debug)]
 struct Indents {
-  current_indent: String,
-  single_indent: String,
+  current_indent: Cow<'static, str>,
+  single_indent: Cow<'static, str>,
 }
 
 impl Indents {
   pub fn indent(&self) -> Indents {
+    let current_indent = match (self.current_indent.as_ref(), self.single_indent.as_ref()) {
+      ("", _) => self.single_indent.clone(),
+      (_, "") => self.current_indent.clone(),
+      ("  ", "  ") => Cow::Borrowed("    "),
+      ("    ", "  ") => Cow::Borrowed("      "),
+      ("      ", "  ") | ("    ", "    ") => Cow::Borrowed("        "),
+      ("\t", "\t") => Cow::Borrowed("\t\t"),
+      (cur, unit) => {
+        let mut combined = String::with_capacity(cur.len() + unit.len());
+        combined.push_str(cur);
+        combined.push_str(unit);
+        Cow::Owned(combined)
+      }
+    };
     Indents {
-      current_indent: format!("{}{}", self.current_indent, self.single_indent),
+      current_indent,
       single_indent: self.single_indent.clone(),
     }
   }
 }
 
-fn newline_and_indent(arena: &ArenaRef, newline_kind: CstNewlineKind, indent: &str) -> Vec<CstNode> {
-  if indent.is_empty() {
-    vec![CstNewline::new(arena, newline_kind).into()]
-  } else {
-    vec![
-      CstNewline::new(arena, newline_kind).into(),
-      CstWhitespace::new(arena, indent.to_string()).into(),
-    ]
+#[inline]
+fn intern_static_indent(s: &str) -> Cow<'static, str> {
+  match s {
+    "" => Cow::Borrowed(""),
+    "  " => Cow::Borrowed("  "),
+    "    " => Cow::Borrowed("    "),
+    "      " => Cow::Borrowed("      "),
+    "        " => Cow::Borrowed("        "),
+    "\t" => Cow::Borrowed("\t"),
+    "\t\t" => Cow::Borrowed("\t\t"),
+    _ => Cow::Owned(s.to_string()),
   }
 }
 
-fn compute_indents(node: &CstNode) -> Indents {
-  let mut indent_level = 0;
-  let effective_node_indent = node.indent_text().or_else(|| {
-    node
-      .parent()
-      .filter(|p| p.is_object_prop())
-      .and_then(|p| p.indent_text())
-  });
-  let mut stored_last_indent = effective_node_indent.clone();
-  let mut ancestors = node.ancestors().peekable();
-
-  while ancestors.peek().and_then(|p| p.as_object_prop()).is_some() {
-    ancestors.next();
+fn format_indent(base: &str, unit: &str, count: usize) -> Cow<'static, str> {
+  if count == 0 {
+    return intern_static_indent(base);
   }
-
-  while let Some(ancestor) = ancestors.next() {
-    if ancestor.is_root() {
-      break;
-    }
-
-    if ancestors.peek().and_then(|p| p.as_object_prop()).is_some() {
-      continue;
-    }
-
-    indent_level += 1;
-
-    if let Some(indent_text) = ancestor.indent_text() {
-      match stored_last_indent {
-        Some(last_indent) => {
-          if let Some(single_indent_text) = last_indent.strip_prefix(&indent_text)
-            && !single_indent_text.is_empty()
-          {
-            return Indents {
-              current_indent: format!("{}{}", last_indent, single_indent_text.repeat(indent_level - 1)),
-              single_indent: single_indent_text.to_string(),
-            };
-          }
-          stored_last_indent = None;
-        }
-        None => {
-          stored_last_indent = Some(indent_text);
-        }
-      }
-    } else {
-      stored_last_indent = None;
+  if base.is_empty() {
+    match (unit, count) {
+      ("  ", 1) => return Cow::Borrowed("  "),
+      ("  ", 2) => return Cow::Borrowed("    "),
+      ("  ", 3) => return Cow::Borrowed("      "),
+      ("  ", 4) => return Cow::Borrowed("        "),
+      ("    ", 1) => return Cow::Borrowed("    "),
+      ("    ", 2) => return Cow::Borrowed("        "),
+      ("\t", 1) => return Cow::Borrowed("\t"),
+      ("\t", 2) => return Cow::Borrowed("\t\t"),
+      _ if count == 1 => return intern_static_indent(unit),
+      _ => {}
     }
   }
-
-  let root_node = node.root_node();
-  let root_indent = root_node
-    .as_ref()
-    .and_then(|r| r.value())
-    .and_then(|v| v.indent_text())
-    .unwrap_or_default();
-
-  if indent_level == 1
-    && let Some(indent_text) = effective_node_indent
-  {
-    let single_indent = indent_text
-      .strip_prefix(&root_indent)
-      .filter(|s| !s.is_empty())
-      .map(|s| s.to_string())
-      .or_else(|| discover_root_single_indent(root_node.as_ref(), &root_indent))
-      .unwrap_or_else(|| "  ".to_string());
-    return Indents {
-      current_indent: indent_text,
-      single_indent,
-    };
+  let mut result = String::with_capacity(base.len() + unit.len() * count);
+  result.push_str(base);
+  for _ in 0..count {
+    result.push_str(unit);
   }
-
-  // try to discover the single indent level by looking at the root node's children
-  if let Some(single_indent) = discover_root_single_indent(root_node.as_ref(), &root_indent) {
-    return Indents {
-      current_indent: format!("{}{}", root_indent, single_indent.repeat(indent_level)),
-      single_indent,
-    };
-  }
-
-  // assume two space indentation
-  let single_indent = "  ";
-  Indents {
-    current_indent: format!("{}{}", root_indent, single_indent.repeat(indent_level)),
-    single_indent: single_indent.to_string(),
-  }
-}
-
-fn discover_root_single_indent(root_node: Option<&CstRootNode>, root_indent: &str) -> Option<String> {
-  let root_node = root_node?;
-  if let Some(single_indent) = root_node.single_indent_text() {
-    return Some(single_indent);
-  }
-  // fall back to indented comments in an otherwise empty root container
-  let root_value = root_node.value()?;
-  for child in root_value.children() {
-    if child.is_comment()
-      && let Some(child_indent) = child.indent_text()
-      && let Some(single_indent) = child_indent.strip_prefix(root_indent)
-      && !single_indent.is_empty()
-    {
-      return Some(single_indent.to_string());
-    }
-  }
-  None
+  Cow::Owned(result)
 }
 
 struct AncestorIterator {
@@ -4245,6 +3529,8 @@ impl Iterator for PreviousSiblingIterator {
 const ROOT_NODE_ID: NodeId = NodeId(0);
 const NO_PARENT: u32 = u32::MAX;
 const OWNED_TEXT_TAG: u32 = u32::MAX;
+const STATIC_TEXT_TAG: u32 = u32::MAX - 1;
+const STATIC_TEXTS: &[&str] = &[" ", "  ", "    ", "      ", "        ", "\t", "\t\t"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NodeId(u32);
@@ -4279,8 +3565,9 @@ impl NodeHandle {
   }
 }
 
-/// Compact 8-byte reference to either a slice of `CstArena::source` (`len != OWNED_TEXT_TAG`)
-/// or an index into `CstArena::owned_texts` (`len == OWNED_TEXT_TAG`, index in `start`).
+/// Compact 8-byte reference to a slice of `CstArena::source` (`len < STATIC_TEXT_TAG`),
+/// a shared entry in `STATIC_TEXTS` (`len == STATIC_TEXT_TAG`), or an index into
+/// `CstArena::owned_texts` (`len == OWNED_TEXT_TAG`).
 #[derive(Clone, Copy)]
 struct TextRef {
   start: u32,
@@ -4400,12 +3687,46 @@ impl CstArena {
   }
 
   #[inline]
-  fn text(&self, text_ref: TextRef) -> &str {
-    if text_ref.len == OWNED_TEXT_TAG {
-      &self.owned_texts[text_ref.start as usize]
+  fn alloc_whitespace(&mut self, value: &str) -> TextRef {
+    let static_idx = match value {
+      " " => Some(0),
+      "  " => Some(1),
+      "    " => Some(2),
+      "      " => Some(3),
+      "        " => Some(4),
+      "\t" => Some(5),
+      "\t\t" => Some(6),
+      _ => None,
+    };
+    if let Some(idx) = static_idx {
+      TextRef {
+        start: idx,
+        len: STATIC_TEXT_TAG,
+      }
     } else {
+      self.alloc_text(value.to_string())
+    }
+  }
+
+  #[inline]
+  fn copy_whitespace_text(&mut self, text_ref: TextRef) -> TextRef {
+    if text_ref.len < OWNED_TEXT_TAG {
+      text_ref
+    } else {
+      let cloned = self.owned_texts[text_ref.start as usize].clone();
+      self.alloc_text(cloned)
+    }
+  }
+
+  #[inline]
+  fn text(&self, text_ref: TextRef) -> &str {
+    if text_ref.len < STATIC_TEXT_TAG {
       let start = text_ref.start as usize;
       &self.source[start..start + text_ref.len as usize]
+    } else if text_ref.len == OWNED_TEXT_TAG {
+      &self.owned_texts[text_ref.start as usize]
+    } else {
+      STATIC_TEXTS[text_ref.start as usize]
     }
   }
 
@@ -4467,6 +3788,14 @@ impl CstArena {
   }
 
   #[inline]
+  fn is_container(&self, id: NodeId) -> bool {
+    matches!(
+      self.nodes[id.idx()].data,
+      NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_)
+    )
+  }
+
+  #[inline]
   fn is_trivia(&self, id: NodeId) -> bool {
     matches!(
       self.nodes[id.idx()].data,
@@ -4480,8 +3809,92 @@ impl CstArena {
   }
 
   #[inline]
+  fn is_whitespace(&self, id: NodeId) -> bool {
+    matches!(self.nodes[id.idx()].data, NodeData::Whitespace(_))
+  }
+
+  #[inline]
+  fn is_newline(&self, id: NodeId) -> bool {
+    matches!(self.nodes[id.idx()].data, NodeData::Newline(_))
+  }
+
+  #[inline]
+  fn is_comment(&self, id: NodeId) -> bool {
+    matches!(self.nodes[id.idx()].data, NodeData::Comment(_))
+  }
+
+  #[inline]
+  fn is_line_comment(&self, id: NodeId) -> bool {
+    matches!(self.nodes[id.idx()].data, NodeData::Comment(t) if self.text(t).starts_with("//"))
+  }
+
+  #[inline]
+  fn is_multiline_comment(&self, id: NodeId) -> bool {
+    matches!(
+      self.nodes[id.idx()].data,
+      NodeData::Comment(t) if self.text(t).as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
+    )
+  }
+
+  #[inline]
+  fn is_comma(&self, id: NodeId) -> bool {
+    matches!(self.nodes[id.idx()].data, NodeData::Token(','))
+  }
+
+  #[inline]
+  fn token_char(&self, id: NodeId) -> Option<char> {
+    match self.nodes[id.idx()].data {
+      NodeData::Token(c) => Some(c),
+      _ => None,
+    }
+  }
+
+  #[inline]
   fn is_element(&self, id: NodeId) -> bool {
     !self.is_trivia(id) && !self.is_token(id)
+  }
+
+  #[inline]
+  fn container_delimiter_tokens(&self, id: NodeId) -> Option<(char, char)> {
+    match self.nodes[id.idx()].data {
+      NodeData::Object(_) => Some(('{', '}')),
+      NodeData::Array(_) => Some(('[', ']')),
+      _ => None,
+    }
+  }
+
+  #[inline]
+  fn has_surrounding_tokens(&self, container_id: NodeId) -> bool {
+    self.has_surrounding_tokens_in_slice(container_id, self.children(container_id))
+  }
+
+  #[inline]
+  fn has_surrounding_tokens_in_slice(&self, container_id: NodeId, children: &[NodeId]) -> bool {
+    let Some((open, close)) = self.container_delimiter_tokens(container_id) else {
+      return false;
+    };
+    children.len() >= 2
+      && self.token_char(children[0]) == Some(open)
+      && self.token_char(children[children.len() - 1]) == Some(close)
+  }
+
+  #[inline]
+  fn is_container_item(&self, is_object: bool, child_id: NodeId) -> bool {
+    if is_object {
+      matches!(self.nodes[child_id.idx()].data, NodeData::ObjectProp(_))
+    } else {
+      self.is_element(child_id)
+    }
+  }
+
+  fn last_container_item(&self, container_id: NodeId) -> Option<NodeId> {
+    let is_object = matches!(self.nodes[container_id.idx()].data, NodeData::Object(_));
+    self
+      .children(container_id)
+      .iter()
+      .rev()
+      .copied()
+      .find(|&id| self.is_container_item(is_object, id))
   }
 
   fn is_connected_to_root(&self, mut id: NodeId) -> bool {
@@ -4587,6 +4000,10 @@ impl CstArena {
 
   fn prop_value_id(&self, prop_id: NodeId) -> Option<NodeId> {
     let (name_index, _) = self.prop_name_index_and_id(prop_id)?;
+    self.prop_value_id_after(prop_id, name_index)
+  }
+
+  fn prop_value_id_after(&self, prop_id: NodeId, name_index: usize) -> Option<NodeId> {
     let mut children = self.children(prop_id)[name_index + 1..].iter().copied();
 
     // first, skip over the colon token
@@ -4615,6 +4032,458 @@ impl CstArena {
     None
   }
 
+  #[cfg(feature = "serde_json")]
+  fn prop_decoded_name_and_value_id(&self, prop_id: NodeId) -> Option<(String, NodeId)> {
+    let (name_index, name_id) = self.prop_name_index_and_id(prop_id)?;
+    let value_id = self.prop_value_id_after(prop_id, name_index)?;
+    let name = match self.nodes[name_id.idx()].data {
+      NodeData::StringLit(text_ref) => crate::string::parse_string(self.text(text_ref))
+        .ok()
+        .map(|s| s.into_owned())?,
+      NodeData::WordLit(text_ref) => self.text(text_ref).to_string(),
+      _ => return None,
+    };
+    Some((name, value_id))
+  }
+
+  fn newline_kind(&self) -> CstNewlineKind {
+    let root_children = self.children(ROOT_NODE_ID);
+    let mut first_container: Option<NodeId> = None;
+    let mut container_count = 0usize;
+    for &child_id in root_children {
+      match self.nodes[child_id.idx()].data {
+        NodeData::Newline(kind) => return kind,
+        NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
+          if first_container.is_none() {
+            first_container = Some(child_id);
+          }
+          container_count += 1;
+        }
+        _ => {}
+      }
+    }
+
+    let Some(first_id) = first_container else {
+      return CstNewlineKind::LineFeed;
+    };
+
+    // fast path: a normal document has a single root value container; scan it directly before
+    // allocating a BFS queue
+    if container_count == 1 {
+      let mut has_nested = false;
+      for &child_id in self.children(first_id) {
+        match self.nodes[child_id.idx()].data {
+          NodeData::Newline(kind) => return kind,
+          NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
+            has_nested = true;
+          }
+          _ => {}
+        }
+      }
+      if !has_nested {
+        return CstNewlineKind::LineFeed;
+      }
+    }
+
+    let mut queue: VecDeque<NodeId> = VecDeque::new();
+    if container_count == 1 {
+      for &child_id in self.children(first_id) {
+        if self.is_container(child_id) {
+          queue.push_back(child_id);
+        }
+      }
+    } else {
+      for &child_id in root_children {
+        if self.is_container(child_id) {
+          queue.push_back(child_id);
+        }
+      }
+    }
+
+    while let Some(container_id) = queue.pop_front() {
+      for &child_id in self.children(container_id) {
+        match self.nodes[child_id.idx()].data {
+          NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
+            queue.push_back(child_id);
+          }
+          NodeData::Newline(kind) => return kind,
+          _ => {}
+        }
+      }
+    }
+    CstNewlineKind::LineFeed
+  }
+
+  fn find_trailing_comma_index(&self, children: &[NodeId], index: usize) -> Option<usize> {
+    for (offset, &sibling_id) in children[index + 1..].iter().enumerate() {
+      match self.nodes[sibling_id.idx()].data {
+        NodeData::Token(',') => return Some(index + 1 + offset),
+        NodeData::Whitespace(_) | NodeData::Newline(_) | NodeData::Comment(_) => {}
+        _ => return None,
+      }
+    }
+    None
+  }
+
+  fn find_trailing_comma_id(&self, node_id: NodeId) -> Option<NodeId> {
+    let parent_info = self.parent_info(node_id)?;
+    let children = self.children(parent_info.parent);
+    let comma_idx = self.find_trailing_comma_index(children, parent_info.child_index)?;
+    Some(children[comma_idx])
+  }
+
+  fn has_blank_line_ids(&self, run: impl IntoIterator<Item = NodeId>) -> bool {
+    let mut ended_a_line = false;
+    for id in run {
+      if self.is_newline(id) {
+        if ended_a_line {
+          return true;
+        }
+        ended_a_line = true;
+      } else if !self.is_whitespace(id) {
+        ended_a_line = false;
+      }
+    }
+    false
+  }
+
+  fn has_blank_line_before(&self, id: NodeId) -> bool {
+    let Some(parent_info) = self.parent_info(id) else {
+      return false;
+    };
+    let siblings = &self.children(parent_info.parent)[..parent_info.child_index];
+    self.has_blank_line_ids(siblings.iter().rev().copied().take_while(|&sid| self.is_trivia(sid)))
+  }
+
+  fn indent_text_cow(&self, id: NodeId) -> Option<Cow<'_, str>> {
+    let parent_info = self.parent_info(id)?;
+    let siblings = &self.children(parent_info.parent)[..parent_info.child_index];
+    let allow_start_of_file = matches!(self.nodes[parent_info.parent.idx()].data, NodeData::Root(_));
+    self.indent_text_from_rev_siblings(siblings.iter().rev().copied(), allow_start_of_file)
+  }
+
+  fn indent_text_from_rev_siblings(
+    &self,
+    rev_siblings: impl Iterator<Item = NodeId>,
+    allow_start_of_file: bool,
+  ) -> Option<Cow<'_, str>> {
+    let mut last_whitespace: Option<Cow<'_, str>> = None;
+    for prev_id in rev_siblings {
+      match self.nodes[prev_id.idx()].data {
+        NodeData::Newline(_) => {
+          return last_whitespace.filter(|s| !s.is_empty());
+        }
+        NodeData::Whitespace(text_ref) => {
+          let ws = self.text(text_ref);
+          last_whitespace = match last_whitespace {
+            Some(existing) => {
+              let mut combined = String::with_capacity(ws.len() + existing.len());
+              combined.push_str(ws);
+              combined.push_str(&existing);
+              Some(Cow::Owned(combined))
+            }
+            None => Some(Cow::Borrowed(ws)),
+          };
+        }
+        NodeData::Comment(_) => {
+          last_whitespace = None;
+        }
+        _ => return None,
+      }
+    }
+    if !allow_start_of_file {
+      return None;
+    }
+    // a leading BOM at the start of the file is not indentation
+    let text = last_whitespace?;
+    let trimmed = text.trim_start_matches('\u{FEFF}');
+    if trimmed.is_empty() {
+      None
+    } else if trimmed.len() == text.len() {
+      Some(text)
+    } else {
+      match text {
+        Cow::Borrowed(b) => Some(Cow::Borrowed(b.trim_start_matches('\u{FEFF}'))),
+        Cow::Owned(_) => Some(Cow::Owned(trimmed.to_string())),
+      }
+    }
+  }
+
+  fn single_indent_text_cow(&self) -> Option<Cow<'static, str>> {
+    let root_value_id = self.root_value_id()?;
+    if !self.is_container(root_value_id) {
+      return None;
+    }
+    let root_indent = self.indent_text_cow(root_value_id).unwrap_or_default();
+    for &child_id in self.children(root_value_id) {
+      if !self.is_element(child_id) {
+        continue;
+      }
+      if let Some(child_indent) = self.indent_text_cow(child_id)
+        && let Some(single_indent) = child_indent.strip_prefix(root_indent.as_ref())
+        && !single_indent.is_empty()
+      {
+        return Some(intern_static_indent(single_indent));
+      }
+    }
+    None
+  }
+
+  fn single_indent_text(&self) -> Option<String> {
+    self.single_indent_text_cow().map(Cow::into_owned)
+  }
+
+  fn discover_root_single_indent(&self, root_indent: &str) -> Option<Cow<'static, str>> {
+    if let Some(single_indent) = self.single_indent_text_cow() {
+      return Some(single_indent);
+    }
+    // fall back to indented comments in an otherwise empty root container
+    let root_value_id = self.root_value_id()?;
+    if !self.is_container(root_value_id) {
+      return None;
+    }
+    for &child_id in self.children(root_value_id) {
+      if self.is_comment(child_id)
+        && let Some(child_indent) = self.indent_text_cow(child_id)
+        && let Some(single_indent) = child_indent.strip_prefix(root_indent)
+        && !single_indent.is_empty()
+      {
+        return Some(intern_static_indent(single_indent));
+      }
+    }
+    None
+  }
+
+  fn compute_indents(&self, node_id: NodeId) -> Indents {
+    let mut indent_level = 0usize;
+    let effective_node_indent = self.indent_text_cow(node_id).or_else(|| {
+      let parent_id = self.parent_info(node_id)?.parent;
+      if matches!(self.nodes[parent_id.idx()].data, NodeData::ObjectProp(_)) {
+        self.indent_text_cow(parent_id)
+      } else {
+        None
+      }
+    });
+    let mut stored_last_indent = effective_node_indent.clone();
+
+    let mut cur = node_id;
+    let mut next_ancestor = self.parent_info(cur).map(|p| p.parent);
+    while let Some(anc) = next_ancestor
+      && matches!(self.nodes[anc.idx()].data, NodeData::ObjectProp(_))
+    {
+      cur = anc;
+      next_ancestor = self.parent_info(anc).map(|p| p.parent);
+    }
+
+    let mut reached_root = cur == ROOT_NODE_ID;
+    while let Some(ancestor) = next_ancestor {
+      if ancestor == ROOT_NODE_ID {
+        reached_root = true;
+        break;
+      }
+      next_ancestor = self.parent_info(ancestor).map(|p| p.parent);
+
+      if let Some(parent_of_ancestor) = next_ancestor
+        && matches!(self.nodes[parent_of_ancestor.idx()].data, NodeData::ObjectProp(_))
+      {
+        continue;
+      }
+
+      indent_level += 1;
+
+      if let Some(indent_text) = self.indent_text_cow(ancestor) {
+        match stored_last_indent {
+          Some(last_indent) => {
+            if let Some(single_indent_text) = last_indent.strip_prefix(indent_text.as_ref())
+              && !single_indent_text.is_empty()
+            {
+              return Indents {
+                current_indent: format_indent(&last_indent, single_indent_text, indent_level - 1),
+                single_indent: intern_static_indent(single_indent_text),
+              };
+            }
+            stored_last_indent = None;
+          }
+          None => {
+            stored_last_indent = Some(indent_text);
+          }
+        }
+      } else {
+        stored_last_indent = None;
+      }
+    }
+
+    let root_indent = if reached_root {
+      self
+        .root_value_id()
+        .and_then(|v| self.indent_text_cow(v))
+        .unwrap_or_default()
+    } else {
+      Cow::Borrowed("")
+    };
+
+    if indent_level == 1
+      && let Some(indent_text) = effective_node_indent
+    {
+      let single_indent = indent_text
+        .strip_prefix(root_indent.as_ref())
+        .filter(|s| !s.is_empty())
+        .map(intern_static_indent)
+        .or_else(|| {
+          if reached_root {
+            self.discover_root_single_indent(root_indent.as_ref())
+          } else {
+            None
+          }
+        })
+        .unwrap_or(Cow::Borrowed("  "));
+      return Indents {
+        current_indent: intern_static_indent(&indent_text),
+        single_indent,
+      };
+    }
+
+    // try to discover the single indent level by looking at the root node's children
+    if reached_root && let Some(single_indent) = self.discover_root_single_indent(root_indent.as_ref()) {
+      return Indents {
+        current_indent: format_indent(root_indent.as_ref(), &single_indent, indent_level),
+        single_indent,
+      };
+    }
+
+    // assume two space indentation
+    let single_indent = Cow::Borrowed("  ");
+    Indents {
+      current_indent: format_indent(root_indent.as_ref(), &single_indent, indent_level),
+      single_indent,
+    }
+  }
+
+  fn container_uses_trailing_commas(&self, container_id: NodeId) -> Option<bool> {
+    let is_object = match self.nodes[container_id.idx()].data {
+      NodeData::Object(_) => true,
+      NodeData::Array(_) => false,
+      _ => return None,
+    };
+    let children = self.children(container_id);
+    let last_idx = children
+      .iter()
+      .rposition(|&cid| self.is_container_item(is_object, cid))?;
+    if self.find_trailing_comma_index(children, last_idx).is_some() {
+      Some(true)
+    } else if children.iter().any(|&cid| self.is_newline(cid)) {
+      Some(false)
+    } else {
+      None
+    }
+  }
+
+  fn uses_trailing_commas(&self, node_id: NodeId) -> bool {
+    if self.is_container(node_id) {
+      if let Some(result) = self.container_uses_trailing_commas(node_id) {
+        return result;
+      }
+      let mut pending: VecDeque<NodeId> = VecDeque::new();
+      for &child_id in self.children(node_id) {
+        if self.is_container(child_id) {
+          pending.push_back(child_id);
+        }
+      }
+      while let Some(current_id) = pending.pop_front() {
+        if let Some(result) = self.container_uses_trailing_commas(current_id) {
+          return result;
+        }
+        for &child_id in self.children(current_id) {
+          if self.is_container(child_id) {
+            pending.push_back(child_id);
+          }
+        }
+      }
+    }
+
+    let mut cur = node_id;
+    while let Some(parent_info) = self.parent_info(cur) {
+      if let Some(result) = self.container_uses_trailing_commas(parent_info.parent) {
+        return result;
+      }
+      cur = parent_info.parent;
+    }
+
+    false
+  }
+
+  fn has_separating_newline_in_slice(&self, slice: &[NodeId]) -> bool {
+    for &id in slice {
+      if self.is_newline(id) {
+        return true;
+      } else if !self.is_trivia(id) {
+        return false;
+      }
+    }
+    false
+  }
+
+  fn trailing_owned_comment_end(&self, container_id: NodeId, anchor_idx: usize) -> usize {
+    let children = self.children(container_id);
+    let mut end = anchor_idx + 1;
+    let mut idx = end;
+    let mut last_comment_idx: Option<usize> = None;
+    while idx < children.len() {
+      let cid = children[idx];
+      match self.nodes[cid.idx()].data {
+        NodeData::Whitespace(_) => {
+          idx += 1;
+        }
+        NodeData::Newline(_) => {
+          if let Some(c_idx) = last_comment_idx {
+            end = c_idx + 1;
+          }
+          return end;
+        }
+        NodeData::Comment(_) => {
+          if self.is_multiline_comment(cid) {
+            let mut has_following_non_trivia = false;
+            for &rest_id in &children[idx + 1..] {
+              match self.nodes[rest_id.idx()].data {
+                NodeData::Whitespace(_) => {}
+                NodeData::Newline(_) => break,
+                NodeData::Comment(_) => {
+                  if self.is_multiline_comment(rest_id) {
+                    break;
+                  }
+                }
+                _ => {
+                  has_following_non_trivia = true;
+                  break;
+                }
+              }
+            }
+            if !has_following_non_trivia {
+              end = idx + 1;
+              last_comment_idx = None;
+              idx += 1;
+              continue;
+            } else {
+              if let Some(c_idx) = last_comment_idx {
+                end = c_idx + 1;
+              }
+              return end;
+            }
+          }
+          last_comment_idx = Some(idx);
+          idx += 1;
+        }
+        _ => {
+          return end;
+        }
+      }
+    }
+    if let Some(c_idx) = last_comment_idx {
+      end = c_idx + 1;
+    }
+    end
+  }
+
   fn reindex_children_from(&mut self, parent_id: NodeId, start: usize) {
     let list_idx = self.children_list_idx(parent_id);
     let children = &self.children_lists[list_idx];
@@ -4636,6 +4505,16 @@ impl CstArena {
     entry.child_index = child_index;
   }
 
+  #[inline]
+  fn replace_child_at(&mut self, parent_id: NodeId, index: usize, new_child_id: NodeId) {
+    let list_idx = self.children_list_idx(parent_id);
+    let old_child_id = std::mem::replace(&mut self.children_lists[list_idx][index], new_child_id);
+    self.nodes[old_child_id.idx()].parent = NO_PARENT;
+    let entry = &mut self.nodes[new_child_id.idx()];
+    entry.parent = parent_id.0;
+    entry.child_index = u32::try_from(index).expect("CST child count limit exceeded");
+  }
+
   fn insert_child(&mut self, parent_id: NodeId, index: Option<&mut usize>, child_id: NodeId) {
     match index {
       Some(index) => {
@@ -4646,24 +4525,6 @@ impl CstArena {
       }
       None => self.append_child(parent_id, child_id),
     }
-  }
-
-  fn insert_children(&mut self, parent_id: NodeId, index: Option<&mut usize>, child_ids: Vec<NodeId>) {
-    if child_ids.is_empty() {
-      return;
-    }
-
-    let insert_index = {
-      let children = self.children_mut(parent_id);
-      let insert_index = index.as_ref().map(|i| **i).unwrap_or(children.len());
-      if let Some(i) = index {
-        *i += child_ids.len();
-      }
-      children.splice(insert_index..insert_index, child_ids);
-      insert_index
-    };
-
-    self.reindex_children_from(parent_id, insert_index);
   }
 
   fn set_children(&mut self, parent_id: NodeId, new_children: Vec<NodeId>) {
@@ -4697,56 +4558,752 @@ impl CstArena {
     }
   }
 
+  fn replace_node(&mut self, node_id: NodeId, replacement: InsertValue) -> Option<NodeId> {
+    let parent_info = self.parent_info(node_id)?;
+    let parent_id = parent_info.parent;
+    let indents = if matches!(self.nodes[parent_id.idx()].data, NodeData::ObjectProp(_)) {
+      self.compute_indents(parent_id)
+    } else {
+      self.compute_indents(node_id)
+    };
+    let style_info = StyleInfo {
+      newline_kind: if self.is_connected_to_root(parent_id) {
+        self.newline_kind()
+      } else {
+        CstNewlineKind::LineFeed
+      },
+      uses_trailing_commas: self.uses_trailing_commas(node_id),
+    };
+    let new_id = self.build_input_value(replacement, &style_info, &indents);
+    self.replace_child_at(parent_id, parent_info.child_index, new_id);
+    Some(new_id)
+  }
+
+  fn set_root_value(&mut self, root_value: CstInputValue) {
+    let style_info = StyleInfo {
+      newline_kind: self.newline_kind(),
+      uses_trailing_commas: self.uses_trailing_commas(ROOT_NODE_ID),
+    };
+    let mut indents = self.compute_indents(ROOT_NODE_ID);
+    if let Some(existing_id) = self.root_value_id() {
+      let existing_index = self.nodes[existing_id.idx()].child_index as usize;
+      let new_id = self.build_input_value(InsertValue::Value(root_value), &style_info, &indents);
+      self.replace_child_at(ROOT_NODE_ID, existing_index, new_id);
+      return;
+    }
+
+    let mut index = {
+      let children = self.children(ROOT_NODE_ID);
+      if children.last().is_some_and(|&id| self.is_newline(id)) {
+        children.len() - 1
+      } else {
+        children.len()
+      }
+    };
+    let prev_is_comment = index > 0 && self.is_comment(self.children(ROOT_NODE_ID)[index - 1]);
+    if prev_is_comment {
+      // insert a newline if the last node before is a comment
+      let nl = self.alloc(NodeData::Newline(style_info.newline_kind));
+      self.insert_child(ROOT_NODE_ID, Some(&mut index), nl);
+    }
+    let needs_trailing_newline = index >= self.children(ROOT_NODE_ID).len();
+    if needs_trailing_newline {
+      let nl = self.alloc(NodeData::Newline(style_info.newline_kind));
+      self.insert_child(ROOT_NODE_ID, Some(&mut index), nl);
+      index -= 1;
+    }
+    if let Some(line_indent) =
+      self.indent_text_from_rev_siblings(self.children(ROOT_NODE_ID)[..index].iter().rev().copied(), true)
+    {
+      indents.current_indent = intern_static_indent(&line_indent);
+    }
+    let new_id = self.build_input_value(InsertValue::Value(root_value), &style_info, &indents);
+    self.insert_child(ROOT_NODE_ID, Some(&mut index), new_id);
+  }
+
+  fn set_object_prop_value(&mut self, prop_id: NodeId, replacement: CstInputValue) {
+    let maybe_value_id = self.prop_value_id(prop_id);
+    let indents = self.compute_indents(prop_id);
+    let style_info = StyleInfo {
+      newline_kind: if self.is_connected_to_root(prop_id) {
+        self.newline_kind()
+      } else {
+        CstNewlineKind::LineFeed
+      },
+      uses_trailing_commas: self.uses_trailing_commas(maybe_value_id.unwrap_or(prop_id)),
+    };
+    let new_id = self.build_input_value(InsertValue::Value(replacement), &style_info, &indents);
+    match maybe_value_id {
+      Some(existing_id) => {
+        let value_index = self.nodes[existing_id.idx()].child_index as usize;
+        self.replace_child_at(prop_id, value_index, new_id);
+      }
+      None => {
+        self.append_child(prop_id, new_id);
+      }
+    }
+  }
+
+  fn trim_inner_start_and_end_blanklines(&mut self, container_id: NodeId) {
+    let (front_remove, back_remove) = {
+      let children = self.children(container_id);
+      if !self.has_surrounding_tokens_in_slice(container_id, children) {
+        return;
+      }
+
+      let inner_end = children.len() - 1;
+      let mut i = 1;
+
+      // scan forward past the first newline, then mark immediately following blank lines
+      let mut front_remove = 0..0;
+      while i < inner_end && self.is_whitespace(children[i]) {
+        i += 1;
+      }
+      if i < inner_end {
+        if self.is_newline(children[i]) {
+          i += 1;
+          let start = i;
+          let mut end = i;
+          while i < inner_end {
+            if self.is_whitespace(children[i]) {
+              i += 1;
+            } else if self.is_newline(children[i]) {
+              i += 1;
+              end = i;
+            } else {
+              i += 1;
+              break;
+            }
+          }
+          front_remove = start..end;
+        } else {
+          i += 1;
+        }
+      }
+
+      // scan backward over the unconsumed remainder past the last newline, then mark preceding blank lines
+      let mut back_remove = 0..0;
+      let mut j = inner_end;
+      while j > i && self.is_whitespace(children[j - 1]) {
+        j -= 1;
+      }
+      if j > i && self.is_newline(children[j - 1]) {
+        j -= 1;
+        let end = j;
+        let mut start = j;
+        while j > i {
+          if self.is_whitespace(children[j - 1]) {
+            j -= 1;
+          } else if self.is_newline(children[j - 1]) {
+            j -= 1;
+            start = j;
+          } else {
+            break;
+          }
+        }
+        back_remove = start..end;
+      }
+
+      if front_remove.is_empty() && back_remove.is_empty() {
+        return;
+      }
+      (front_remove, back_remove)
+    };
+
+    let list_idx = self.children_list_idx(container_id);
+    if !back_remove.is_empty() {
+      for &id in &self.children_lists[list_idx][back_remove.clone()] {
+        self.nodes[id.idx()].parent = NO_PARENT;
+      }
+      self.children_lists[list_idx].drain(back_remove.clone());
+    }
+    if !front_remove.is_empty() {
+      for &id in &self.children_lists[list_idx][front_remove.clone()] {
+        self.nodes[id.idx()].parent = NO_PARENT;
+      }
+      self.children_lists[list_idx].drain(front_remove.clone());
+    }
+    let reindex_start = if !front_remove.is_empty() {
+      front_remove.start
+    } else {
+      back_remove.start
+    };
+    self.reindex_children_from(container_id, reindex_start);
+  }
+
+  fn ensure_multiline(&mut self, container_id: NodeId) -> bool {
+    {
+      let children = self.children(container_id);
+      if !self.has_surrounding_tokens_in_slice(container_id, children) || children.iter().any(|&c| self.is_newline(c)) {
+        return false;
+      }
+    }
+
+    let indents = self.compute_indents(container_id);
+    let child_indents = indents.indent();
+    let newline_kind = if self.is_connected_to_root(container_id) {
+      self.newline_kind()
+    } else {
+      CstNewlineKind::LineFeed
+    };
+
+    let list_idx = self.children_list_idx(container_id);
+    let old_children = std::mem::take(&mut self.children_lists[list_idx]);
+    let mut new_children = Vec::with_capacity(old_children.len() * 2 + 2);
+    let mut iter = old_children.into_iter();
+    let (Some(open), Some(close)) = (iter.next(), iter.next_back()) else {
+      unreachable!();
+    };
+    new_children.push(open);
+
+    // insert a newline at the start of every part
+    let mut trailing_whitespace: Vec<NodeId> = Vec::new();
+    while let Some(child) = iter.next() {
+      if self.is_whitespace(child) {
+        self.nodes[child.idx()].parent = NO_PARENT;
+        continue;
+      }
+
+      new_children.push(self.alloc(NodeData::Newline(newline_kind)));
+      if !child_indents.current_indent.is_empty() {
+        let ws_text = self.alloc_whitespace(&child_indents.current_indent);
+        new_children.push(self.alloc(NodeData::Whitespace(ws_text)));
+      }
+      new_children.push(child);
+
+      // consume the next tokens until the next comma
+      trailing_whitespace.clear();
+      for next_child in iter.by_ref() {
+        if self.is_whitespace(next_child) {
+          trailing_whitespace.push(next_child);
+        } else {
+          new_children.append(&mut trailing_whitespace);
+          let is_comma = self.is_comma(next_child);
+          new_children.push(next_child);
+          if is_comma {
+            break;
+          }
+        }
+      }
+      for detached_ws in trailing_whitespace.drain(..) {
+        self.nodes[detached_ws.idx()].parent = NO_PARENT;
+      }
+    }
+
+    // insert the last newline
+    new_children.push(self.alloc(NodeData::Newline(newline_kind)));
+    if !indents.current_indent.is_empty() {
+      let ws_text = self.alloc_whitespace(&indents.current_indent);
+      new_children.push(self.alloc(NodeData::Whitespace(ws_text)));
+    }
+    new_children.push(close);
+
+    self.children_lists[list_idx] = new_children;
+    self.reindex_children_from(container_id, 0);
+    true
+  }
+
+  fn insert_or_append_to_container(
+    &mut self,
+    container_id: NodeId,
+    index: Option<usize>,
+    value: InsertValue,
+    uses_trailing_commas: bool,
+  ) -> NodeId {
+    self.trim_inner_start_and_end_blanklines(container_id);
+
+    let is_object = matches!(self.nodes[container_id.idx()].data, NodeData::Object(_));
+    let (first_element_id, previous_node_id, next_node_id) = {
+      let children = self.children(container_id);
+      match index {
+        None => {
+          let first = children
+            .iter()
+            .copied()
+            .find(|&cid| self.is_container_item(is_object, cid));
+          let prev = if first.is_some() {
+            children
+              .iter()
+              .rev()
+              .copied()
+              .find(|&cid| self.is_container_item(is_object, cid))
+          } else {
+            None
+          };
+          (first, prev, None)
+        }
+        Some(target_idx) => {
+          let mut first = None;
+          let mut prev = None;
+          let mut next = None;
+          let mut count = 0usize;
+          for &cid in children {
+            if !self.is_container_item(is_object, cid) {
+              continue;
+            }
+            if count == 0 {
+              first = Some(cid);
+            }
+            if count == target_idx {
+              next = Some(cid);
+              break;
+            }
+            prev = Some(cid);
+            count += 1;
+          }
+          (first, prev, next)
+        }
+      }
+    };
+    let elements_is_empty = first_element_id.is_none();
+
+    let style_info = StyleInfo {
+      newline_kind: if self.is_connected_to_root(container_id) {
+        self.newline_kind()
+      } else {
+        CstNewlineKind::LineFeed
+      },
+      uses_trailing_commas,
+    };
+    let indents = self.compute_indents(container_id);
+    let child_indents = first_element_id
+      .map(|id| self.compute_indents(id))
+      .unwrap_or_else(|| indents.indent());
+    let has_newline = self.children(container_id).iter().any(|&cid| self.is_newline(cid));
+    let force_multiline = has_newline
+      || match &value {
+        InsertValue::Value(v) => v.force_multiline(),
+        InsertValue::Property(..) => true,
+      };
+
+    let mut prepend_comma = false;
+    let insert_index = if let Some(prev_id) = previous_node_id {
+      if let Some(comma_id) = self.find_trailing_comma_id(prev_id) {
+        let comma_idx = self.nodes[comma_id.idx()].child_index as usize;
+        self.trailing_owned_comment_end(container_id, comma_idx)
+      } else {
+        let prev_idx = self.nodes[prev_id.idx()].child_index as usize;
+        let comment_end = self.trailing_owned_comment_end(container_id, prev_idx);
+        if comment_end == prev_idx + 1 {
+          prepend_comma = true;
+          prev_idx + 1
+        } else {
+          let mut comma_pos = prev_idx + 1;
+          let comma = self.alloc(NodeData::Token(','));
+          self.insert_child(container_id, Some(&mut comma_pos), comma);
+          self.trailing_owned_comment_end(container_id, prev_idx + 1)
+        }
+      }
+    } else {
+      let delimiters = self.container_delimiter_tokens(container_id);
+      let children = self.children(container_id);
+      if elements_is_empty {
+        let has_close =
+          delimiters.is_some_and(|(_, close)| children.last().and_then(|&c| self.token_char(c)) == Some(close));
+        let mut idx = if has_close { children.len() - 1 } else { children.len() };
+        while idx > 0 && (self.is_whitespace(children[idx - 1]) || self.is_newline(children[idx - 1])) {
+          idx -= 1;
+        }
+        idx
+      } else if delimiters.is_some_and(|(open, _)| children.first().and_then(|&c| self.token_char(c)) == Some(open)) {
+        self.trailing_owned_comment_end(container_id, 0)
+      } else {
+        0
+      }
+    };
+
+    let inserted_id = self.build_input_value(value, &style_info, &child_indents);
+
+    let mut to_insert = [NodeId(0); 8];
+    let mut to_insert_len = 0usize;
+    let mut push_id = |id: NodeId| {
+      to_insert[to_insert_len] = id;
+      to_insert_len += 1;
+    };
+
+    if prepend_comma {
+      push_id(self.alloc(NodeData::Token(',')));
+    }
+    if previous_node_id.is_some() {
+      if force_multiline {
+        push_id(self.alloc(NodeData::Newline(style_info.newline_kind)));
+        if !child_indents.current_indent.is_empty() {
+          let ws = self.alloc_whitespace(&child_indents.current_indent);
+          push_id(self.alloc(NodeData::Whitespace(ws)));
+        }
+      } else {
+        let ws = self.alloc_whitespace(" ");
+        push_id(self.alloc(NodeData::Whitespace(ws)));
+      }
+    } else if force_multiline {
+      push_id(self.alloc(NodeData::Newline(style_info.newline_kind)));
+      if !child_indents.current_indent.is_empty() {
+        let ws = self.alloc_whitespace(&child_indents.current_indent);
+        push_id(self.alloc(NodeData::Whitespace(ws)));
+      }
+    }
+    push_id(inserted_id);
+
+    let mut remove_ws_end = insert_index;
+    if next_node_id.is_some() {
+      push_id(self.alloc(NodeData::Token(',')));
+      if force_multiline {
+        let needs_newline = !self.has_separating_newline_in_slice(&self.children(container_id)[insert_index..]);
+        if needs_newline {
+          let children = self.children(container_id);
+          while remove_ws_end < children.len() && self.is_whitespace(children[remove_ws_end]) {
+            remove_ws_end += 1;
+          }
+          push_id(self.alloc(NodeData::Newline(style_info.newline_kind)));
+          if !child_indents.current_indent.is_empty() {
+            let ws = self.alloc_whitespace(&child_indents.current_indent);
+            push_id(self.alloc(NodeData::Whitespace(ws)));
+          }
+        }
+      } else if !self
+        .children(container_id)
+        .get(insert_index)
+        .is_some_and(|&id| self.is_whitespace(id))
+      {
+        let ws = self.alloc_whitespace(" ");
+        push_id(self.alloc(NodeData::Whitespace(ws)));
+      }
+    } else {
+      if style_info.uses_trailing_commas && force_multiline {
+        push_id(self.alloc(NodeData::Token(',')));
+      }
+      if elements_is_empty && force_multiline {
+        {
+          let children = self.children(container_id);
+          while remove_ws_end < children.len() && self.is_whitespace(children[remove_ws_end]) {
+            remove_ws_end += 1;
+          }
+        }
+        if !self.has_separating_newline_in_slice(&self.children(container_id)[remove_ws_end..]) {
+          push_id(self.alloc(NodeData::Newline(style_info.newline_kind)));
+          if !indents.current_indent.is_empty() {
+            let ws = self.alloc_whitespace(&indents.current_indent);
+            push_id(self.alloc(NodeData::Whitespace(ws)));
+          }
+        }
+      }
+    }
+
+    let list_idx = self.children_list_idx(container_id);
+    if remove_ws_end > insert_index {
+      for &detached_id in &self.children_lists[list_idx][insert_index..remove_ws_end] {
+        self.nodes[detached_id.idx()].parent = NO_PARENT;
+      }
+    }
+    self.children_lists[list_idx].splice(insert_index..remove_ws_end, to_insert[..to_insert_len].iter().copied());
+    self.reindex_children_from(container_id, insert_index);
+    inserted_id
+  }
+
+  fn set_trailing_commas(&mut self, mode: TrailingCommaMode, root_container_id: NodeId) {
+    let mut stack = vec![root_container_id];
+    while let Some(container_id) = stack.pop() {
+      let is_object = match self.nodes[container_id.idx()].data {
+        NodeData::Object(_) => true,
+        NodeData::Array(_) => false,
+        _ => continue,
+      };
+
+      let action = {
+        let children = self.children(container_id);
+        children
+          .iter()
+          .rposition(|&cid| self.is_container_item(is_object, cid))
+          .and_then(|last_idx| {
+            let trailing_comma_idx = self.find_trailing_comma_index(children, last_idx);
+            let should_have_trailing_comma = match mode {
+              TrailingCommaMode::Never => false,
+              TrailingCommaMode::IfMultiline => children.iter().any(|&cid| self.is_newline(cid)),
+            };
+            if should_have_trailing_comma {
+              trailing_comma_idx.is_none().then_some((true, last_idx + 1))
+            } else {
+              trailing_comma_idx.map(|comma_idx| (false, comma_idx))
+            }
+          })
+      };
+
+      match action {
+        Some((true, mut insert_idx)) => {
+          let comma = self.alloc(NodeData::Token(','));
+          self.insert_child(container_id, Some(&mut insert_idx), comma);
+        }
+        Some((false, comma_idx)) => {
+          self.remove_child_set_no_parent(container_id, comma_idx);
+        }
+        None => {}
+      }
+
+      let list_idx = self.children_list_idx(container_id);
+      let len = self.children_lists[list_idx].len();
+      for i in (0..len).rev() {
+        let child_id = self.children_lists[list_idx][i];
+        if !self.is_container_item(is_object, child_id) {
+          continue;
+        }
+        let nested_id = if matches!(self.nodes[child_id.idx()].data, NodeData::ObjectProp(_)) {
+          self.prop_value_id(child_id)
+        } else {
+          Some(child_id)
+        };
+        if let Some(nested_id) = nested_id
+          && matches!(
+            self.nodes[nested_id.idx()].data,
+            NodeData::Array(_) | NodeData::Object(_)
+          )
+        {
+          stack.push(nested_id);
+        }
+      }
+    }
+  }
+
+  fn remove_comma_separated(&mut self, node_id: NodeId) {
+    let Some(parent_info) = self.parent_info(node_id) else {
+      return;
+    };
+    let parent_id = parent_info.parent;
+    let node_idx = parent_info.child_index;
+    let closing_token = self.container_delimiter_tokens(parent_id).map(|(_, close)| close);
+    let is_in_array_or_obj = closing_token.is_some();
+    let parent_is_root = matches!(self.nodes[parent_id.idx()].data, NodeData::Root(_));
+
+    let (prev_remove_start, prev_comma_idx, after_remove_end, needs_space) = {
+      let children = self.children(parent_id);
+      let trailing_comma_idx = self.find_trailing_comma_index(children, node_idx);
+      let has_next_element = is_in_array_or_obj
+        && children[node_idx + 1..]
+          .iter()
+          .copied()
+          .find(|&id| !self.is_trivia(id) && !self.is_comma(id))
+          .is_some_and(|id| self.token_char(id) != closing_token);
+      let comma_on_same_line = match trailing_comma_idx {
+        None => true,
+        Some(comma_idx) => !children[node_idx + 1..comma_idx].iter().any(|&id| self.is_newline(id)),
+      };
+      let after_anchor_idx = trailing_comma_idx.unwrap_or(node_idx);
+      let next_same_line = children[after_anchor_idx + 1..]
+        .iter()
+        .copied()
+        .find_map(|id| {
+          if self.is_newline(id) {
+            Some(None)
+          } else if !self.is_trivia(id) {
+            Some(Some(id))
+          } else {
+            None
+          }
+        })
+        .flatten();
+      let next_same_line_is_close =
+        is_in_array_or_obj && next_same_line.is_some_and(|id| self.token_char(id) == closing_token);
+      let next_same_line_is_element = next_same_line.is_some() && !next_same_line_is_close;
+
+      let mut prev_start = node_idx;
+      let mut prev_boundary: Option<NodeId> = None;
+      while prev_start > 0 {
+        let prev_id = children[prev_start - 1];
+        if self.is_trivia(prev_id) && !self.is_newline(prev_id) && !self.is_multiline_comment(prev_id) {
+          prev_start -= 1;
+        } else {
+          prev_boundary = Some(prev_id);
+          break;
+        }
+      }
+      let starts_own_line = match prev_boundary {
+        Some(boundary) => self.is_newline(boundary),
+        None => parent_is_root,
+      };
+      let preserve_leading_indent = starts_own_line && comma_on_same_line && next_same_line_is_element;
+
+      let keep_separator_before_node = is_in_array_or_obj
+        && !preserve_leading_indent
+        && prev_boundary.is_some_and(|id| self.is_element(id))
+        && children
+          .get(after_anchor_idx + 1)
+          .is_some_and(|&id| self.is_element(id));
+
+      if preserve_leading_indent || keep_separator_before_node {
+        while prev_start < node_idx && self.is_whitespace(children[prev_start]) {
+          prev_start += 1;
+        }
+      }
+
+      let mut found_newline = false;
+      let mut prev_comma_idx = None;
+      let mut after_end = node_idx + 1;
+      if let Some(comma_idx) = trailing_comma_idx {
+        found_newline = !comma_on_same_line;
+        after_end = comma_idx + 1;
+      } else if is_in_array_or_obj && !has_next_element {
+        for idx in (0..prev_start).rev() {
+          let prev_id = children[idx];
+          if self.is_comma(prev_id) {
+            prev_comma_idx = Some(idx);
+            break;
+          } else if !self.is_trivia(prev_id) {
+            break;
+          }
+        }
+      }
+
+      if preserve_leading_indent {
+        while after_end < children.len() && self.is_whitespace(children[after_end]) {
+          after_end += 1;
+        }
+      } else if !found_newline && !next_same_line_is_element {
+        // remove owned trailing trivia on the line, and the newline only when the node started its own line
+        while after_end < children.len() {
+          let sid = children[after_end];
+          if self.is_trivia(sid) {
+            if self.is_newline(sid) {
+              if starts_own_line {
+                after_end += 1;
+              }
+              break;
+            } else if self.is_whitespace(sid)
+              && children
+                .get(after_end + 1)
+                .is_some_and(|&next_id| !self.is_trivia(next_id))
+            {
+              break;
+            }
+            after_end += 1;
+          } else {
+            break;
+          }
+        }
+      }
+
+      // prevent adjacent comma-less elements or properties from fusing into one token
+      let prev_neighbor = if prev_start > 0 {
+        let p = prev_start - 1;
+        if prev_comma_idx == Some(p) {
+          (p > 0).then(|| children[p - 1])
+        } else {
+          Some(children[p])
+        }
+      } else {
+        None
+      };
+      let next_neighbor = children.get(after_end).copied();
+      let needs_space = is_in_array_or_obj
+        && prev_neighbor.is_some_and(|id| self.is_element(id))
+        && next_neighbor.is_some_and(|id| self.is_element(id));
+
+      (prev_start, prev_comma_idx, after_end, needs_space)
+    };
+
+    let space_id = needs_space.then(|| {
+      let ws = self.alloc_whitespace(" ");
+      self.alloc(NodeData::Whitespace(ws))
+    });
+
+    let list_idx = self.children_list_idx(parent_id);
+    for &id in &self.children_lists[list_idx][prev_remove_start..after_remove_end] {
+      self.nodes[id.idx()].parent = NO_PARENT;
+    }
+    if let Some(comma_idx) = prev_comma_idx {
+      let comma_id = self.children_lists[list_idx][comma_idx];
+      self.nodes[comma_id.idx()].parent = NO_PARENT;
+    }
+
+    if let Some(space_id) = space_id {
+      self.children_lists[list_idx][prev_remove_start] = space_id;
+      self.children_lists[list_idx].drain(prev_remove_start + 1..after_remove_end);
+    } else {
+      self.children_lists[list_idx].drain(prev_remove_start..after_remove_end);
+    }
+    if let Some(comma_idx) = prev_comma_idx {
+      self.children_lists[list_idx].remove(comma_idx);
+    }
+
+    if parent_is_root {
+      if self.children_lists[list_idx]
+        .iter()
+        .all(|&c| self.is_whitespace(c) || self.is_newline(c))
+      {
+        self.clear_children(parent_id);
+        return;
+      }
+    } else if is_in_array_or_obj {
+      let len = self.children_lists[list_idx].len();
+      if len > 2
+        && self.has_surrounding_tokens(parent_id)
+        && self.children_lists[list_idx][1..len - 1]
+          .iter()
+          .all(|&c| self.is_whitespace(c) || self.is_newline(c))
+      {
+        for &id in &self.children_lists[list_idx][1..len - 1] {
+          self.nodes[id.idx()].parent = NO_PARENT;
+        }
+        self.children_lists[list_idx].drain(1..len - 1);
+        self.reindex_children_from(parent_id, 0);
+        return;
+      }
+    }
+
+    let reindex_start = prev_comma_idx.unwrap_or(prev_remove_start);
+    self.reindex_children_from(parent_id, reindex_start);
+  }
+
   fn append_newline_and_indent(&mut self, parent_id: NodeId, newline_kind: CstNewlineKind, indent: &str) {
     let nl = self.alloc(NodeData::Newline(newline_kind));
     self.append_child(parent_id, nl);
     if !indent.is_empty() {
-      let text = self.alloc_text(indent.to_string());
+      let text = self.alloc_whitespace(indent);
       let ws = self.alloc(NodeData::Whitespace(text));
       self.append_child(parent_id, ws);
     }
   }
 
-  fn insert_value_with_internal_indent(
-    &mut self,
-    parent_id: NodeId,
-    insert_index: Option<&mut usize>,
-    value: InsertValue,
-    style_info: &StyleInfo,
-    indents: &Indents,
-  ) {
-    let mut stack = Vec::new();
-    let initial_frame = match value {
-      InsertValue::Value(value) => self.push_input_value(parent_id, insert_index, value, style_info, indents),
-      InsertValue::Property(prop_name, value) => {
-        self.push_input_property(parent_id, insert_index, prop_name, value, style_info, indents)
+  fn build_input_value(&mut self, value: InsertValue, style_info: &StyleInfo, indents: &Indents) -> NodeId {
+    let mut indent_buf = String::new();
+    let single_indent = indents.single_indent.as_ref();
+    let (root_id, initial_frame) = match value {
+      InsertValue::Value(value) => {
+        self.build_input_node(value, &indents.current_indent, &mut indent_buf, single_indent)
       }
+      InsertValue::Property(prop_name, value) => self.build_input_property(
+        prop_name,
+        value,
+        &indents.current_indent,
+        &mut indent_buf,
+        single_indent,
+      ),
     };
-    if let Some(frame) = initial_frame {
-      stack.push(frame);
-    }
+    let Some(first_frame) = initial_frame else {
+      return root_id;
+    };
 
+    let mut stack = vec![first_frame];
     while let Some(frame) = stack.last_mut() {
       let next_frame = match frame {
         InsertFrame::Array {
           array_id,
           elements,
           is_multiline,
-          outer_indent,
-          child_indents,
+          outer_indent_len,
         } => {
           let array_id = *array_id;
           let is_multiline = *is_multiline;
+          let outer_indent_len = *outer_indent_len;
           if let Some(elem) = elements.next() {
             if is_multiline {
-              self.append_newline_and_indent(array_id, style_info.newline_kind, &child_indents.current_indent);
+              self.append_newline_and_indent(array_id, style_info.newline_kind, &indent_buf);
             }
-            let next_frame = self.push_input_value(array_id, None, elem, style_info, child_indents);
+            let (elem_id, next_frame) = self.build_input_node(elem, "", &mut indent_buf, single_indent);
+            self.append_child(array_id, elem_id);
             if style_info.uses_trailing_commas && is_multiline || elements.peek().is_some() {
               let comma = self.alloc(NodeData::Token(','));
               self.append_child(array_id, comma);
               if !is_multiline {
-                let text = self.alloc_text(" ".to_string());
+                let text = self.alloc_whitespace(" ");
                 let space = self.alloc(NodeData::Whitespace(text));
                 self.append_child(array_id, space);
               }
@@ -4754,7 +5311,8 @@ impl CstArena {
             next_frame
           } else {
             if is_multiline {
-              self.append_newline_and_indent(array_id, style_info.newline_kind, outer_indent);
+              indent_buf.truncate(outer_indent_len);
+              self.append_newline_and_indent(array_id, style_info.newline_kind, &indent_buf);
             }
             let close = self.alloc(NodeData::Token(']'));
             self.append_child(array_id, close);
@@ -4765,21 +5323,23 @@ impl CstArena {
         InsertFrame::Object {
           object_id,
           properties,
-          outer_indent,
-          child_indents,
+          outer_indent_len,
         } => {
           let object_id = *object_id;
+          let outer_indent_len = *outer_indent_len;
           if let Some((prop_name, prop_value)) = properties.next() {
-            self.append_newline_and_indent(object_id, style_info.newline_kind, &child_indents.current_indent);
-            let next_frame =
-              self.push_input_property(object_id, None, &prop_name, prop_value, style_info, child_indents);
+            self.append_newline_and_indent(object_id, style_info.newline_kind, &indent_buf);
+            let (prop_id, next_frame) =
+              self.build_input_property(&prop_name, prop_value, "", &mut indent_buf, single_indent);
+            self.append_child(object_id, prop_id);
             if style_info.uses_trailing_commas || properties.peek().is_some() {
               let comma = self.alloc(NodeData::Token(','));
               self.append_child(object_id, comma);
             }
             next_frame
           } else {
-            self.append_newline_and_indent(object_id, style_info.newline_kind, outer_indent);
+            indent_buf.truncate(outer_indent_len);
+            self.append_newline_and_indent(object_id, style_info.newline_kind, &indent_buf);
             let close = self.alloc(NodeData::Token('}'));
             self.append_child(object_id, close);
             stack.pop();
@@ -4792,151 +5352,195 @@ impl CstArena {
         stack.push(next_frame);
       }
     }
+
+    root_id
   }
 
-  fn push_input_value(
+  fn build_input_node(
     &mut self,
-    parent_id: NodeId,
-    insert_index: Option<&mut usize>,
     value: CstInputValue,
-    style_info: &StyleInfo,
-    indents: &Indents,
-  ) -> Option<InsertFrame> {
+    initial_indent: &str,
+    indent_buf: &mut String,
+    single_indent: &str,
+  ) -> (NodeId, Option<InsertFrame>) {
     let is_multiline = value.force_multiline();
     match value {
-      CstInputValue::Null => {
-        let id = self.alloc(NodeData::NullKeyword);
-        self.insert_child(parent_id, insert_index, id);
-        None
-      }
-      CstInputValue::Bool(value) => {
-        let id = self.alloc(NodeData::BooleanLit(value));
-        self.insert_child(parent_id, insert_index, id);
-        None
-      }
+      CstInputValue::Null => (self.alloc(NodeData::NullKeyword), None),
+      CstInputValue::Bool(value) => (self.alloc(NodeData::BooleanLit(value)), None),
       CstInputValue::Number(value) => {
         let text = self.alloc_text(value);
-        let id = self.alloc(NodeData::NumberLit(text));
-        self.insert_child(parent_id, insert_index, id);
-        None
+        (self.alloc(NodeData::NumberLit(text)), None)
       }
       CstInputValue::String(value) => {
         let text = self.alloc_text(escape_string_lit(&value));
-        let id = self.alloc(NodeData::StringLit(text));
-        self.insert_child(parent_id, insert_index, id);
-        None
+        (self.alloc(NodeData::StringLit(text)), None)
       }
       CstInputValue::Array(elements) => {
-        let array_id = self.alloc_container(ContainerKind::Array, Vec::new());
-        self.insert_child(parent_id, insert_index, array_id);
+        let cap = if elements.is_empty() { 2 } else { elements.len() * 3 + 2 };
+        let array_id = self.alloc_container(ContainerKind::Array, Vec::with_capacity(cap));
         let open = self.alloc(NodeData::Token('['));
         self.append_child(array_id, open);
         if elements.is_empty() {
-          if is_multiline {
-            self.append_newline_and_indent(array_id, style_info.newline_kind, &indents.current_indent);
-          }
           let close = self.alloc(NodeData::Token(']'));
           self.append_child(array_id, close);
-          None
+          (array_id, None)
         } else {
-          Some(InsertFrame::Array {
+          let outer_indent_len = if is_multiline {
+            if indent_buf.is_empty() && !initial_indent.is_empty() {
+              indent_buf.reserve(initial_indent.len() + single_indent.len());
+              indent_buf.push_str(initial_indent);
+            }
+            let len = indent_buf.len();
+            indent_buf.push_str(single_indent);
+            len
+          } else {
+            0
+          };
+          (
             array_id,
-            elements: elements.into_iter().peekable(),
-            is_multiline,
-            outer_indent: indents.current_indent.clone(),
-            child_indents: indents.indent(),
-          })
+            Some(InsertFrame::Array {
+              array_id,
+              elements: elements.into_iter().peekable(),
+              is_multiline,
+              outer_indent_len,
+            }),
+          )
         }
       }
       CstInputValue::Object(properties) => {
-        let object_id = self.alloc_container(ContainerKind::Object, Vec::new());
-        self.insert_child(parent_id, insert_index, object_id);
+        let cap = if properties.is_empty() {
+          2
+        } else {
+          properties.len() * 4 + 4
+        };
+        let object_id = self.alloc_container(ContainerKind::Object, Vec::with_capacity(cap));
         let open = self.alloc(NodeData::Token('{'));
         self.append_child(object_id, open);
         if properties.is_empty() {
           let close = self.alloc(NodeData::Token('}'));
           self.append_child(object_id, close);
-          None
+          (object_id, None)
         } else {
-          Some(InsertFrame::Object {
+          if indent_buf.is_empty() && !initial_indent.is_empty() {
+            indent_buf.reserve(initial_indent.len() + single_indent.len());
+            indent_buf.push_str(initial_indent);
+          }
+          let outer_indent_len = indent_buf.len();
+          indent_buf.push_str(single_indent);
+          (
             object_id,
-            properties: properties.into_iter().peekable(),
-            outer_indent: indents.current_indent.clone(),
-            child_indents: indents.indent(),
-          })
+            Some(InsertFrame::Object {
+              object_id,
+              properties: properties.into_iter().peekable(),
+              outer_indent_len,
+            }),
+          )
         }
       }
     }
   }
 
-  fn push_input_property(
+  fn build_input_property(
     &mut self,
-    parent_id: NodeId,
-    insert_index: Option<&mut usize>,
     prop_name: &str,
     value: CstInputValue,
-    style_info: &StyleInfo,
-    indents: &Indents,
-  ) -> Option<InsertFrame> {
+    initial_indent: &str,
+    indent_buf: &mut String,
+    single_indent: &str,
+  ) -> (NodeId, Option<InsertFrame>) {
     let name_text = self.alloc_text(escape_string_lit(prop_name));
     let name = self.alloc(NodeData::StringLit(name_text));
     let colon = self.alloc(NodeData::Token(':'));
-    let space_text = self.alloc_text(" ".to_string());
+    let space_text = self.alloc_whitespace(" ");
     let space = self.alloc(NodeData::Whitespace(space_text));
-    let mut children = Vec::with_capacity(4);
-    children.push(name);
-    children.push(colon);
-    children.push(space);
-    let prop_id = self.alloc_container(ContainerKind::ObjectProp, children);
+    let (val_id, next_frame) = self.build_input_node(value, initial_indent, indent_buf, single_indent);
+    let prop_id = self.alloc_container(ContainerKind::ObjectProp, vec![name, colon, space, val_id]);
     self.reindex_children_from(prop_id, 0);
-    self.insert_child(parent_id, insert_index, prop_id);
-    self.push_input_value(prop_id, None, value, style_info, indents)
+    (prop_id, next_frame)
   }
 
   fn fmt_node<W: Write>(&self, id: NodeId, f: &mut W) -> std::fmt::Result {
     match self.nodes[id.idx()].data {
-      NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
-        let mut stack = vec![(id, 0usize)];
-        while let Some((container_id, index)) = stack.last_mut() {
-          let children = self.children(*container_id);
-          let mut next = None;
-          while *index < children.len() {
-            let child_id = children[*index];
-            *index += 1;
+      NodeData::Root(list_idx)
+      | NodeData::Object(list_idx)
+      | NodeData::ObjectProp(list_idx)
+      | NodeData::Array(list_idx) => {
+        let buf_cap = if id == ROOT_NODE_ID || self.children_lists[list_idx as usize].len() > 8 {
+          4096
+        } else {
+          256
+        };
+        let mut buf = String::with_capacity(buf_cap);
+        let mut stack: Vec<std::slice::Iter<'_, NodeId>> = Vec::with_capacity(16);
+        stack.push(self.children_lists[list_idx as usize].iter());
+        while let Some(iter) = stack.last_mut() {
+          let mut next_children = None;
+          for &child_id in iter.by_ref() {
             match self.nodes[child_id.idx()].data {
-              NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
-                next = Some(child_id);
+              NodeData::Root(idx) | NodeData::Object(idx) | NodeData::ObjectProp(idx) | NodeData::Array(idx) => {
+                next_children = Some(self.children_lists[idx as usize].iter());
                 break;
               }
-              leaf => self.write_leaf(leaf, f)?,
+              NodeData::Token(c) => {
+                if buf.len() + 4 > buf_cap {
+                  f.write_str(&buf)?;
+                  buf.clear();
+                }
+                buf.push(c);
+              }
+              leaf => {
+                let s = self.leaf_str(leaf);
+                if buf.len() + s.len() <= buf_cap {
+                  buf.push_str(s);
+                } else {
+                  if !buf.is_empty() {
+                    f.write_str(&buf)?;
+                    buf.clear();
+                  }
+                  if s.len() >= buf_cap {
+                    f.write_str(s)?;
+                  } else {
+                    buf.push_str(s);
+                  }
+                }
+              }
             }
           }
-          if let Some(child_id) = next {
-            stack.push((child_id, 0));
+          if let Some(children_iter) = next_children {
+            stack.push(children_iter);
           } else {
             stack.pop();
           }
         }
+        if !buf.is_empty() {
+          f.write_str(&buf)?;
+        }
         Ok(())
       }
-      leaf => self.write_leaf(leaf, f),
+      NodeData::Token(c) => f.write_char(c),
+      leaf => f.write_str(self.leaf_str(leaf)),
     }
   }
 
   #[inline]
-  fn write_leaf<W: Write>(&self, data: NodeData, f: &mut W) -> std::fmt::Result {
+  fn leaf_str(&self, data: NodeData) -> &str {
     match data {
-      NodeData::BooleanLit(v) => f.write_str(if v { "true" } else { "false" }),
-      NodeData::NullKeyword => f.write_str("null"),
+      NodeData::BooleanLit(v) => {
+        if v {
+          "true"
+        } else {
+          "false"
+        }
+      }
+      NodeData::NullKeyword => "null",
       NodeData::NumberLit(v)
       | NodeData::StringLit(v)
       | NodeData::WordLit(v)
       | NodeData::Whitespace(v)
-      | NodeData::Comment(v) => f.write_str(self.text(v)),
-      NodeData::Token(c) => f.write_char(c),
-      NodeData::Newline(k) => f.write_str(k.as_str()),
-      NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
-        unreachable!("expected leaf node")
+      | NodeData::Comment(v) => self.text(v),
+      NodeData::Newline(k) => k.as_str(),
+      NodeData::Token(_) | NodeData::Root(_) | NodeData::Object(_) | NodeData::ObjectProp(_) | NodeData::Array(_) => {
+        unreachable!("expected string-backed leaf node")
       }
     }
   }
@@ -5005,8 +5609,12 @@ impl CstArena {
           NodeData::ObjectProp(_) => id = arena.prop_value_id(id)?,
           NodeData::Object(list_idx) => {
             let children = &arena.children_lists[list_idx as usize];
+            let capacity = children
+              .iter()
+              .filter(|&&cid| matches!(arena.nodes[cid.idx()].data, NodeData::ObjectProp(_)))
+              .count();
             return Some(Err(SerdeFrame::Object {
-              map: serde_json::map::Map::new(),
+              map: serde_json::map::Map::with_capacity(capacity),
               children: children.iter(),
               pending_key: None,
             }));
@@ -5072,10 +5680,7 @@ impl CstArena {
             if !matches!(self.nodes[child_id.idx()].data, NodeData::ObjectProp(_)) {
               continue;
             }
-            let Some(name) = self.prop_decoded_name(child_id) else {
-              continue;
-            };
-            let Some(value_id) = self.prop_value_id(child_id) else {
+            let Some((name, value_id)) = self.prop_decoded_name_and_value_id(child_id) else {
               continue;
             };
             match resolve_node(self, value_id) {
@@ -5142,14 +5747,12 @@ enum InsertFrame {
     array_id: NodeId,
     elements: std::iter::Peekable<std::vec::IntoIter<CstInputValue>>,
     is_multiline: bool,
-    outer_indent: String,
-    child_indents: Indents,
+    outer_indent_len: usize,
   },
   Object {
     object_id: NodeId,
     properties: std::iter::Peekable<std::vec::IntoIter<(String, CstInputValue)>>,
-    outer_indent: String,
-    child_indents: Indents,
+    outer_indent_len: usize,
   },
 }
 
@@ -5197,22 +5800,49 @@ impl Write for EscapedWriter<'_, '_> {
 }
 
 fn escape_string_lit(value: &str) -> String {
-  let mut escaped = String::with_capacity(value.len() + 2);
+  let bytes = value.as_bytes();
+  let mut escaped = String::with_capacity(bytes.len() + 2);
   escaped.push('"');
-  for ch in value.chars() {
-    match ch {
-      '"' => escaped.push_str("\\\""),
-      '\\' => escaped.push_str("\\\\"),
-      '\u{08}' => escaped.push_str("\\b"),
-      '\u{0c}' => escaped.push_str("\\f"),
-      '\n' => escaped.push_str("\\n"),
-      '\r' => escaped.push_str("\\r"),
-      '\t' => escaped.push_str("\\t"),
-      c if c.is_control() => {
-        let _ = write!(escaped, "\\u{:04x}", c as u32);
-      }
-      c => escaped.push(c),
+  let mut last = 0;
+  let mut i = 0;
+  while i < bytes.len() {
+    let b = bytes[i];
+    if (0x20..0x7F).contains(&b) && b != b'"' && b != b'\\' {
+      i += 1;
+      continue;
     }
+    if b < 0x80 {
+      if i > last {
+        escaped.push_str(&value[last..i]);
+      }
+      match b {
+        b'"' => escaped.push_str("\\\""),
+        b'\\' => escaped.push_str("\\\\"),
+        0x08 => escaped.push_str("\\b"),
+        0x0c => escaped.push_str("\\f"),
+        b'\n' => escaped.push_str("\\n"),
+        b'\r' => escaped.push_str("\\r"),
+        b'\t' => escaped.push_str("\\t"),
+        _ => {
+          let _ = write!(escaped, "\\u{:04x}", b);
+        }
+      }
+      i += 1;
+      last = i;
+    } else if b == 0xC2 && i + 1 < bytes.len() && (0x80..=0x9F).contains(&bytes[i + 1]) {
+      // C1 control characters U+0080..=U+009F are encoded in UTF-8 as 0xC2 0x80..=0x9F
+      if i > last {
+        escaped.push_str(&value[last..i]);
+      }
+      let _ = write!(escaped, "\\u{:04x}", bytes[i + 1]);
+      i += 2;
+      last = i;
+    } else {
+      i += 1;
+    }
+  }
+  if last < bytes.len() {
+    escaped.push_str(&value[last..]);
   }
   escaped.push('"');
   escaped
@@ -9515,16 +10145,26 @@ value3: true
     }
     {
       let cst = build_cst("[  \n  \n  ]");
-      super::trim_inner_start_and_end_blanklines(&cst.array_value().unwrap().into());
+      let array = cst.array_value().unwrap();
+      array
+        .0
+        .arena
+        .borrow_mut()
+        .trim_inner_start_and_end_blanklines(array.0.id);
       assert_eq!(cst.to_string(), "[  \n  ]");
-      cst.array_value().unwrap().append(json!(1));
+      array.append(json!(1));
       assert_eq!(cst.to_string(), "[\n  1\n  ]");
     }
     {
       let cst = build_cst("[ 1\n\n\n ]");
-      super::trim_inner_start_and_end_blanklines(&cst.array_value().unwrap().into());
+      let array = cst.array_value().unwrap();
+      array
+        .0
+        .arena
+        .borrow_mut()
+        .trim_inner_start_and_end_blanklines(array.0.id);
       assert_eq!(cst.to_string(), "[ 1\n ]");
-      cst.array_value().unwrap().append(json!(2));
+      array.append(json!(2));
       assert_eq!(cst.to_string(), "[ 1,\n  2\n ]");
     }
     {
@@ -10172,5 +10812,184 @@ value3: true
       root.to_string(),
       "{\n\t// updated2\n  // c2\n  \"a\": \"second\",\n  \"b\": \"val\",\n  renamed2: 789,\n  w2: 123\n}"
     );
+  }
+
+  #[test]
+  fn static_and_copied_whitespace_mutations_do_not_alias() {
+    use super::CstLeafNode;
+    use super::CstNode;
+
+    // static whitespace nodes produced by append (" " and "  ") must copy-on-write on mutation
+    let root = build_cst("{}");
+    let obj = root.object_value().unwrap();
+    obj.append("a", json!(1));
+    obj.append("b", json!(2));
+    assert_eq!(root.to_string(), "{\n  \"a\": 1,\n  \"b\": 2\n}");
+
+    let obj_spaces: Vec<_> = obj
+      .children()
+      .into_iter()
+      .filter_map(|c| match c {
+        CstNode::Leaf(CstLeafNode::Whitespace(ws)) => Some(ws),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(obj_spaces.len(), 2);
+    obj_spaces[0].set_value("    ".to_string());
+    assert_eq!(obj_spaces[0].value(), "    ");
+    assert_eq!(obj_spaces[1].value(), "  ");
+
+    let prop_a_space = obj
+      .get("a")
+      .unwrap()
+      .children()
+      .into_iter()
+      .find_map(|c| match c {
+        CstNode::Leaf(CstLeafNode::Whitespace(ws)) => Some(ws),
+        _ => None,
+      })
+      .unwrap();
+    let prop_b_space = obj
+      .get("b")
+      .unwrap()
+      .children()
+      .into_iter()
+      .find_map(|c| match c {
+        CstNode::Leaf(CstLeafNode::Whitespace(ws)) => Some(ws),
+        _ => None,
+      })
+      .unwrap();
+    prop_a_space.set_value("   ".to_string());
+    assert_eq!(prop_a_space.value(), "   ");
+    assert_eq!(prop_b_space.value(), " ");
+    assert_eq!(root.to_string(), "{\n    \"a\":   1,\n  \"b\": 2\n}");
+
+    // copied whitespace from sorting inline-slot elements must not alias across source/static/owned indents
+    for indent in ["  ", "\t", "          "] {
+      let text = format!("{{\"b\": 2,\n{indent}// about a\n{indent}\"a\": 1\n}}");
+      let root = build_cst(&text);
+      let obj = root.object_value().unwrap();
+      if indent.len() > 8 {
+        // convert source-backed indent into an owned text entry before sort copies it
+        for child in obj.children() {
+          if let CstNode::Leaf(CstLeafNode::Whitespace(ws)) = child {
+            ws.set_value(indent.to_string());
+          }
+        }
+      }
+      obj.sort_properties().by_key(|p| p.decoded_name());
+      let all_ws: Vec<_> = obj
+        .children()
+        .into_iter()
+        .filter_map(|c| match c {
+          CstNode::Leaf(CstLeafNode::Whitespace(ws)) => Some(ws),
+          _ => None,
+        })
+        .collect();
+      assert!(all_ws.len() >= 2);
+      all_ws[0].set_value("X".to_string());
+      for other in &all_ws[1..] {
+        assert_eq!(other.value(), indent, "mutating copied whitespace aliased a sibling");
+      }
+    }
+  }
+
+  #[test]
+  fn escape_string_lit_control_chars_and_utf8() {
+    let inputs = [
+      ("", "\"\""),
+      ("plain_ascii", "\"plain_ascii\""),
+      ("\u{0000}\u{0007}\u{001f}", "\"\\u0000\\u0007\\u001f\""),
+      ("\u{007f}", "\"\\u007f\""),
+      ("\u{0080}\u{0085}\u{009f}", "\"\\u0080\\u0085\\u009f\""),
+      ("\u{00a0}\u{00bf}", "\"\u{00a0}\u{00bf}\""),
+      (
+        "héllo\"\\/\n\r\t\u{0008}\u{000c}日本語\u{0080}😀\u{007f}",
+        "\"héllo\\\"\\\\/\\n\\r\\t\\b\\f日本語\\u0080😀\\u007f\"",
+      ),
+    ];
+
+    for (raw_input, expected_lit) in inputs {
+      let root = build_cst("[]");
+      let arr = root.array_value().unwrap();
+      let inserted = arr.append(raw_input.into());
+      let str_lit = inserted.as_string_lit().unwrap();
+      assert_eq!(str_lit.raw_value(), expected_lit, "input: {raw_input:?}");
+      assert_eq!(str_lit.decoded_value().unwrap(), raw_input, "round-trip: {raw_input:?}");
+    }
+  }
+
+  #[test]
+  fn build_input_value_nested_and_sibling_indentation() {
+    // non-empty initial indent with nested & sibling objects/arrays and inline arrays
+    let root = build_cst("{\n  \"outer\": {\n    \"target\": 1\n  }\n}");
+    let outer = root.object_value().unwrap().object_value("outer").unwrap();
+    outer.get("target").unwrap().set_value(json!({
+      a: {
+        deep: [1, 2, 3],
+        nested_arr: [{ x: 1 }, { y: 2 }],
+      },
+      b: {
+        empty_arr: [],
+        empty_obj: {},
+        inline: ["a", "b"],
+      },
+    }));
+    assert_eq!(
+      root.to_string(),
+      "{\n  \"outer\": {\n    \"target\": {\n      \"a\": {\n        \"deep\": [1, 2, 3],\n        \"nested_arr\": [\n          {\n            \"x\": 1\n          },\n          {\n            \"y\": 2\n          }\n        ]\n      },\n      \"b\": {\n        \"empty_arr\": [],\n        \"empty_obj\": {},\n        \"inline\": [\"a\", \"b\"]\n      }\n    }\n  }\n}"
+    );
+
+    // empty initial indent (root level) with sibling containers and trailing single-line array
+    let root = build_cst("");
+    root.set_value(json!([
+      { first: [1, 2] },
+      { second: { inner: [3, 4] } },
+      [5, 6],
+    ]));
+    assert_eq!(
+      root.to_string(),
+      "[\n  {\n    \"first\": [1, 2]\n  },\n  {\n    \"second\": {\n      \"inner\": [3, 4]\n    }\n  },\n  [5, 6]\n]\n"
+    );
+  }
+
+  #[test]
+  fn pin_comment_headers_matches_custom_rule_with_stray_token_line() {
+    // manipulated container with a stray comma token on its own line above a property
+    let make_case = || {
+      let root = build_cst("{\n  \"b\": 2,\n  \"a\": 1\n}");
+      let obj = root.object_value().unwrap();
+      let mut insert_at = obj.get("a").unwrap().child_index();
+      let arena = obj.arena();
+      let container: super::CstContainerNode = obj.clone().into();
+      container.raw_insert_child(Some(&mut insert_at), super::CstToken::new(arena, ',').into());
+      let nl = arena
+        .borrow_mut()
+        .alloc(super::NodeData::Newline(CstNewlineKind::LineFeed));
+      let ws = super::CstWhitespace::new(arena, "  ".to_string());
+      arena.borrow_mut().insert_child(obj.0.id, Some(&mut insert_at), nl);
+      container.raw_insert_child(Some(&mut insert_at), ws.into());
+      (root, obj)
+    };
+
+    let (root_fast, obj_fast) = make_case();
+    obj_fast
+      .sort_properties()
+      .pin_comment_headers()
+      .by_key(|p| p.decoded_name());
+
+    let (root_custom, obj_custom) = make_case();
+    obj_custom
+      .sort_properties()
+      .pin_comment_headers_with(|prop, comments| {
+        if prop.has_blank_line_before() {
+          comments.len()
+        } else {
+          0
+        }
+      })
+      .by_key(|p| p.decoded_name());
+
+    assert_eq!(root_fast.to_string(), root_custom.to_string());
   }
 }

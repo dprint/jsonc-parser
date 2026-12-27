@@ -279,7 +279,7 @@ macro_rules! json {
   (@object [$($entries:expr,)*] $key:tt : null $(, $($rest:tt)*)?) => {
     $crate::json!(
       @object
-      [$($entries,)* (::std::string::ToString::to_string(&$crate::json!(@key $key)), $crate::cst::CstInputValue::Null),]
+      [$($entries,)* ($crate::json!(@key_string $key), $crate::cst::CstInputValue::Null),]
       $($($rest)*)?
     )
   };
@@ -287,7 +287,7 @@ macro_rules! json {
   (@object [$($entries:expr,)*] $key:tt : [ $($arr:tt)* ] $(, $($rest:tt)*)?) => {
     $crate::json!(
       @object
-      [$($entries,)* (::std::string::ToString::to_string(&$crate::json!(@key $key)), $crate::json!([ $($arr)* ])),]
+      [$($entries,)* ($crate::json!(@key_string $key), $crate::json!([ $($arr)* ])),]
       $($($rest)*)?
     )
   };
@@ -295,7 +295,7 @@ macro_rules! json {
   (@object [$($entries:expr,)*] $key:tt : { $($obj:tt)* } $(, $($rest:tt)*)?) => {
     $crate::json!(
       @object
-      [$($entries,)* (::std::string::ToString::to_string(&$crate::json!(@key $key)), $crate::json!({ $($obj)* })),]
+      [$($entries,)* ($crate::json!(@key_string $key), $crate::json!({ $($obj)* })),]
       $($($rest)*)?
     )
   };
@@ -306,7 +306,7 @@ macro_rules! json {
       [
         $($entries,)*
         (
-          ::std::string::ToString::to_string(&$crate::json!(@key $key)),
+          $crate::json!(@key_string $key),
           ::std::convert::Into::<$crate::cst::CstInputValue>::into($value)
         ),
       ]
@@ -314,22 +314,22 @@ macro_rules! json {
     )
   };
 
-  (@key ($key:expr)) => {
-    $key
+  (@key_string ($key:expr)) => {
+    ::std::string::ToString::to_string(&($key))
   };
 
-  (@key $key:ident) => {{
+  (@key_string $key:ident) => {{
     let key = ::std::stringify!($key);
-    key.strip_prefix("r#").unwrap_or(key)
+    ::std::string::String::from(key.strip_prefix("r#").unwrap_or(key))
   }};
 
   // match bare `_` before `$key:expr` so it produces `"_"` instead of a placeholder expression
-  (@key _) => {
-    "_"
+  (@key_string _) => {
+    ::std::string::String::from("_")
   };
 
-  (@key $key:expr) => {
-    $key
+  (@key_string $key:expr) => {
+    ::std::string::ToString::to_string(&($key))
   };
 }
 
