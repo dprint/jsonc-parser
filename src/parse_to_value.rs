@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::ParseOptions;
 use super::errors::*;
 use super::tokens::Token;
@@ -36,15 +38,12 @@ pub fn parse_to_value<'a>(text: &'a str, options: &ParseOptions) -> Result<Optio
   Ok(Some(value))
 }
 
+// keep non-recursive work in helpers so debug stack frames stay small at depth 512
 fn parse_value<'a>(parser: &mut JsoncParser<'a>, token: Token<'a>) -> Result<JsonValue<'a>, ParseError> {
   match token {
     Token::OpenBrace => parse_object(parser),
     Token::OpenBracket => parse_array(parser),
-    Token::String(s) => Ok(JsonValue::String(s)),
-    Token::Number(n) => Ok(JsonValue::Number(n)),
-    Token::Boolean(b) => Ok(JsonValue::Boolean(b)),
-    Token::Null => Ok(JsonValue::Null),
-    other => Err(parser.unexpected_token_error(&other)),
+    other => parse_non_container_value(parser, other),
   }
 }
 
@@ -53,61 +52,86 @@ fn parse_object<'a>(parser: &mut JsoncParser<'a>) -> Result<JsonValue<'a>, Parse
   let mut props = Map::default();
   let mut first = true;
 
-  loop {
-    match parser.scan_object_entry(first)? {
-      None => break,
-      Some(key) => {
-        first = false;
-        let key_string = key.into_cow();
-        parser.scan_object_colon()?;
-        match parser.scan()? {
-          Some(value_token) => {
-            let value = parse_value(parser, value_token)?;
-            props.insert(key_string, value);
-          }
-          None => {
-            parser.exit_container();
-            return Err(
-              parser
-                .scanner
-                .create_error_for_current_token(ParseErrorKind::ExpectedObjectValue),
-            );
-          }
-        }
-      }
-    }
+  while let Some((key, value_token)) = scan_object_entry_and_value_token(parser, first)? {
+    first = false;
+    let value = parse_value(parser, value_token)?;
+    insert_object_prop(&mut props, key, value);
   }
 
+  Ok(finish_object(parser, props))
+}
+
+fn scan_object_entry_and_value_token<'a>(
+  parser: &mut JsoncParser<'a>,
+  first: bool,
+) -> Result<Option<(Cow<'a, str>, Token<'a>)>, ParseError> {
+  let Some(key) = parser.scan_object_entry(first)? else {
+    return Ok(None);
+  };
+  let key_string = key.into_cow();
+  parser.scan_object_colon()?;
+  match parser.scan()? {
+    Some(value_token) => Ok(Some((key_string, value_token))),
+    None => Err(
+      parser
+        .scanner
+        .create_error_for_current_token(ParseErrorKind::ExpectedObjectValue),
+    ),
+  }
+}
+
+fn insert_object_prop<'a>(props: &mut Map<Cow<'a, str>, JsonValue<'a>>, key: Cow<'a, str>, value: JsonValue<'a>) {
+  props.insert(key, value);
+}
+
+fn finish_object<'a>(parser: &mut JsoncParser<'a>, props: Map<Cow<'a, str>, JsonValue<'a>>) -> JsonValue<'a> {
   parser.exit_container();
-  Ok(JsonValue::Object(JsonObject::new(props)))
+  JsonValue::Object(JsonObject::new(props))
 }
 
 fn parse_array<'a>(parser: &mut JsoncParser<'a>) -> Result<JsonValue<'a>, ParseError> {
   parser.enter_container()?;
   let mut elements = Vec::new();
+  let mut first = true;
 
-  let mut token = parser.scan()?;
-
-  loop {
-    match token {
-      Some(Token::CloseBracket) => break,
-      None => {
-        parser.exit_container();
-        return Err(
-          parser
-            .scanner
-            .create_error_for_current_token(ParseErrorKind::UnterminatedArray),
-        );
-      }
-      Some(value_token) => {
-        elements.push(parse_value(parser, value_token)?);
-      }
-    }
-    token = parser.scan_array_comma()?;
+  while let Some(value_token) = scan_array_element_token(parser, first)? {
+    first = false;
+    elements.push(parse_value(parser, value_token)?);
   }
 
+  Ok(finish_array(parser, elements))
+}
+
+fn scan_array_element_token<'a>(parser: &mut JsoncParser<'a>, first: bool) -> Result<Option<Token<'a>>, ParseError> {
+  let token = if first {
+    parser.scan()?
+  } else {
+    parser.scan_array_comma()?
+  };
+  match token {
+    Some(Token::CloseBracket) => Ok(None),
+    Some(value_token) => Ok(Some(value_token)),
+    None => Err(
+      parser
+        .scanner
+        .create_error_for_current_token(ParseErrorKind::UnterminatedArray),
+    ),
+  }
+}
+
+fn finish_array<'a>(parser: &mut JsoncParser<'a>, elements: Vec<JsonValue<'a>>) -> JsonValue<'a> {
   parser.exit_container();
-  Ok(JsonValue::Array(JsonArray::new(elements)))
+  JsonValue::Array(JsonArray::new(elements))
+}
+
+fn parse_non_container_value<'a>(parser: &JsoncParser<'a>, token: Token<'a>) -> Result<JsonValue<'a>, ParseError> {
+  match token {
+    Token::String(s) => Ok(JsonValue::String(s)),
+    Token::Number(n) => Ok(JsonValue::Number(n)),
+    Token::Boolean(b) => Ok(JsonValue::Boolean(b)),
+    Token::Null => Ok(JsonValue::Null),
+    other => Err(parser.unexpected_token_error(&other)),
+  }
 }
 
 #[cfg(test)]
@@ -994,5 +1018,46 @@ mod tests {
         .into()
       )
     );
+  }
+
+  #[test]
+  fn depth_512_parse_to_value_fits_in_1mb_stack() {
+    let handle = std::thread::Builder::new()
+      .stack_size(1024 * 1024)
+      .spawn(|| {
+        let obj_json = format!("{}1{}", "{\"q\":".repeat(512), "}".repeat(512));
+        let obj_val = parse_to_value(&obj_json, &ParseOptions::default()).unwrap().unwrap();
+        let mut cursor = &obj_val;
+        for _ in 0..512 {
+          cursor = match cursor {
+            JsonValue::Object(obj) => obj.get("q").unwrap(),
+            other => panic!("expected object, got {other:?}"),
+          };
+        }
+        assert_eq!(*cursor, JsonValue::Number("1"));
+        drop(obj_val);
+
+        let arr_json = format!("{}1{}", "[".repeat(512), "]".repeat(512));
+        let arr_val = parse_to_value(&arr_json, &ParseOptions::default()).unwrap().unwrap();
+        let mut cursor = &arr_val;
+        for _ in 0..512 {
+          cursor = match cursor {
+            JsonValue::Array(arr) => arr.get(0).unwrap(),
+            other => panic!("expected array, got {other:?}"),
+          };
+        }
+        assert_eq!(*cursor, JsonValue::Number("1"));
+        drop(arr_val);
+
+        for too_deep in [
+          format!("{}1{}", "{\"q\":".repeat(513), "}".repeat(513)),
+          format!("{}1{}", "[".repeat(513), "]".repeat(513)),
+        ] {
+          let err = parse_to_value(&too_deep, &ParseOptions::default()).unwrap_err();
+          assert!(matches!(err.kind(), ParseErrorKind::NestingDepthExceeded));
+        }
+      })
+      .unwrap();
+    handle.join().unwrap();
   }
 }

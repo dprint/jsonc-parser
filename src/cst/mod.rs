@@ -37,7 +37,6 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::fmt::Display;
-use std::iter::Peekable;
 use std::ops::Range;
 use std::rc::Rc;
 use std::rc::Weak;
@@ -321,7 +320,37 @@ impl<T> CstValueInner<T> {
   }
 }
 
-type CstChildrenInner = CstValueInner<Vec<CstNode>>;
+#[derive(Debug)]
+struct CstChildrenInner {
+  parent: Option<ParentInfo>,
+  value: Vec<CstNode>,
+}
+
+impl CstChildrenInner {
+  fn new() -> Rc<RefCell<Self>> {
+    Rc::new(RefCell::new(Self {
+      parent: None,
+      value: Vec::new(),
+    }))
+  }
+}
+
+impl Drop for CstChildrenInner {
+  fn drop(&mut self) {
+    if self.value.is_empty() {
+      return;
+    }
+    // drain iteratively so dropping a deeply nested CST does not overflow the stack
+    let mut stack = std::mem::take(&mut self.value);
+    while let Some(node) = stack.pop() {
+      if let CstNode::Container(container) = node
+        && let Ok(cell) = Rc::try_unwrap(container.into_inner())
+      {
+        stack.append(&mut cell.into_inner().value);
+      }
+    }
+  }
+}
 
 /// All the different kinds of nodes that can appear in the CST.
 #[derive(Debug, Clone)]
@@ -656,17 +685,14 @@ impl CstNode {
   /// ```
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    match self {
-      CstNode::Container(container) => container.to_serde_value(),
-      CstNode::Leaf(leaf) => leaf.to_serde_value(),
-    }
+    cst_node_to_serde_value(self.clone())
   }
 }
 
 impl Display for CstNode {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     match self {
-      CstNode::Container(node) => node.fmt(f),
+      CstNode::Container(node) => fmt_container_inner(node.inner(), f),
       CstNode::Leaf(node) => node.fmt(f),
     }
   }
@@ -822,17 +848,32 @@ impl CstContainerNode {
     }
   }
 
-  #[inline(always)]
+  fn inner(&self) -> &Rc<RefCell<CstChildrenInner>> {
+    match self {
+      CstContainerNode::Root(node) => &node.0,
+      CstContainerNode::Object(node) => &node.0,
+      CstContainerNode::ObjectProp(node) => &node.0,
+      CstContainerNode::Array(node) => &node.0,
+    }
+  }
+
+  fn into_inner(self) -> Rc<RefCell<CstChildrenInner>> {
+    match self {
+      CstContainerNode::Root(node) => node.0,
+      CstContainerNode::Object(node) => node.0,
+      CstContainerNode::ObjectProp(node) => node.0,
+      CstContainerNode::Array(node) => node.0,
+    }
+  }
+
   fn raw_append_child(&self, child: CstNode) {
     self.raw_insert_child(None, child);
   }
 
-  #[inline(always)]
   fn raw_insert_child(&self, index: Option<&mut usize>, child: CstNode) {
     self.raw_insert_children(index, vec![child]);
   }
 
-  #[inline(always)]
   fn raw_append_children(&self, children: Vec<CstNode>) {
     self.raw_insert_children(None, children);
   }
@@ -1000,12 +1041,7 @@ impl CstContainerNode {
   /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    match self {
-      CstContainerNode::Root(node) => node.to_serde_value(),
-      CstContainerNode::Array(node) => node.to_serde_value(),
-      CstContainerNode::Object(node) => node.to_serde_value(),
-      CstContainerNode::ObjectProp(node) => node.to_serde_value(),
-    }
+    cst_node_to_serde_value(self.clone().into())
   }
 }
 
@@ -1017,12 +1053,7 @@ impl From<CstContainerNode> for CstNode {
 
 impl Display for CstContainerNode {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match self {
-      CstContainerNode::Root(node) => node.fmt(f),
-      CstContainerNode::Object(node) => node.fmt(f),
-      CstContainerNode::ObjectProp(node) => node.fmt(f),
-      CstContainerNode::Array(node) => node.fmt(f),
-    }
+    fmt_container_inner(self.inner(), f)
   }
 }
 
@@ -1361,17 +1392,8 @@ impl CstRootNode {
   /// That will always be determined based on whether the file uses
   /// trailing commas or not, so it's probably best to do this last.
   pub fn set_trailing_commas(&self, mode: TrailingCommaMode) {
-    let Some(value) = self.value() else {
-      return;
-    };
-
-    match value {
-      CstNode::Container(container) => match container {
-        CstContainerNode::Array(n) => n.set_trailing_commas(mode),
-        CstContainerNode::Object(n) => n.set_trailing_commas(mode),
-        _ => {}
-      },
-      CstNode::Leaf(_) => {}
+    if let Some(CstNode::Container(container)) = self.value() {
+      set_trailing_commas(mode, container);
     }
   }
 
@@ -1390,16 +1412,13 @@ impl CstRootNode {
   /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    self.value()?.to_serde_value()
+    cst_node_to_serde_value(self.clone().into())
   }
 }
 
 impl Display for CstRootNode {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    for child in &self.0.borrow().value {
-      write!(f, "{}", child)?;
-    }
-    Ok(())
+    fmt_container_inner(&self.0, f)
   }
 }
 
@@ -1650,7 +1669,7 @@ impl CstObject {
   add_root_node_method!();
 
   fn new_no_tokens() -> Self {
-    Self(CstValueInner::new(Vec::new()))
+    Self(CstChildrenInner::new())
   }
 
   fn new_with_tokens() -> Self {
@@ -1870,11 +1889,7 @@ impl CstObject {
 
   /// Ensures this object and all its descendants use trailing commas.
   pub fn set_trailing_commas(&self, mode: TrailingCommaMode) {
-    set_trailing_commas(
-      mode,
-      &self.clone().into(),
-      self.properties().into_iter().map(|c| c.into()),
-    );
+    set_trailing_commas(mode, self.clone().into());
   }
 
   /// Ensures the object spans multiple lines.
@@ -1892,22 +1907,13 @@ impl CstObject {
   /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    let mut map = serde_json::map::Map::new();
-    for prop in self.properties() {
-      if let (Some(name), Some(value)) = (prop.decoded_name(), prop.to_serde_value()) {
-        map.insert(name, value);
-      }
-    }
-    Some(serde_json::Value::Object(map))
+    cst_node_to_serde_value(self.clone().into())
   }
 }
 
 impl Display for CstObject {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    for child in &self.0.borrow().value {
-      write!(f, "{}", child)?;
-    }
-    Ok(())
+    fmt_container_inner(&self.0, f)
   }
 }
 
@@ -1923,7 +1929,7 @@ impl CstObjectProp {
   add_root_node_method!();
 
   fn new() -> Self {
-    Self(CstValueInner::new(Vec::new()))
+    Self(CstChildrenInner::new())
   }
 
   /// Name of the object property.
@@ -2098,7 +2104,7 @@ impl CstObjectProp {
   /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    self.value()?.to_serde_value()
+    cst_node_to_serde_value(self.clone().into())
   }
 
   fn replace_value_node(&self, existing: Option<CstNode>, replacement: CstNode) {
@@ -2118,10 +2124,7 @@ impl CstObjectProp {
 
 impl Display for CstObjectProp {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    for child in &self.0.borrow().value {
-      write!(f, "{}", child)?;
-    }
-    Ok(())
+    fmt_container_inner(&self.0, f)
   }
 }
 
@@ -2189,7 +2192,7 @@ impl CstArray {
   add_root_node_method!();
 
   fn new_no_tokens() -> Self {
-    Self(CstValueInner::new(Vec::new()))
+    Self(CstChildrenInner::new())
   }
 
   fn new_with_tokens() -> Self {
@@ -2279,7 +2282,7 @@ impl CstArray {
 
   /// Ensures this array and all its descendants use trailing commas.
   pub fn set_trailing_commas(&self, mode: TrailingCommaMode) {
-    set_trailing_commas(mode, &self.clone().into(), self.elements().into_iter());
+    set_trailing_commas(mode, self.clone().into());
   }
 
   fn insert_or_append(&self, index: Option<usize>, value: CstInputValue) -> CstNode {
@@ -2311,21 +2314,13 @@ impl CstArray {
   /// Requires the `serde_json` feature.
   #[cfg(feature = "serde_json")]
   pub fn to_serde_value(&self) -> Option<serde_json::Value> {
-    self
-      .elements()
-      .into_iter()
-      .map(|element| element.to_serde_value())
-      .collect::<Option<Vec<_>>>()
-      .map(serde_json::Value::Array)
+    cst_node_to_serde_value(self.clone().into())
   }
 }
 
 impl Display for CstArray {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    for child in &self.0.borrow().value {
-      write!(f, "{}", child)?;
-    }
-    Ok(())
+    fmt_container_inner(&self.0, f)
   }
 }
 
@@ -2523,10 +2518,7 @@ struct CstBuilder<'a> {
 
 impl<'a> CstBuilder<'a> {
   pub fn build(&mut self, ast_value: Option<crate::ast::Value<'a>>) -> CstRootNode {
-    let root_node = CstContainerNode::Root(CstRootNode(Rc::new(RefCell::new(CstChildrenInner {
-      parent: None,
-      value: Vec::new(),
-    }))));
+    let root_node = CstContainerNode::Root(CstRootNode(CstChildrenInner::new()));
 
     if let Some(ast_value) = ast_value {
       let range = ast_value.range();
@@ -2590,44 +2582,102 @@ impl<'a> CstBuilder<'a> {
     }
   }
 
-  fn build_value(&mut self, container: &CstContainerNode, ast_value: ast::Value<'_>) {
-    match ast_value {
-      ast::Value::StringLit(string_lit) => self.build_string_lit(container, string_lit),
-      ast::Value::NumberLit(number_lit) => {
-        container.raw_append_child(CstNumberLit::new(number_lit.value.to_string()).into())
+  fn build_value(&mut self, container: &CstContainerNode, ast_value: ast::Value<'a>) {
+    let mut stack = Vec::new();
+    if let Some(frame) = self.append_value(container, ast_value) {
+      stack.push(frame);
+    }
+
+    while let Some(frame) = stack.last_mut() {
+      let next_frame = match frame {
+        BuildFrame::Object {
+          container,
+          properties,
+          last_range_end,
+          end,
+        } => {
+          if let Some(prop) = properties.next() {
+            self.scan_from_to(container, *last_range_end, prop.range.start);
+            *last_range_end = prop.range.end;
+            self.append_object_prop(container, prop)
+          } else {
+            self.scan_from_to(container, *last_range_end, *end);
+            stack.pop();
+            continue;
+          }
+        }
+        BuildFrame::Array {
+          container,
+          elements,
+          last_range_end,
+          end,
+        } => {
+          if let Some(element) = elements.next() {
+            let element_range = element.range();
+            self.scan_from_to(container, *last_range_end, element_range.start);
+            *last_range_end = element_range.end;
+            self.append_value(container, element)
+          } else {
+            self.scan_from_to(container, *last_range_end, *end);
+            stack.pop();
+            continue;
+          }
+        }
+      };
+
+      if let Some(next_frame) = next_frame {
+        stack.push(next_frame);
       }
-      ast::Value::BooleanLit(boolean_lit) => container.raw_append_child(CstBooleanLit::new(boolean_lit.value).into()),
+    }
+  }
+
+  fn append_value(&self, container: &CstContainerNode, ast_value: ast::Value<'a>) -> Option<BuildFrame<'a>> {
+    match ast_value {
+      ast::Value::StringLit(string_lit) => {
+        self.build_string_lit(container, string_lit);
+        None
+      }
+      ast::Value::NumberLit(number_lit) => {
+        container.raw_append_child(CstNumberLit::new(number_lit.value.to_string()).into());
+        None
+      }
+      ast::Value::BooleanLit(boolean_lit) => {
+        container.raw_append_child(CstBooleanLit::new(boolean_lit.value).into());
+        None
+      }
       ast::Value::Object(object) => {
-        let object = self.build_object(object);
-        container.raw_append_child(object.into())
+        let object_container = CstContainerNode::Object(CstObject::new_no_tokens());
+        container.raw_append_child(object_container.clone().into());
+        Some(BuildFrame::Object {
+          container: object_container,
+          properties: object.properties.into_iter(),
+          last_range_end: object.range.start,
+          end: object.range.end,
+        })
       }
       ast::Value::Array(array) => {
-        let array = self.build_array(array);
-        container.raw_append_child(array.into())
+        let array_container = CstContainerNode::Array(CstArray::new_no_tokens());
+        container.raw_append_child(array_container.clone().into());
+        Some(BuildFrame::Array {
+          container: array_container,
+          elements: array.elements.into_iter(),
+          last_range_end: array.range.start,
+          end: array.range.end,
+        })
       }
-      ast::Value::NullKeyword(_) => container.raw_append_child(CstNullKeyword::new().into()),
+      ast::Value::NullKeyword(_) => {
+        container.raw_append_child(CstNullKeyword::new().into());
+        None
+      }
     }
   }
 
-  fn build_object(&mut self, object: ast::Object<'_>) -> CstContainerNode {
-    let container = CstContainerNode::Object(CstObject::new_no_tokens());
-    let mut last_range_end = object.range.start;
-    for prop in object.properties {
-      self.scan_from_to(&container, last_range_end, prop.range.start);
-      last_range_end = prop.range.end;
-      let object_prop = self.build_object_prop(prop);
-      container.raw_append_child(CstNode::Container(object_prop));
-    }
-    self.scan_from_to(&container, last_range_end, object.range.end);
-
-    container
-  }
-
-  fn build_object_prop(&mut self, prop: ast::ObjectProp<'_>) -> CstContainerNode {
+  fn append_object_prop(&mut self, parent: &CstContainerNode, prop: ast::ObjectProp<'a>) -> Option<BuildFrame<'a>> {
     let container = CstContainerNode::ObjectProp(CstObjectProp::new());
+    parent.raw_append_child(CstNode::Container(container.clone()));
+
     let name_range = prop.name.range();
     let value_range = prop.value.range();
-
     match prop.name {
       ast::ObjectPropName::String(string_lit) => {
         self.build_string_lit(&container, string_lit);
@@ -2638,9 +2688,7 @@ impl<'a> CstBuilder<'a> {
     }
 
     self.scan_from_to(&container, name_range.end, value_range.start);
-    self.build_value(&container, prop.value);
-
-    container
+    self.append_value(&container, prop.value)
   }
 
   fn build_token(&self, container: &CstContainerNode, value: char) {
@@ -2683,20 +2731,21 @@ impl<'a> CstBuilder<'a> {
   fn build_string_lit(&self, container: &CstContainerNode, lit: ast::StringLit<'_>) {
     container.raw_append_child(CstStringLit::new(self.text[lit.range.start..lit.range.end].to_string()).into());
   }
+}
 
-  fn build_array(&mut self, array: ast::Array<'_>) -> CstContainerNode {
-    let container = CstContainerNode::Array(CstArray::new_no_tokens());
-    let mut last_range_end = array.range.start;
-    for element in array.elements {
-      let element_range = element.range();
-      self.scan_from_to(&container, last_range_end, element_range.start);
-      self.build_value(&container, element);
-      last_range_end = element_range.end;
-    }
-    self.scan_from_to(&container, last_range_end, array.range.end);
-
-    container
-  }
+enum BuildFrame<'a> {
+  Object {
+    container: CstContainerNode,
+    properties: std::vec::IntoIter<ast::ObjectProp<'a>>,
+    last_range_end: usize,
+    end: usize,
+  },
+  Array {
+    container: CstContainerNode,
+    elements: std::vec::IntoIter<ast::Value<'a>>,
+    last_range_end: usize,
+    end: usize,
+  },
 }
 
 /// A sort of an object's properties, waiting to be told how to order them.
@@ -3840,82 +3889,288 @@ fn insert_or_append_to_container(
   inserted_node
 }
 
-fn set_trailing_commas(
-  mode: TrailingCommaMode,
-  parent: &CstContainerNode,
-  elems_or_props: impl Iterator<Item = CstNode>,
-) {
-  let mut elems_or_props = elems_or_props.peekable();
-  while let Some(element) = elems_or_props.next() {
+fn fmt_container_inner(root: &Rc<RefCell<CstChildrenInner>>, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+  let mut stack = vec![(Rc::clone(root), 0usize)];
+  while let Some((container, index)) = stack.last_mut() {
+    let next_container = {
+      let borrowed = container.borrow();
+      let children = &borrowed.value;
+      let mut next = None;
+      while *index < children.len() {
+        let child = &children[*index];
+        *index += 1;
+        match child {
+          CstNode::Leaf(leaf) => leaf.fmt(f)?,
+          CstNode::Container(child_container) => {
+            next = Some(Rc::clone(child_container.inner()));
+            break;
+          }
+        }
+      }
+      next
+    };
+    if let Some(child_inner) = next_container {
+      stack.push((child_inner, 0));
+    } else {
+      stack.pop();
+    }
+  }
+  Ok(())
+}
+
+#[cfg(feature = "serde_json")]
+fn cst_node_to_serde_value(node: CstNode) -> Option<serde_json::Value> {
+  enum SerdeFrame {
+    Object {
+      map: serde_json::map::Map<String, serde_json::Value>,
+      properties: std::vec::IntoIter<CstObjectProp>,
+      pending_key: Option<String>,
+    },
+    Array {
+      elements: Vec<serde_json::Value>,
+      remaining: std::vec::IntoIter<CstNode>,
+    },
+  }
+
+  fn resolve_node(mut node: CstNode) -> Option<Result<serde_json::Value, SerdeFrame>> {
+    loop {
+      match node {
+        CstNode::Leaf(leaf) => return leaf.to_serde_value().map(Ok),
+        CstNode::Container(CstContainerNode::Root(root)) => node = root.value()?,
+        CstNode::Container(CstContainerNode::ObjectProp(prop)) => node = prop.value()?,
+        CstNode::Container(CstContainerNode::Object(obj)) => {
+          return Some(Err(SerdeFrame::Object {
+            map: serde_json::map::Map::new(),
+            properties: obj.properties().into_iter(),
+            pending_key: None,
+          }));
+        }
+        CstNode::Container(CstContainerNode::Array(arr)) => {
+          let remaining = arr.elements();
+          let capacity = remaining.len();
+          return Some(Err(SerdeFrame::Array {
+            elements: Vec::with_capacity(capacity),
+            remaining: remaining.into_iter(),
+          }));
+        }
+      }
+    }
+  }
+
+  let mut stack = Vec::new();
+  let mut completed: Option<Option<serde_json::Value>> = match resolve_node(node) {
+    None => return None,
+    Some(Ok(value)) => return Some(value),
+    Some(Err(frame)) => {
+      stack.push(frame);
+      None
+    }
+  };
+
+  loop {
+    if let Some(child_result) = completed.take() {
+      let Some(parent) = stack.last_mut() else {
+        return child_result;
+      };
+      match parent {
+        SerdeFrame::Object { map, pending_key, .. } => {
+          let key = pending_key.take().unwrap();
+          if let Some(value) = child_result {
+            map.insert(key, value);
+          }
+        }
+        SerdeFrame::Array { elements, .. } => {
+          if let Some(value) = child_result {
+            elements.push(value);
+          } else {
+            stack.pop();
+            completed = Some(None);
+            continue;
+          }
+        }
+      }
+    }
+
+    let Some(frame) = stack.last_mut() else {
+      unreachable!();
+    };
+
+    match frame {
+      SerdeFrame::Object {
+        map,
+        properties,
+        pending_key,
+      } => {
+        let mut next_frame = None;
+        for prop in properties.by_ref() {
+          let Some(name) = prop.decoded_name() else {
+            continue;
+          };
+          let Some(value_node) = prop.value() else {
+            continue;
+          };
+          match resolve_node(value_node) {
+            None => continue,
+            Some(Ok(value)) => {
+              map.insert(name, value);
+            }
+            Some(Err(child_frame)) => {
+              *pending_key = Some(name);
+              next_frame = Some(child_frame);
+              break;
+            }
+          }
+        }
+        if let Some(child_frame) = next_frame {
+          stack.push(child_frame);
+        } else {
+          let Some(SerdeFrame::Object { map, .. }) = stack.pop() else {
+            unreachable!();
+          };
+          completed = Some(Some(serde_json::Value::Object(map)));
+        }
+      }
+      SerdeFrame::Array { elements, remaining } => {
+        let mut next_frame = None;
+        let mut failed = false;
+        for elem in remaining.by_ref() {
+          match resolve_node(elem) {
+            None => {
+              failed = true;
+              break;
+            }
+            Some(Ok(value)) => {
+              elements.push(value);
+            }
+            Some(Err(child_frame)) => {
+              next_frame = Some(child_frame);
+              break;
+            }
+          }
+        }
+        if failed {
+          stack.pop();
+          completed = Some(None);
+        } else if let Some(child_frame) = next_frame {
+          stack.push(child_frame);
+        } else {
+          let Some(SerdeFrame::Array { elements, .. }) = stack.pop() else {
+            unreachable!();
+          };
+          completed = Some(Some(serde_json::Value::Array(elements)));
+        }
+      }
+    }
+  }
+}
+
+fn set_trailing_commas(mode: TrailingCommaMode, container: CstContainerNode) {
+  let mut stack = vec![container];
+  while let Some(parent) = stack.pop() {
+    let elems_or_props: Vec<CstNode> = match &parent {
+      CstContainerNode::Object(object) => object.properties().into_iter().map(Into::into).collect(),
+      CstContainerNode::Array(array) => array.elements(),
+      CstContainerNode::Root(_) | CstContainerNode::ObjectProp(_) => continue,
+    };
+
     // handle last element
-    if elems_or_props.peek().is_none() {
+    if let Some(last) = elems_or_props.last() {
       let should_have_trailing_comma = match mode {
         TrailingCommaMode::Never => false,
         TrailingCommaMode::IfMultiline => parent.children().iter().any(|c| c.is_newline()),
       };
       if should_have_trailing_comma {
-        if element.trailing_comma().is_none() {
-          let mut insert_index = element.child_index() + 1;
+        if last.trailing_comma().is_none() {
+          let mut insert_index = last.child_index() + 1;
           parent.raw_insert_child(Some(&mut insert_index), CstToken::new(',').into());
         }
-      } else if let Some(trailing_comma) = element.trailing_comma() {
+      } else if let Some(trailing_comma) = last.trailing_comma() {
         trailing_comma.remove();
       }
     }
 
     // handle children
-    let maybe_prop_value = element.as_object_prop().and_then(|p| p.value());
-    match maybe_prop_value.unwrap_or(element) {
-      CstNode::Container(CstContainerNode::Array(array)) => {
-        array.set_trailing_commas(mode);
+    for element in elems_or_props.into_iter().rev() {
+      let maybe_prop_value = element.as_object_prop().and_then(|p| p.value());
+      if let CstNode::Container(child @ (CstContainerNode::Array(_) | CstContainerNode::Object(_))) =
+        maybe_prop_value.unwrap_or(element)
+      {
+        stack.push(child);
       }
-      CstNode::Container(CstContainerNode::Object(object)) => {
-        object.set_trailing_commas(mode);
-      }
-      _ => {}
     }
   }
 }
 
 fn trim_inner_start_and_end_blanklines(node: &CstContainerNode) {
-  fn remove_blank_lines_after_first(children: &mut Peekable<impl Iterator<Item = CstNode>>) {
-    // try to find the first newline
-    for child in children.by_ref() {
-      if child.is_whitespace() {
-        // keep searching
-      } else if child.is_newline() {
-        break; // found
-      } else {
-        return; // stop, no leading blank lines
-      }
-    }
-
-    let mut pending = Vec::new();
-    for child in children.by_ref() {
-      if child.is_whitespace() {
-        pending.push(child);
-      } else if child.is_newline() {
-        child.remove();
-        for child in pending.drain(..) {
-          child.remove();
-        }
-      } else {
-        break;
-      }
-    }
-  }
-
   let children = node.children();
   if !has_surrounding_tokens(node, &children) {
     return;
   }
-  let len = children.len();
 
-  // remove blank lines from the front and back
-  let mut children = children.into_iter().skip(1).take(len - 2).peekable();
-  remove_blank_lines_after_first(&mut children);
-  let mut children = children.rev().peekable();
-  remove_blank_lines_after_first(&mut children);
+  let inner_end = children.len() - 1;
+  let mut i = 1;
+
+  // scan forward past the first newline, then mark immediately following blank lines
+  let mut front_remove = 0..0;
+  while i < inner_end && children[i].is_whitespace() {
+    i += 1;
+  }
+  if i < inner_end {
+    if children[i].is_newline() {
+      i += 1;
+      let start = i;
+      let mut end = i;
+      while i < inner_end {
+        if children[i].is_whitespace() {
+          i += 1;
+        } else if children[i].is_newline() {
+          i += 1;
+          end = i;
+        } else {
+          i += 1;
+          break;
+        }
+      }
+      front_remove = start..end;
+    } else {
+      i += 1;
+    }
+  }
+
+  // scan backward over the unconsumed remainder past the last newline, then mark preceding blank lines
+  let mut back_remove = 0..0;
+  let mut j = inner_end;
+  while j > i && children[j - 1].is_whitespace() {
+    j -= 1;
+  }
+  if j > i && children[j - 1].is_newline() {
+    j -= 1;
+    let end = j;
+    let mut start = j;
+    while j > i {
+      if children[j - 1].is_whitespace() {
+        j -= 1;
+      } else if children[j - 1].is_newline() {
+        j -= 1;
+        start = j;
+      } else {
+        break;
+      }
+    }
+    back_remove = start..end;
+  }
+
+  if front_remove.is_empty() && back_remove.is_empty() {
+    return;
+  }
+
+  let mut new_children = Vec::with_capacity(children.len() - front_remove.len() - back_remove.len());
+  for (index, child) in children.into_iter().enumerate() {
+    if !front_remove.contains(&index) && !back_remove.contains(&index) {
+      new_children.push(child);
+    }
+  }
+  node.raw_set_children(new_children);
 }
 
 fn ensure_multiline(container: &CstContainerNode) -> bool {
@@ -6984,6 +7239,16 @@ value3: true
       .unwrap()
       .set_raw_value("'bad".to_string());
     assert_eq!(nested_cst.to_serde_value(), None);
+
+    // object property with unconvertible array is omitted without failing the parent object
+    let obj_cst = build_cst(r#"{"bad": [1, "ok"], "good": 2}"#);
+    let bad_arr = obj_cst.object_value().unwrap().array_value("bad").unwrap();
+    bad_arr.elements()[1]
+      .as_string_lit()
+      .unwrap()
+      .set_raw_value("'bad".to_string());
+    assert_eq!(bad_arr.to_serde_value(), None);
+    assert_eq!(obj_cst.to_serde_value(), Some(serde_json::json!({"good": 2})));
   }
 
   #[test]
@@ -8306,6 +8571,142 @@ value3: true
         .unwrap()
         .remove();
       assert_eq!(cst.single_indent_text().as_deref(), Some("    "));
+    }
+  }
+
+  #[test]
+  fn depth_512_cst_operations_fit_in_1mb_stack() {
+    let handle = std::thread::Builder::new()
+      .stack_size(1024 * 1024)
+      .spawn(|| {
+        let cases = [
+          format!("{}1{}", "{\"q\":".repeat(512), "}".repeat(512)),
+          format!("{}1{}", "[".repeat(512), "]".repeat(512)),
+          format!("{}1{}", "{\"q\":\n".repeat(512), "\n}".repeat(512)),
+          format!("{}1{}", "[\n".repeat(512), "\n]".repeat(512)),
+        ];
+
+        for json in &cases {
+          let root = CstRootNode::parse(json, &crate::ParseOptions::default()).unwrap();
+          assert_eq!(root.to_string(), *json);
+          let value_node = root.value().unwrap();
+          assert_eq!(value_node.to_string(), *json);
+          if let Some(obj) = root.object_value() {
+            assert_eq!(obj.to_string(), *json);
+            let prop = obj.properties().into_iter().next().unwrap();
+            assert_eq!(prop.to_string(), json[1..json.len() - 1].trim());
+          } else if let Some(arr) = root.array_value() {
+            assert_eq!(arr.to_string(), *json);
+          }
+
+          root.set_trailing_commas(TrailingCommaMode::IfMultiline);
+          let with_commas = root.to_string();
+          if json.contains('\n') {
+            assert_ne!(with_commas, *json);
+          } else {
+            assert_eq!(with_commas, *json);
+          }
+
+          root.set_trailing_commas(TrailingCommaMode::Never);
+          assert_eq!(root.to_string(), *json);
+
+          #[cfg(feature = "serde_json")]
+          {
+            let serde_val = root.to_serde_value().unwrap();
+            let mut cursor = &serde_val;
+            for _ in 0..512 {
+              cursor = match cursor {
+                serde_json::Value::Object(map) => &map["q"],
+                serde_json::Value::Array(arr) => &arr[0],
+                other => panic!("expected container, got {other:?}"),
+              };
+            }
+            assert_eq!(*cursor, serde_json::json!(1));
+            drop(serde_val);
+          }
+
+          drop(value_node);
+          drop(root);
+        }
+
+        // dropping a root while retaining an inner subtree keeps that subtree intact
+        {
+          let json = format!("{}1{}", "{\"q\":".repeat(512), "}".repeat(512));
+          let root = CstRootNode::parse(&json, &crate::ParseOptions::default()).unwrap();
+          let inner = root.object_value().unwrap().object_value("q").unwrap();
+          drop(root);
+          assert_eq!(
+            inner.to_string(),
+            format!("{}1{}", "{\"q\":".repeat(511), "}".repeat(511))
+          );
+          drop(inner);
+        }
+
+        let too_deep_cases = [
+          format!("{}1{}", "{\"q\":".repeat(513), "}".repeat(513)),
+          format!("{}1{}", "[".repeat(513), "]".repeat(513)),
+        ];
+        for json in &too_deep_cases {
+          let err = CstRootNode::parse(json, &crate::ParseOptions::default()).unwrap_err();
+          assert!(matches!(
+            err.kind(),
+            crate::errors::ParseErrorKind::NestingDepthExceeded
+          ));
+        }
+      })
+      .unwrap();
+    handle.join().unwrap();
+  }
+
+  #[test]
+  fn trim_inner_start_and_end_blanklines_large_and_edge_cases() {
+    // large blank-line-only array completes in linear time
+    {
+      let input = format!("[{}]", "\n".repeat(20_000));
+      let cst = build_cst(&input);
+      let arr = cst.array_value().unwrap();
+      let trimmed_newline = arr.children()[2].clone();
+      arr.append(json!(1));
+      assert_eq!(cst.to_string(), "[\n  1\n]");
+      assert!(trimmed_newline.parent().is_none());
+      for (i, child) in arr.children().iter().enumerate() {
+        assert_eq!(child.child_index(), i);
+      }
+    }
+
+    // large leading and trailing blank lines around an element
+    {
+      let input = format!("[\n{}  1\n{}]", "\n".repeat(10_000), "\n".repeat(10_000));
+      let cst = build_cst(&input);
+      let arr = cst.array_value().unwrap();
+      arr.append(json!(2));
+      assert_eq!(cst.to_string(), "[\n  1,\n  2\n]");
+    }
+
+    // spaces on blank lines, leading/trailing whitespace, and comments
+    {
+      let cst = build_cst("[\n  \n  // c\n  1\n  \n  \n]");
+      cst.array_value().unwrap().append(json!(2));
+      assert_eq!(cst.to_string(), "[\n  // c\n  1,\n  2\n]");
+    }
+    {
+      let cst = build_cst("[  \n  \n  ]");
+      super::trim_inner_start_and_end_blanklines(&cst.array_value().unwrap().into());
+      assert_eq!(cst.to_string(), "[  \n  ]");
+      cst.array_value().unwrap().append(json!(1));
+      assert_eq!(cst.to_string(), "[\n  1\n  ]");
+    }
+    {
+      let cst = build_cst("[ 1\n\n\n ]");
+      super::trim_inner_start_and_end_blanklines(&cst.array_value().unwrap().into());
+      assert_eq!(cst.to_string(), "[ 1\n ]");
+      cst.array_value().unwrap().append(json!(2));
+      assert_eq!(cst.to_string(), "[ 1,\n  2\n ]");
+    }
+    {
+      let cst = build_cst("{\n  \n  \n  \"a\": 1\n  \n  \n}");
+      cst.object_value().unwrap().append("b", json!(2));
+      assert_eq!(cst.to_string(), "{\n  \"a\": 1,\n  \"b\": 2\n}");
     }
   }
 }
