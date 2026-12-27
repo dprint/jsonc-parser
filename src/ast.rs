@@ -377,14 +377,14 @@ pub struct Array<'a> {
 }
 
 /// Kind of JSONC comment.
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum CommentKind {
   Line,
   Block,
 }
 
 /// JSONC comment.
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Comment<'a> {
   Line(CommentLine<'a>),
   Block(CommentBlock<'a>),
@@ -418,14 +418,14 @@ impl<'a> Ranged for Comment<'a> {
 }
 
 /// Represents a comment line (ex. `// my comment`).
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct CommentLine<'a> {
   pub range: Range,
   pub text: &'a str,
 }
 
 /// Represents a comment block (ex. `/* my comment */`).
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct CommentBlock<'a> {
   pub range: Range,
   pub text: &'a str,
