@@ -7,7 +7,6 @@ use pretty_assertions::assert_eq;
 use std::fs::{self};
 use std::path::Path;
 use std::path::PathBuf;
-use std::rc::Rc;
 
 #[test]
 fn test_specs() {
@@ -85,9 +84,7 @@ fn parse_result_to_test_str(parse_result: &ParseResult) -> String {
   text.push_str("  \"comments\": [");
   let comments = parse_result.comments.as_ref().expect("Expected comments.");
   let collection_count = comments.len();
-  let mut comments = comments.iter().collect::<Vec<_>>();
-  comments.sort_by(|a, b| a.0.cmp(b.0));
-  for (i, comment_collection) in comments.into_iter().enumerate() {
+  for (i, comment_collection) in comments.iter().enumerate() {
     text.push_str("\n    ");
     text.push_str(&comments_to_test_str(comment_collection).replace("\n", "\n    "));
     if i + 1 < collection_count {
@@ -222,7 +219,7 @@ fn null_keyword_to_test_str(null_keyword: &NullKeyword) -> String {
   text
 }
 
-fn comments_to_test_str(comments: (&usize, &Rc<[Comment]>)) -> String {
+fn comments_to_test_str(comments: (usize, &[Comment])) -> String {
   let mut text = String::new();
   text.push_str("{\n");
   text.push_str(&format!("  \"pos\": {},\n", comments.0));

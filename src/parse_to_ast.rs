@@ -1,6 +1,7 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::fmt;
+use std::iter::FusedIterator;
+use std::ops::Index;
 
 use super::ast::*;
 use super::common::Range;
@@ -11,11 +12,6 @@ use super::tokens::Token;
 use super::tokens::TokenAndRange;
 
 const MAX_NESTING_DEPTH: usize = 512;
-
-/// Map where the comments are stored in collections where
-/// the key is the previous token end or start of file or
-/// next token start or end of the file.
-pub type CommentMap<'a> = HashMap<usize, Rc<[Comment<'a>]>>;
 
 /// Strategy for handling comments during parsing.
 ///
@@ -109,10 +105,454 @@ pub struct ParseResult<'a> {
   pub tokens: Option<Vec<TokenAndRange<'a>>>,
 }
 
+/// Parses a string containing JSONC to an AST with comments and tokens.
+///
+/// # Example
+///
+/// ```
+/// use jsonc_parser::CollectOptions;
+/// use jsonc_parser::CommentCollectionStrategy;
+/// use jsonc_parser::parse_to_ast;
+/// use jsonc_parser::ParseOptions;
+///
+/// let parse_result = parse_to_ast(r#"{ "test": 5 } // test"#, &CollectOptions {
+///     comments: CommentCollectionStrategy::Separate, // include comments in result
+///     tokens: true, // include tokens in result
+/// }, &Default::default()).expect("Should parse.");
+/// // ...inspect parse_result for value, tokens, and comments here...
+/// ```
+pub fn parse_to_ast<'a>(
+  text: &'a str,
+  collect_options: &CollectOptions,
+  parse_options: &ParseOptions,
+) -> Result<ParseResult<'a>, ParseError> {
+  if collect_options.comments != CommentCollectionStrategy::Separate && !collect_options.tokens {
+    return parse_to_ast_fast(text, parse_options);
+  }
+
+  let mut context = Context {
+    scanner: Scanner::new(
+      text,
+      &ScannerOptions {
+        allow_single_quoted_strings: parse_options.allow_single_quoted_strings,
+        allow_hexadecimal_numbers: parse_options.allow_hexadecimal_numbers,
+        allow_unary_plus_numbers: parse_options.allow_unary_plus_numbers,
+        allow_bare_decimal_point_numbers: parse_options.allow_bare_decimal_point_numbers,
+        allow_non_finite_numbers: parse_options.allow_non_finite_numbers,
+        allow_extended_string_escapes: parse_options.allow_extended_string_escapes,
+      },
+    ),
+    comments: match collect_options.comments {
+      CommentCollectionStrategy::Separate => Some(CommentMap::new()),
+      CommentCollectionStrategy::Off | CommentCollectionStrategy::AsTokens => None,
+    },
+    last_token_end: 0,
+    tokens: if collect_options.tokens {
+      Some(Vec::with_capacity((text.len() / 16).min(4096)))
+    } else {
+      None
+    },
+    properties_scratch: Vec::new(),
+    elements_scratch: Vec::new(),
+    collect_comments_as_tokens: collect_options.comments == CommentCollectionStrategy::AsTokens,
+    allow_comments: parse_options.allow_comments,
+    allow_trailing_commas: parse_options.allow_trailing_commas,
+    allow_missing_commas: parse_options.allow_missing_commas,
+    allow_loose_object_property_names: parse_options.allow_loose_object_property_names,
+    nesting_depth: 0,
+    maximum_nesting_depth: MAX_NESTING_DEPTH,
+  };
+  let value = match context.scan()? {
+    Some(token) => {
+      let value = parse_value(&mut context, token)?;
+      if context.scan()?.is_some() {
+        return Err(context.create_error(ParseErrorKind::MultipleRootJsonValues));
+      }
+      Some(value)
+    }
+    None => None,
+  };
+
+  debug_assert!(context.properties_scratch.is_empty());
+  debug_assert!(context.elements_scratch.is_empty());
+  debug_assert_eq!(context.nesting_depth, 0);
+
+  Ok(ParseResult {
+    comments: context.comments,
+    tokens: context.tokens,
+    value,
+  })
+}
+
+/// Map where comments are stored in collections where
+/// the key is the previous token end or start of file, or
+/// next token start or end of the file.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct CommentMap<'a> {
+  comments: Vec<Comment<'a>>,
+  // sorted by strictly ascending `pos`
+  entries: Vec<CommentEntry>,
+}
+
+impl<'a> CommentMap<'a> {
+  /// Creates an empty comment map.
+  pub const fn new() -> Self {
+    Self {
+      comments: Vec::new(),
+      entries: Vec::new(),
+    }
+  }
+
+  /// Gets the comments at the specified byte position.
+  #[inline]
+  pub fn get(&self, pos: usize) -> Option<&[Comment<'a>]> {
+    let idx = self.entries.binary_search_by_key(&pos, |e| e.pos).ok()?;
+    let entry = self.entries[idx];
+    Some(&self.comments[entry.start..entry.end])
+  }
+
+  /// Gets whether any comments are indexed at the specified byte position.
+  #[inline]
+  pub fn contains_key(&self, pos: usize) -> bool {
+    self.entries.binary_search_by_key(&pos, |e| e.pos).is_ok()
+  }
+
+  /// Gets the number of indexed byte positions in the map.
+  ///
+  /// Each contiguous group of comments is indexed at both the previous token
+  /// end (or start of file) and the next token start (or end of file).
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.entries.len()
+  }
+
+  /// Gets whether there are no entries in the map.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.entries.is_empty()
+  }
+
+  /// Gets all comments in the file in source order.
+  #[inline]
+  pub fn all_comments(&self) -> &[Comment<'a>] {
+    &self.comments
+  }
+
+  /// Iterates over all `(pos, comments)` entries in ascending byte-position order.
+  pub fn iter(&self) -> CommentMapIter<'_, 'a> {
+    CommentMapIter {
+      comments: &self.comments,
+      inner: self.entries.iter(),
+    }
+  }
+
+  /// Iterates over all indexed byte positions in ascending order.
+  pub fn keys(&self) -> CommentMapKeys<'_> {
+    CommentMapKeys {
+      inner: self.entries.iter(),
+    }
+  }
+
+  /// Iterates over all comment slices in ascending byte-position order.
+  pub fn values(&self) -> CommentMapValues<'_, 'a> {
+    CommentMapValues {
+      comments: &self.comments,
+      inner: self.entries.iter(),
+    }
+  }
+
+  #[inline]
+  fn push_entry(&mut self, pos: usize, start: usize, end: usize) {
+    debug_assert!(start < end && end <= self.comments.len());
+    debug_assert!(self.entries.last().is_none_or(|e| e.pos < pos));
+    self.entries.push(CommentEntry { pos, start, end });
+  }
+}
+
+impl fmt::Debug for CommentMap<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_map().entries(self.iter()).finish()
+  }
+}
+
+impl<'a> Index<usize> for CommentMap<'a> {
+  type Output = [Comment<'a>];
+
+  #[inline]
+  fn index(&self, pos: usize) -> &Self::Output {
+    self.get(pos).expect("no comments at position")
+  }
+}
+
+impl<'b, 'a> IntoIterator for &'b CommentMap<'a> {
+  type Item = (usize, &'b [Comment<'a>]);
+  type IntoIter = CommentMapIter<'b, 'a>;
+
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
+
+/// An iterator over the `(pos, comments)` entries of a [`CommentMap`].
+#[derive(Clone, Default)]
+pub struct CommentMapIter<'b, 'a> {
+  comments: &'b [Comment<'a>],
+  inner: std::slice::Iter<'b, CommentEntry>,
+}
+
+impl<'b, 'a> Iterator for CommentMapIter<'b, 'a> {
+  type Item = (usize, &'b [Comment<'a>]);
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    let &entry = self.inner.next()?;
+    Some((entry.pos, &self.comments[entry.start..entry.end]))
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.inner.size_hint()
+  }
+
+  #[inline]
+  fn count(self) -> usize {
+    self.inner.count()
+  }
+
+  #[inline]
+  fn last(mut self) -> Option<Self::Item> {
+    self.next_back()
+  }
+
+  #[inline]
+  fn nth(&mut self, n: usize) -> Option<Self::Item> {
+    let &entry = self.inner.nth(n)?;
+    Some((entry.pos, &self.comments[entry.start..entry.end]))
+  }
+
+  fn fold<B, F>(self, init: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    let comments = self.comments;
+    self.inner.fold(init, |acc, &entry| {
+      f(acc, (entry.pos, &comments[entry.start..entry.end]))
+    })
+  }
+}
+
+impl DoubleEndedIterator for CommentMapIter<'_, '_> {
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    let &entry = self.inner.next_back()?;
+    Some((entry.pos, &self.comments[entry.start..entry.end]))
+  }
+
+  #[inline]
+  fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+    let &entry = self.inner.nth_back(n)?;
+    Some((entry.pos, &self.comments[entry.start..entry.end]))
+  }
+
+  fn rfold<B, F>(self, init: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    let comments = self.comments;
+    self.inner.rfold(init, |acc, &entry| {
+      f(acc, (entry.pos, &comments[entry.start..entry.end]))
+    })
+  }
+}
+
+impl ExactSizeIterator for CommentMapIter<'_, '_> {
+  #[inline]
+  fn len(&self) -> usize {
+    self.inner.len()
+  }
+}
+
+impl FusedIterator for CommentMapIter<'_, '_> {}
+
+impl fmt::Debug for CommentMapIter<'_, '_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_list().entries(self.clone()).finish()
+  }
+}
+
+/// An iterator over the indexed byte positions of a [`CommentMap`].
+#[derive(Clone, Default)]
+pub struct CommentMapKeys<'b> {
+  inner: std::slice::Iter<'b, CommentEntry>,
+}
+
+impl Iterator for CommentMapKeys<'_> {
+  type Item = usize;
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    self.inner.next().map(|entry| entry.pos)
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.inner.size_hint()
+  }
+
+  #[inline]
+  fn count(self) -> usize {
+    self.inner.count()
+  }
+
+  #[inline]
+  fn last(mut self) -> Option<Self::Item> {
+    self.next_back()
+  }
+
+  #[inline]
+  fn nth(&mut self, n: usize) -> Option<Self::Item> {
+    self.inner.nth(n).map(|entry| entry.pos)
+  }
+
+  fn fold<B, F>(self, init: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.fold(init, |acc, entry| f(acc, entry.pos))
+  }
+}
+
+impl DoubleEndedIterator for CommentMapKeys<'_> {
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    self.inner.next_back().map(|entry| entry.pos)
+  }
+
+  #[inline]
+  fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+    self.inner.nth_back(n).map(|entry| entry.pos)
+  }
+
+  fn rfold<B, F>(self, init: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    self.inner.rfold(init, |acc, entry| f(acc, entry.pos))
+  }
+}
+
+impl ExactSizeIterator for CommentMapKeys<'_> {
+  #[inline]
+  fn len(&self) -> usize {
+    self.inner.len()
+  }
+}
+
+impl FusedIterator for CommentMapKeys<'_> {}
+
+impl fmt::Debug for CommentMapKeys<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_list().entries(self.clone()).finish()
+  }
+}
+
+/// An iterator over the comment slices of a [`CommentMap`].
+#[derive(Clone, Default)]
+pub struct CommentMapValues<'b, 'a> {
+  comments: &'b [Comment<'a>],
+  inner: std::slice::Iter<'b, CommentEntry>,
+}
+
+impl<'b, 'a> Iterator for CommentMapValues<'b, 'a> {
+  type Item = &'b [Comment<'a>];
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    let &entry = self.inner.next()?;
+    Some(&self.comments[entry.start..entry.end])
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.inner.size_hint()
+  }
+
+  #[inline]
+  fn count(self) -> usize {
+    self.inner.count()
+  }
+
+  #[inline]
+  fn last(mut self) -> Option<Self::Item> {
+    self.next_back()
+  }
+
+  #[inline]
+  fn nth(&mut self, n: usize) -> Option<Self::Item> {
+    let &entry = self.inner.nth(n)?;
+    Some(&self.comments[entry.start..entry.end])
+  }
+
+  fn fold<B, F>(self, init: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    let comments = self.comments;
+    self
+      .inner
+      .fold(init, |acc, &entry| f(acc, &comments[entry.start..entry.end]))
+  }
+}
+
+impl DoubleEndedIterator for CommentMapValues<'_, '_> {
+  #[inline]
+  fn next_back(&mut self) -> Option<Self::Item> {
+    let &entry = self.inner.next_back()?;
+    Some(&self.comments[entry.start..entry.end])
+  }
+
+  #[inline]
+  fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+    let &entry = self.inner.nth_back(n)?;
+    Some(&self.comments[entry.start..entry.end])
+  }
+
+  fn rfold<B, F>(self, init: B, mut f: F) -> B
+  where
+    F: FnMut(B, Self::Item) -> B,
+  {
+    let comments = self.comments;
+    self
+      .inner
+      .rfold(init, |acc, &entry| f(acc, &comments[entry.start..entry.end]))
+  }
+}
+
+impl ExactSizeIterator for CommentMapValues<'_, '_> {
+  #[inline]
+  fn len(&self) -> usize {
+    self.inner.len()
+  }
+}
+
+impl FusedIterator for CommentMapValues<'_, '_> {}
+
+impl fmt::Debug for CommentMapValues<'_, '_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_list().entries(self.clone()).finish()
+  }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CommentEntry {
+  pos: usize,
+  start: usize,
+  end: usize,
+}
+
 struct Context<'a> {
   scanner: Scanner<'a>,
   comments: Option<CommentMap<'a>>,
-  current_comments: Vec<Comment<'a>>,
   last_token_end: usize,
   tokens: Option<Vec<TokenAndRange<'a>>>,
   properties_scratch: Vec<ObjectProp<'a>>,
@@ -129,16 +569,17 @@ struct Context<'a> {
 impl<'a> Context<'a> {
   pub fn scan(&mut self) -> Result<Option<Token<'a>>, ParseError> {
     let previous_end = self.last_token_end;
+    let comment_start = self.comments.as_ref().map_or(0, |c| c.comments.len());
     let token = self.scan_handling_comments()?;
     self.last_token_end = self.scanner.token_end();
 
     // store the comment for the previous token end, and current token start
-    if !self.current_comments.is_empty()
-      && let Some(comments) = self.comments.as_mut()
-    {
-      let current_comments: Rc<[Comment<'a>]> = Rc::from_iter(self.current_comments.drain(..));
-      comments.insert(previous_end, current_comments.clone());
-      comments.insert(self.scanner.token_start(), current_comments);
+    if let Some(comments) = self.comments.as_mut() {
+      let comment_end = comments.comments.len();
+      if comment_start < comment_end {
+        comments.push_entry(previous_end, comment_start, comment_end);
+        comments.push_entry(self.scanner.token_start(), comment_start, comment_end);
+      }
     }
 
     if let Some(token) = &token
@@ -207,17 +648,23 @@ impl<'a> Context<'a> {
           self.capture_token(token);
         }
         Some(Token::CommentLine(text)) => {
-          if self.comments.is_some() {
-            self.handle_comment(Comment::Line(CommentLine {
-              range: self.create_range_from_last_token(),
+          if let Some(comments) = self.comments.as_mut() {
+            comments.comments.push(Comment::Line(CommentLine {
+              range: Range {
+                start: self.scanner.token_start(),
+                end: self.scanner.token_end(),
+              },
               text,
             }));
           }
         }
         Some(Token::CommentBlock(text)) => {
-          if self.comments.is_some() {
-            self.handle_comment(Comment::Block(CommentBlock {
-              range: self.create_range_from_last_token(),
+          if let Some(comments) = self.comments.as_mut() {
+            comments.comments.push(Comment::Block(CommentBlock {
+              range: Range {
+                start: self.scanner.token_start(),
+                end: self.scanner.token_end(),
+              },
               text,
             }));
           }
@@ -233,90 +680,6 @@ impl<'a> Context<'a> {
       tokens.push(TokenAndRange { token, range });
     }
   }
-
-  fn handle_comment(&mut self, comment: Comment<'a>) {
-    self.current_comments.push(comment);
-  }
-}
-
-/// Parses a string containing JSONC to an AST with comments and tokens.
-///
-/// # Example
-///
-/// ```
-/// use jsonc_parser::CollectOptions;
-/// use jsonc_parser::CommentCollectionStrategy;
-/// use jsonc_parser::parse_to_ast;
-/// use jsonc_parser::ParseOptions;
-///
-/// let parse_result = parse_to_ast(r#"{ "test": 5 } // test"#, &CollectOptions {
-///     comments: CommentCollectionStrategy::Separate, // include comments in result
-///     tokens: true, // include tokens in result
-/// }, &Default::default()).expect("Should parse.");
-/// // ...inspect parse_result for value, tokens, and comments here...
-/// ```
-pub fn parse_to_ast<'a>(
-  text: &'a str,
-  collect_options: &CollectOptions,
-  parse_options: &ParseOptions,
-) -> Result<ParseResult<'a>, ParseError> {
-  if collect_options.comments != CommentCollectionStrategy::Separate && !collect_options.tokens {
-    return parse_to_ast_fast(text, parse_options);
-  }
-
-  let mut context = Context {
-    scanner: Scanner::new(
-      text,
-      &ScannerOptions {
-        allow_single_quoted_strings: parse_options.allow_single_quoted_strings,
-        allow_hexadecimal_numbers: parse_options.allow_hexadecimal_numbers,
-        allow_unary_plus_numbers: parse_options.allow_unary_plus_numbers,
-        allow_bare_decimal_point_numbers: parse_options.allow_bare_decimal_point_numbers,
-        allow_non_finite_numbers: parse_options.allow_non_finite_numbers,
-        allow_extended_string_escapes: parse_options.allow_extended_string_escapes,
-      },
-    ),
-    comments: match collect_options.comments {
-      CommentCollectionStrategy::Separate => Some(Default::default()),
-      CommentCollectionStrategy::Off | CommentCollectionStrategy::AsTokens => None,
-    },
-    current_comments: Vec::new(),
-    last_token_end: 0,
-    tokens: if collect_options.tokens {
-      Some(Vec::with_capacity((text.len() / 16).min(4096)))
-    } else {
-      None
-    },
-    properties_scratch: Vec::new(),
-    elements_scratch: Vec::new(),
-    collect_comments_as_tokens: collect_options.comments == CommentCollectionStrategy::AsTokens,
-    allow_comments: parse_options.allow_comments,
-    allow_trailing_commas: parse_options.allow_trailing_commas,
-    allow_missing_commas: parse_options.allow_missing_commas,
-    allow_loose_object_property_names: parse_options.allow_loose_object_property_names,
-    nesting_depth: 0,
-    maximum_nesting_depth: MAX_NESTING_DEPTH,
-  };
-  let value = match context.scan()? {
-    Some(token) => {
-      let value = parse_value(&mut context, token)?;
-      if context.scan()?.is_some() {
-        return Err(context.create_error(ParseErrorKind::MultipleRootJsonValues));
-      }
-      Some(value)
-    }
-    None => None,
-  };
-
-  debug_assert!(context.properties_scratch.is_empty());
-  debug_assert!(context.elements_scratch.is_empty());
-  debug_assert_eq!(context.nesting_depth, 0);
-
-  Ok(ParseResult {
-    comments: context.comments,
-    tokens: context.tokens,
-    value,
-  })
 }
 
 fn parse_to_ast_fast<'a>(text: &'a str, parse_options: &ParseOptions) -> Result<ParseResult<'a>, ParseError> {
@@ -1664,8 +2027,8 @@ mod tests {
     let obj = result.value.unwrap();
     assert_eq!(obj.range(), Range::new(11, 19));
     let comments = result.comments.unwrap();
-    assert_eq!(comments.get(&0).unwrap().len(), 1);
-    assert_eq!(comments.get(&11).unwrap()[0].range(), Range::new(3, 10));
+    assert_eq!(comments.get(0).unwrap().len(), 1);
+    assert_eq!(comments.get(11).unwrap()[0].range(), Range::new(3, 10));
 
     let empty = parse_to_ast("\u{FEFF}", &Default::default(), &Default::default()).unwrap();
     assert!(empty.value.is_none());
@@ -1701,10 +2064,10 @@ mod tests {
       ]
     );
     let comments = result.comments.unwrap();
-    assert_eq!(comments.get(&5).unwrap()[0].range(), Range::new(5, 16));
-    assert_eq!(comments.get(&16).unwrap()[0].range(), Range::new(5, 16));
-    assert_eq!(comments.get(&24).unwrap()[0].range(), Range::new(24, 33));
-    assert_eq!(comments.get(&44).unwrap()[0].range(), Range::new(44, 49));
+    assert_eq!(comments.get(5).unwrap()[0].range(), Range::new(5, 16));
+    assert_eq!(comments.get(16).unwrap()[0].range(), Range::new(5, 16));
+    assert_eq!(comments.get(24).unwrap()[0].range(), Range::new(24, 33));
+    assert_eq!(comments.get(44).unwrap()[0].range(), Range::new(44, 49));
 
     let no_comments = ParseOptions {
       allow_comments: false,
@@ -2096,5 +2459,263 @@ mod tests {
       assert_eq!(fast_err.kind(), slow_err.kind());
       assert_eq!(fast_err.range(), slow_err.range());
     }
+  }
+
+  #[test]
+  fn comment_map_api_and_traits() {
+    use crate::common::Ranged;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_copy_eq<T: Copy + Eq>() {}
+    fn assert_eq<T: Eq>() {}
+    fn assert_fused<T: FusedIterator>() {}
+    assert_send_sync::<CommentMap<'_>>();
+    assert_send_sync::<ParseResult<'_>>();
+    assert_send_sync::<CommentMapIter<'_, '_>>();
+    assert_send_sync::<CommentMapKeys<'_>>();
+    assert_send_sync::<CommentMapValues<'_, '_>>();
+    assert_eq::<CommentMap<'_>>();
+    assert_copy_eq::<Comment<'_>>();
+    assert_copy_eq::<CommentLine<'_>>();
+    assert_copy_eq::<CommentBlock<'_>>();
+    assert_copy_eq::<CommentKind>();
+    assert_fused::<CommentMapIter<'_, '_>>();
+    assert_fused::<CommentMapKeys<'_>>();
+    assert_fused::<CommentMapValues<'_, '_>>();
+
+    let separate = CollectOptions {
+      comments: CommentCollectionStrategy::Separate,
+      tokens: false,
+    };
+
+    // empty map and const constructor
+    const EMPTY_CONST: CommentMap<'static> = CommentMap::new();
+    let empty = EMPTY_CONST;
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert!(empty.all_comments().is_empty());
+    assert_eq!(empty.get(0), None);
+    assert!(!empty.contains_key(0));
+    assert_eq!(empty, CommentMap::default());
+    assert_eq!(format!("{empty:?}"), "{}");
+    assert_eq!(CommentMapIter::default().count(), 0);
+    assert_eq!(CommentMapKeys::default().count(), 0);
+    assert_eq!(CommentMapValues::default().count(), 0);
+
+    // empty, whitespace-only, and BOM-only inputs produce an empty CommentMap
+    for input in ["", "   \n\t", "\u{FEFF}", "\u{FEFF}  "] {
+      let map = parse_to_ast(input, &separate, &Default::default())
+        .unwrap()
+        .comments
+        .unwrap();
+      assert!(map.is_empty(), "expected empty comments for {input:?}");
+      assert!(map.all_comments().is_empty());
+    }
+
+    // BOM + comment-only and empty comments (`//`, `/**/`)
+    for (input, expected_text, expected_range) in [
+      ("\u{FEFF}// a", " a", Range::new(3, 7)),
+      ("//", "", Range::new(0, 2)),
+      ("/**/", "", Range::new(0, 4)),
+    ] {
+      let map = parse_to_ast(input, &separate, &Default::default())
+        .unwrap()
+        .comments
+        .unwrap();
+      assert_eq!(map.len(), 2);
+      assert_eq!(map.all_comments().len(), 1);
+      assert_eq!(map.all_comments()[0].text(), expected_text);
+      assert_eq!(map.all_comments()[0].range(), expected_range);
+      assert_eq!(map.get(0), Some(map.all_comments()));
+      assert_eq!(map.get(input.len()), Some(map.all_comments()));
+    }
+
+    // comment values and their text borrow the source lifetime `'a`, not `&CommentMap`
+    fn extract_first_comment<'a>(text: &'a str) -> (Comment<'a>, &'a str) {
+      let map = parse_to_ast(
+        text,
+        &CollectOptions {
+          comments: CommentCollectionStrategy::Separate,
+          tokens: false,
+        },
+        &Default::default(),
+      )
+      .unwrap()
+      .comments
+      .unwrap();
+      let c = map.get(0).unwrap()[0];
+      let t = map.all_comments()[0].text();
+      (c, t)
+    }
+    let (detached_comment, detached_text) = extract_first_comment("// detached");
+    assert_eq!(detached_comment.text(), " detached");
+    assert_eq!(detached_text, " detached");
+
+    // comment-only input with multiple comments
+    let only_comments = "// a\n/* b */";
+    let only_map = parse_to_ast(only_comments, &separate, &Default::default())
+      .unwrap()
+      .comments
+      .unwrap();
+    assert!(!only_map.is_empty());
+    assert_eq!(only_map.len(), 2);
+    assert_eq!(only_map.all_comments().len(), 2);
+    assert_eq!(only_map.all_comments()[0].text(), " a");
+    assert_eq!(only_map.all_comments()[1].text(), " b ");
+    assert_eq!(only_map.get(0), Some(only_map.all_comments()));
+    assert_eq!(only_map.get(only_comments.len()), Some(only_map.all_comments()));
+    assert_eq!(&only_map[0], only_map.all_comments());
+    assert!(only_map.contains_key(0));
+    assert!(!only_map.contains_key(1));
+
+    // multiple comment groups across tokens
+    let text = "/*0*/{ /*1*/ \"a\": /*2*/ 1 } //3";
+    let res = parse_to_ast(
+      text,
+      &CollectOptions {
+        comments: CommentCollectionStrategy::Separate,
+        tokens: true,
+      },
+      &Default::default(),
+    )
+    .unwrap();
+    let comments = res.comments.unwrap();
+    assert_eq!(comments.all_comments().len(), 4);
+    assert_eq!(
+      comments.all_comments().iter().map(|c| c.text()).collect::<Vec<_>>(),
+      vec!["0", "1", "2", "3"]
+    );
+    assert_eq!(comments.len(), 8);
+
+    // keys are strictly ascending and match iter, values, and get(pos)
+    let pairs: Vec<(usize, &[Comment])> = (&comments).into_iter().collect();
+    let keys: Vec<usize> = comments.keys().collect();
+    let values: Vec<&[Comment]> = comments.values().collect();
+    assert_eq!(pairs.len(), 8);
+    assert!(keys.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(keys, pairs.iter().map(|(pos, _)| *pos).collect::<Vec<_>>());
+    assert_eq!(values, pairs.iter().map(|(_, slice)| *slice).collect::<Vec<_>>());
+    for &(pos, slice) in &pairs {
+      assert_eq!(comments.get(pos), Some(slice));
+      assert_eq!(&comments[pos], slice);
+    }
+
+    // iterator adapters: len, count, fold, rfold, rev, nth, nth_back, last, interleaved, fused
+    assert_eq!(comments.keys().len(), 8);
+    assert_eq!(comments.keys().count(), 8);
+    assert_eq!(
+      comments.keys().fold(Vec::new(), |mut acc, k| {
+        acc.push(k);
+        acc
+      }),
+      keys
+    );
+    assert_eq!(
+      comments.keys().rev().collect::<Vec<_>>(),
+      keys.iter().copied().rev().collect::<Vec<_>>()
+    );
+    assert_eq!(
+      comments.keys().rfold(Vec::new(), |mut acc, k| {
+        acc.push(k);
+        acc
+      }),
+      keys.iter().copied().rev().collect::<Vec<_>>()
+    );
+    assert_eq!(comments.keys().nth(2), Some(keys[2]));
+    assert_eq!(comments.keys().nth_back(2), Some(keys[5]));
+    assert_eq!(comments.keys().last(), Some(keys[7]));
+
+    assert_eq!(comments.iter().len(), 8);
+    assert_eq!(comments.iter().count(), 8);
+    assert_eq!(
+      comments.iter().rev().collect::<Vec<_>>(),
+      pairs.iter().copied().rev().collect::<Vec<_>>()
+    );
+    assert_eq!(comments.iter().fold(0usize, |acc, (_, slice)| acc + slice.len()), 8);
+    assert_eq!(
+      comments.iter().rfold(Vec::new(), |mut acc, (pos, _)| {
+        acc.push(pos);
+        acc
+      }),
+      keys.iter().copied().rev().collect::<Vec<_>>()
+    );
+    assert_eq!(comments.iter().nth(3), Some(pairs[3]));
+    assert_eq!(comments.iter().nth_back(1), Some(pairs[6]));
+    assert_eq!(comments.iter().last(), Some(pairs[7]));
+
+    assert_eq!(comments.values().len(), 8);
+    assert_eq!(comments.values().count(), 8);
+    assert_eq!(comments.values().fold(0usize, |acc, slice| acc + slice.len()), 8);
+    assert_eq!(
+      comments.values().rev().collect::<Vec<_>>(),
+      values.iter().copied().rev().collect::<Vec<_>>()
+    );
+    assert_eq!(comments.values().rfold(0usize, |acc, slice| acc + slice.len()), 8);
+    assert_eq!(comments.values().nth(1), Some(values[1]));
+    assert_eq!(comments.values().nth_back(2), Some(values[5]));
+    assert_eq!(comments.values().last(), Some(values[7]));
+
+    // interleaved next/next_back and FusedIterator behavior after exhaustion
+    let mut iter = comments.iter();
+    assert_eq!(iter.next(), Some(pairs[0]));
+    assert_eq!(iter.next_back(), Some(pairs[7]));
+    assert_eq!(iter.nth(2), Some(pairs[3]));
+    assert_eq!(iter.nth_back(2), Some(pairs[4]));
+    assert_eq!(iter.len(), 0);
+    assert_eq!(iter.next(), None);
+    assert_eq!(iter.next(), None);
+    assert_eq!(iter.next_back(), None);
+
+    let mut key_iter = comments.keys();
+    assert_eq!(key_iter.next(), Some(keys[0]));
+    assert_eq!(key_iter.next_back(), Some(keys[7]));
+    assert_eq!(key_iter.nth(5), Some(keys[6]));
+    assert_eq!(key_iter.next(), None);
+    assert_eq!(key_iter.next_back(), None);
+
+    let mut val_iter = comments.values();
+    assert_eq!(val_iter.next(), Some(values[0]));
+    assert_eq!(val_iter.next_back(), Some(values[7]));
+    assert_eq!(val_iter.nth_back(5), Some(values[1]));
+    assert_eq!(val_iter.next(), None);
+    assert_eq!(val_iter.next_back(), None);
+
+    // PartialEq distinguishes same-length maps differing by text, kind, or byte position
+    let map_a = parse_to_ast("// a", &separate, &Default::default())
+      .unwrap()
+      .comments
+      .unwrap();
+    let map_b = parse_to_ast("// b", &separate, &Default::default())
+      .unwrap()
+      .comments
+      .unwrap();
+    let map_block = parse_to_ast("/* a */", &separate, &Default::default())
+      .unwrap()
+      .comments
+      .unwrap();
+    let map_shifted = parse_to_ast(" // a", &separate, &Default::default())
+      .unwrap()
+      .comments
+      .unwrap();
+    assert_eq!(map_a.len(), map_b.len());
+    assert_ne!(map_a, map_b);
+    assert_ne!(map_a, map_block);
+    assert_ne!(map_a, map_shifted);
+
+    // clone, eq, debug
+    let cloned = comments.clone();
+    assert_eq!(comments, cloned);
+    assert_ne!(comments, empty);
+    assert!(format!("{comments:?}").contains("\"0\""));
+    assert!(format!("{:?}", comments.iter()).contains("\"0\""));
+    assert!(format!("{:?}", comments.keys()).contains('0'));
+    assert!(format!("{:?}", comments.values()).contains("\"0\""));
+  }
+
+  #[test]
+  #[should_panic(expected = "no comments at position")]
+  fn comment_map_index_panics_when_missing() {
+    let empty = CommentMap::new();
+    let _ = &empty[0];
   }
 }

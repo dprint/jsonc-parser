@@ -2,6 +2,8 @@
 
 extern crate test;
 
+use jsonc_parser::CollectOptions;
+use jsonc_parser::CommentCollectionStrategy;
 use jsonc_parser::parse_to_ast;
 use jsonc_parser::parse_to_value;
 use std::fs::read_to_string;
@@ -57,6 +59,71 @@ fn key_heavy_json_serde_struct(b: &mut Bencher) {
 #[bench]
 fn tsconfig_json_ast(b: &mut Bencher) {
   bench_ast(b, &get_tsconfig_json());
+}
+
+#[bench]
+fn tsconfig_json_ast_with_comments(b: &mut Bencher) {
+  bench_ast_with_comments(b, &get_tsconfig_json());
+}
+
+#[bench]
+fn comment_heavy_jsonc_ast_with_comments(b: &mut Bencher) {
+  bench_ast_with_comments(b, &get_comment_heavy_jsonc());
+}
+
+#[bench]
+fn comment_heavy_jsonc_ast_with_comments_and_lookups(b: &mut Bencher) {
+  use jsonc_parser::common::Ranged;
+
+  let json = get_comment_heavy_jsonc();
+  let collect_options = CollectOptions {
+    comments: CommentCollectionStrategy::Separate,
+    tokens: true,
+  };
+  b.iter(|| {
+    let result = parse_to_ast(&json, &collect_options, &Default::default()).unwrap();
+    let comments = result.comments.as_ref().unwrap();
+    let obj = result.value.as_ref().unwrap().as_object().unwrap();
+    let mut count = 0usize;
+    for prop in &obj.properties {
+      // hits (`prop.start()`, `prop.end()`) and misses (`prop.name.end()`, `prop.value.start()`)
+      for pos in [prop.start(), prop.name.end(), prop.value.start(), prop.end()] {
+        if let Some(c) = comments.get(pos) {
+          count += c.len();
+        }
+      }
+    }
+    test::black_box(count);
+    result
+  });
+}
+
+#[bench]
+fn comment_heavy_jsonc_comment_map_lookups(b: &mut Bencher) {
+  use jsonc_parser::common::Ranged;
+
+  let json = get_comment_heavy_jsonc();
+  let collect_options = CollectOptions {
+    comments: CommentCollectionStrategy::Separate,
+    tokens: true,
+  };
+  let result = parse_to_ast(&json, &collect_options, &Default::default()).unwrap();
+  let comments = result.comments.as_ref().unwrap();
+  let obj = result.value.as_ref().unwrap().as_object().unwrap();
+  let positions: Vec<usize> = obj
+    .properties
+    .iter()
+    .flat_map(|prop| [prop.start(), prop.name.end(), prop.value.start(), prop.end()])
+    .collect();
+  b.iter(|| {
+    let mut count = 0usize;
+    for &pos in &positions {
+      if let Some(c) = comments.get(pos) {
+        count += c.len();
+      }
+    }
+    test::black_box(count)
+  });
 }
 
 #[bench]
@@ -210,6 +277,14 @@ fn bench_ast(b: &mut Bencher, json_text: &str) {
   b.iter(|| parse_to_ast(json_text, &Default::default(), &Default::default()).unwrap());
 }
 
+fn bench_ast_with_comments(b: &mut Bencher, json_text: &str) {
+  let collect_options = CollectOptions {
+    comments: CommentCollectionStrategy::Separate,
+    tokens: true,
+  };
+  b.iter(|| parse_to_ast(json_text, &collect_options, &Default::default()).unwrap());
+}
+
 fn bench_value(b: &mut Bencher, json_text: &str) {
   b.iter(|| parse_to_value(json_text, &Default::default()).unwrap());
 }
@@ -252,6 +327,20 @@ fn get_key_heavy_json() -> String {
 
 fn get_tsconfig_json() -> String {
   read_to_string("benches/data/tsconfig.json").unwrap()
+}
+
+fn get_comment_heavy_jsonc() -> String {
+  let mut result = String::from("{\n");
+  for i in 0..2_000 {
+    if i > 0 {
+      result.push_str(",\n");
+    }
+    result.push_str(&format!(
+      "  // leading comment {i}\n  \"key_{i}\": {i} /* inline comment {i} */"
+    ));
+  }
+  result.push_str("\n}\n");
+  result
 }
 
 fn get_package_json() -> String {
