@@ -15,6 +15,7 @@ use super::ParseOptions;
 use super::common::Range;
 use super::errors::ParseError;
 use super::errors::ParseErrorKind;
+use super::scanner::ParsedNumber;
 use super::tokens::Token;
 use crate::parser::JsoncParser;
 
@@ -67,10 +68,11 @@ pub fn parse_to_serde_value<T: ::serde::de::DeserializeOwned>(
 ) -> Result<T, ParseError> {
   let mut parser = JsoncParser::new(text, parse_options);
 
-  let token = parser.scan()?;
-  let value_start = parser.scanner.token_start();
-  let token = token.unwrap_or(Token::Null);
-  let value = deserialize_put_back(&mut parser, token, value_start, |p| T::deserialize(p))?;
+  let Some(b) = parser.skip_trivia()? else {
+    let eof = parser.scanner.token_start();
+    return T::deserialize(EmptyNullDeserializer).map_err(|e| attach_range_pos(&parser, Range::new(eof, eof), e));
+  };
+  let value = deserialize_value_at_byte(&mut parser, b, |p| T::deserialize(p))?;
   if parser.scan()?.is_some() {
     return Err(
       parser
@@ -87,18 +89,45 @@ impl ::serde::de::Error for ParseError {
   }
 }
 
+macro_rules! impl_deserialize_number {
+  ($($method:ident),* $(,)?) => {
+    $(
+      fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        deserialize_number_fast(self, visitor)
+      }
+    )*
+  };
+}
+
 impl<'de> ::serde::Deserializer<'de> for &mut JsoncParser<'de> {
   type Error = ParseError;
 
   fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    match self.scan()? {
-      None => Err(
-        self
-          .scanner
-          .create_error_for_current_token(ParseErrorKind::Custom("unexpected end of input".to_string())),
-      ),
-      Some(token) => deserialize_token(self, token, visitor),
+    let Some(b) = self.skip_trivia()? else {
+      return Err(unexpected_eof_error(self));
+    };
+    deserialize_any_from_byte(self, b, visitor)
+  }
+
+  fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    let Some(b) = self.skip_trivia()? else {
+      return Err(unexpected_eof_error(self));
+    };
+    match b {
+      b't' if self.scanner.try_scan_keyword("true") => {
+        visitor.visit_bool(true).map_err(|e| attach_current_token_pos(self, e))
+      }
+      b'f' if self.scanner.try_scan_keyword("false") => {
+        visitor.visit_bool(false).map_err(|e| attach_current_token_pos(self, e))
+      }
+      _ => deserialize_any_from_byte(self, b, visitor),
     }
+  }
+
+  impl_deserialize_number! {
+    deserialize_i8, deserialize_i16, deserialize_i32, deserialize_i64,
+    deserialize_u8, deserialize_u16, deserialize_u32, deserialize_u64,
+    deserialize_f64,
   }
 
   fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
@@ -113,21 +142,87 @@ impl<'de> ::serde::Deserializer<'de> for &mut JsoncParser<'de> {
     deserialize_number_with(self, visitor, visit_f32)
   }
 
-  fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    let token = self.scan()?;
-    let value_start = self.scanner.token_start();
-    let text = self.text;
-    match token {
-      Some(Token::Null) => visitor
-        .visit_none()
-        .map_err(|e: ParseError| e.with_position(Range::new(value_start, self.scanner.token_end()), text)),
-      Some(token) => deserialize_put_back(self, token, value_start, |p| visitor.visit_some(p)),
-      None => Err(
-        self
-          .scanner
-          .create_error_for_current_token(ParseErrorKind::Custom("unexpected end of input".to_string())),
-      ),
+  fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    deserialize_string_fast(self, visitor)
+  }
+
+  fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    deserialize_string_fast(self, visitor)
+  }
+
+  fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    deserialize_string_fast(self, visitor)
+  }
+
+  fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    let Some(b) = self.skip_trivia()? else {
+      return Err(unexpected_eof_error(self));
+    };
+    if b == b'n' && self.scanner.try_scan_keyword("null") {
+      visitor.visit_unit().map_err(|e| attach_current_token_pos(self, e))
+    } else {
+      deserialize_any_from_byte(self, b, visitor)
     }
+  }
+
+  fn deserialize_unit_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
+    self.deserialize_unit(visitor)
+  }
+
+  fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    let Some(b) = self.skip_trivia()? else {
+      return Err(unexpected_eof_error(self));
+    };
+    if b == b'[' {
+      self.scanner.consume_byte();
+      deserialize_seq_body(self, visitor)
+    } else {
+      deserialize_any_from_byte(self, b, visitor)
+    }
+  }
+
+  fn deserialize_tuple<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error> {
+    self.deserialize_seq(visitor)
+  }
+
+  fn deserialize_tuple_struct<V: Visitor<'de>>(
+    self,
+    _name: &'static str,
+    _len: usize,
+    visitor: V,
+  ) -> Result<V::Value, Self::Error> {
+    self.deserialize_seq(visitor)
+  }
+
+  fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    let Some(b) = self.skip_trivia()? else {
+      return Err(unexpected_eof_error(self));
+    };
+    if b == b'{' {
+      self.scanner.consume_byte();
+      deserialize_map_body(self, visitor)
+    } else {
+      deserialize_any_from_byte(self, b, visitor)
+    }
+  }
+
+  fn deserialize_struct<V: Visitor<'de>>(
+    self,
+    _name: &'static str,
+    _fields: &'static [&'static str],
+    visitor: V,
+  ) -> Result<V::Value, Self::Error> {
+    self.deserialize_map(visitor)
+  }
+
+  fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    let Some(b) = self.skip_trivia()? else {
+      return Err(unexpected_eof_error(self));
+    };
+    if b == b'n' && self.scanner.try_scan_keyword("null") {
+      return visitor.visit_none().map_err(|e| attach_current_token_pos(self, e));
+    }
+    deserialize_value_at_byte(self, b, |p| visitor.visit_some(p))
   }
 
   fn deserialize_enum<V: Visitor<'de>>(
@@ -136,26 +231,30 @@ impl<'de> ::serde::Deserializer<'de> for &mut JsoncParser<'de> {
     _variants: &'static [&'static str],
     visitor: V,
   ) -> Result<V::Value, Self::Error> {
-    let token = self.scan()?;
-    let token_range = Range::new(self.scanner.token_start(), self.scanner.token_end());
-    let text = self.text;
-    let result = match token {
-      Some(Token::String(s)) => visitor.visit_enum(UnitEnumAccess(s)),
-      Some(Token::OpenBrace) => {
+    let Some(b) = self.skip_trivia()? else {
+      return Err(unexpected_or_expected_error(
+        self,
+        None,
+        "expected a string or object for enum",
+      ));
+    };
+    match b {
+      b'"' => {
+        let s = self.scanner.scan_double_quoted_string()?;
+        visitor
+          .visit_enum(UnitEnumAccess(s))
+          .map_err(|e| attach_current_token_pos(self, e))
+      }
+      b'{' => {
+        let open_start = self.scanner.token_start();
+        self.scanner.consume_byte();
         self.enter_container()?;
         let result = deserialize_enum_object(self, visitor);
         self.exit_container();
-        result
+        result.map_err(|e| attach_range_pos(self, Range::new(open_start, open_start + 1), e))
       }
-      other => {
-        return Err(unexpected_or_expected_error(
-          self,
-          other,
-          "expected a string or object for enum",
-        ));
-      }
-    };
-    result.map_err(|e| e.with_position(token_range, text))
+      _ => deserialize_enum_slow(self, b, visitor),
+    }
   }
 
   fn deserialize_newtype_struct<V: Visitor<'de>>(
@@ -167,118 +266,335 @@ impl<'de> ::serde::Deserializer<'de> for &mut JsoncParser<'de> {
   }
 
   forward_to_deserialize_any! {
-    bool i8 i16 i32 i64 u8 u16 u32 u64 f64
+    char bytes byte_buf ignored_any
+  }
+}
+
+#[inline]
+fn deserialize_string_fast<'de, V: Visitor<'de>>(
+  parser: &mut JsoncParser<'de>,
+  visitor: V,
+) -> Result<V::Value, ParseError> {
+  let Some(b) = parser.skip_trivia()? else {
+    return Err(unexpected_eof_error(parser));
+  };
+  if b == b'"' {
+    let s = parser.scanner.scan_double_quoted_string()?;
+    let res = match s {
+      Cow::Borrowed(b) => visitor.visit_borrowed_str(b),
+      Cow::Owned(o) => visitor.visit_string(o),
+    };
+    res.map_err(|e| attach_current_token_pos(parser, e))
+  } else {
+    deserialize_any_from_byte(parser, b, visitor)
+  }
+}
+
+#[inline]
+fn deserialize_number_fast<'de, V: Visitor<'de>>(
+  parser: &mut JsoncParser<'de>,
+  visitor: V,
+) -> Result<V::Value, ParseError> {
+  let Some(b) = parser.skip_trivia()? else {
+    return Err(unexpected_eof_error(parser));
+  };
+  match b {
+    b'0'..=b'9' | b'-' | b'+' => {
+      let res = match parser.scanner.scan_parsed_number()? {
+        ParsedNumber::PosInt(v) => visitor.visit_u64(v),
+        ParsedNumber::NegInt(v) => visitor.visit_i64(v),
+        ParsedNumber::Slow(raw) => visit_number_slow(raw, visitor),
+      };
+      res.map_err(|e| attach_current_token_pos(parser, e))
+    }
+    _ => deserialize_any_from_byte(parser, b, visitor),
+  }
+}
+
+#[inline]
+fn deserialize_any_from_byte<'de, V: Visitor<'de>>(
+  parser: &mut JsoncParser<'de>,
+  b: u8,
+  visitor: V,
+) -> Result<V::Value, ParseError> {
+  match b {
+    b'"' => {
+      let s = parser.scanner.scan_double_quoted_string()?;
+      let res = match s {
+        Cow::Borrowed(b) => visitor.visit_borrowed_str(b),
+        Cow::Owned(o) => visitor.visit_string(o),
+      };
+      res.map_err(|e| attach_current_token_pos(parser, e))
+    }
+    b'0'..=b'9' | b'-' | b'+' => {
+      let res = match parser.scanner.scan_parsed_number()? {
+        ParsedNumber::PosInt(v) => visitor.visit_u64(v),
+        ParsedNumber::NegInt(v) => visitor.visit_i64(v),
+        ParsedNumber::Slow(raw) => visit_number_slow(raw, visitor),
+      };
+      res.map_err(|e| attach_current_token_pos(parser, e))
+    }
+    b'{' => {
+      parser.scanner.consume_byte();
+      deserialize_map_body(parser, visitor)
+    }
+    b'[' => {
+      parser.scanner.consume_byte();
+      deserialize_seq_body(parser, visitor)
+    }
+    b't' if parser.scanner.try_scan_keyword("true") => visitor
+      .visit_bool(true)
+      .map_err(|e| attach_current_token_pos(parser, e)),
+    b'f' if parser.scanner.try_scan_keyword("false") => visitor
+      .visit_bool(false)
+      .map_err(|e| attach_current_token_pos(parser, e)),
+    b'n' if parser.scanner.try_scan_keyword("null") => {
+      visitor.visit_unit().map_err(|e| attach_current_token_pos(parser, e))
+    }
+    _ => deserialize_any_slow(parser, b, visitor),
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn deserialize_any_slow<'de, V: Visitor<'de>>(
+  parser: &mut JsoncParser<'de>,
+  b: u8,
+  visitor: V,
+) -> Result<V::Value, ParseError> {
+  let token = parser.scanner.scan_token_from_byte(b)?;
+  let res = match token {
+    Token::String(s) => match s {
+      Cow::Borrowed(b) => visitor.visit_borrowed_str(b),
+      Cow::Owned(o) => visitor.visit_string(o),
+    },
+    Token::Number(raw) => visit_number_slow(raw, visitor),
+    Token::Boolean(b) => visitor.visit_bool(b),
+    Token::Null => visitor.visit_unit(),
+    other => return Err(parser.unexpected_token_error(&other)),
+  };
+  res.map_err(|e| attach_current_token_pos(parser, e))
+}
+
+#[cold]
+#[inline(never)]
+fn deserialize_enum_slow<'de, V: Visitor<'de>>(
+  parser: &mut JsoncParser<'de>,
+  b: u8,
+  visitor: V,
+) -> Result<V::Value, ParseError> {
+  let token = parser.scanner.scan_token_from_byte(b)?;
+  match token {
+    Token::String(s) => visitor
+      .visit_enum(UnitEnumAccess(s))
+      .map_err(|e| attach_current_token_pos(parser, e)),
+    other => Err(unexpected_or_expected_error(
+      parser,
+      Some(other),
+      "expected a string or object for enum",
+    )),
+  }
+}
+
+fn deserialize_seq_body<'de, V: Visitor<'de>>(
+  parser: &mut JsoncParser<'de>,
+  visitor: V,
+) -> Result<V::Value, ParseError> {
+  let open_start = parser.scanner.token_start();
+  parser.enter_container()?;
+  if parser.scanner.peek_byte() == Some(b']') {
+    parser.scanner.consume_byte();
+    parser.exit_container();
+    return visitor
+      .visit_seq(EmptySeqAccess)
+      .map_err(|e| attach_range_pos(parser, Range::new(open_start, open_start + 1), e));
+  }
+  let seq_state = Cell::new(SeqState::BeforeFirst);
+  let result = visitor.visit_seq(ScannerSeqAccess {
+    parser,
+    state: &seq_state,
+  });
+  if result.is_ok()
+    && seq_state.get() != SeqState::Finished
+    && let Err(e) = drain_array(parser, seq_state.get() == SeqState::BeforeFirst)
+  {
+    parser.exit_container();
+    return Err(e);
+  }
+  parser.exit_container();
+  result.map_err(|e| attach_range_pos(parser, Range::new(open_start, open_start + 1), e))
+}
+
+struct EmptySeqAccess;
+
+impl<'de> SeqAccess<'de> for EmptySeqAccess {
+  type Error = ParseError;
+
+  fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, _seed: T) -> Result<Option<T::Value>, Self::Error> {
+    Ok(None)
+  }
+}
+
+fn deserialize_map_body<'de, V: Visitor<'de>>(
+  parser: &mut JsoncParser<'de>,
+  visitor: V,
+) -> Result<V::Value, ParseError> {
+  let open_start = parser.scanner.token_start();
+  parser.enter_container()?;
+  let map_state = Cell::new(MapState::BeforeFirst);
+  let result = visitor.visit_map(ScannerMapAccess {
+    parser,
+    state: &map_state,
+  });
+  if result.is_ok()
+    && map_state.get() != MapState::Finished
+    && let Err(e) = drain_object(parser, map_state.get())
+  {
+    parser.exit_container();
+    return Err(e);
+  }
+  parser.exit_container();
+  result.map_err(|e| {
+    // errors raised immediately after next_key_seed (e.g. duplicate_field) belong to that key
+    let err_range = if map_state.get() == MapState::PendingValue {
+      Range::new(parser.scanner.token_start(), parser.scanner.token_end())
+    } else {
+      Range::new(open_start, open_start + 1)
+    };
+    attach_range_pos(parser, err_range, e)
+  })
+}
+
+#[inline]
+fn deserialize_value<'de, T: DeserializeSeed<'de>>(
+  parser: &mut JsoncParser<'de>,
+  seed: T,
+) -> Result<T::Value, ParseError> {
+  let Some(b) = parser.skip_trivia()? else {
+    return Err(unexpected_eof_error(parser));
+  };
+  deserialize_value_at_byte(parser, b, |p| seed.deserialize(p))
+}
+
+/// Validates that `b` starts a value token, invokes `f` directly at the current scanner position,
+/// and drains any unread value if `f` returns without consuming input.
+#[inline]
+fn deserialize_value_at_byte<'de, T>(
+  parser: &mut JsoncParser<'de>,
+  b: u8,
+  f: impl FnOnce(&mut JsoncParser<'de>) -> Result<T, ParseError>,
+) -> Result<T, ParseError> {
+  let value_start = parser.scanner.token_start();
+  let is_fast_value_start = matches!(b, b'"' | b'{' | b'[' | b'0'..=b'9' | b'-')
+    || (b == b't' && parser.scanner.peek_keyword("true"))
+    || (b == b'f' && parser.scanner.peek_keyword("false"))
+    || (b == b'n' && parser.scanner.peek_keyword("null"));
+  if !is_fast_value_start {
+    validate_slow_value_start(parser, b, value_start)?;
+  }
+  match f(parser) {
+    Ok(value) => {
+      if parser.scanner.token_end() == value_start {
+        drain_unconsumed_value(parser)?;
+      }
+      Ok(value)
+    }
+    Err(e) => Err(finish_value_error(parser, b, value_start, e)),
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn validate_slow_value_start(parser: &mut JsoncParser, b: u8, value_start: usize) -> Result<(), ParseError> {
+  let token = parser.scanner.scan_token_from_byte(b)?;
+  if !token.is_value_start() {
+    return Err(parser.unexpected_token_error(&token));
+  }
+  parser.scanner.rewind_to(value_start);
+  Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn drain_unconsumed_value(parser: &mut JsoncParser) -> Result<(), ParseError> {
+  <::serde::de::IgnoredAny as ::serde::Deserialize>::deserialize(&mut *parser)?;
+  Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn finish_value_error(parser: &mut JsoncParser, b: u8, value_start: usize, err: ParseError) -> ParseError {
+  if parser.scanner.token_end() == value_start {
+    // deserializer returned an error before reading the value; measure the first token's span
+    // and drain any unread container so parser state stays consistent
+    let end = match parser.scanner.scan_token_from_byte(b) {
+      Ok(token) => {
+        let end = parser.scanner.token_end();
+        match token {
+          Token::OpenBracket if parser.enter_container().is_ok() => {
+            let _ = drain_array(parser, true);
+            parser.exit_container();
+          }
+          Token::OpenBrace if parser.enter_container().is_ok() => {
+            let _ = drain_object(parser, MapState::BeforeFirst);
+            parser.exit_container();
+          }
+          _ => {}
+        }
+        end
+      }
+      Err(scan_err) => return scan_err,
+    };
+    err.with_position(Range::new(value_start, end), parser.text)
+  } else {
+    err.with_position(Range::new(value_start, parser.scanner.token_end()), parser.text)
+  }
+}
+
+/// Deserializes empty, whitespace-only, or comment-only root input as `null`.
+struct EmptyNullDeserializer;
+
+impl<'de> ::serde::Deserializer<'de> for EmptyNullDeserializer {
+  type Error = ParseError;
+
+  fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    visitor.visit_unit()
+  }
+
+  fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    visitor.visit_none()
+  }
+
+  fn deserialize_newtype_struct<V: Visitor<'de>>(
+    self,
+    _name: &'static str,
+    visitor: V,
+  ) -> Result<V::Value, Self::Error> {
+    visitor.visit_newtype_struct(self)
+  }
+
+  fn deserialize_enum<V: Visitor<'de>>(
+    self,
+    _name: &'static str,
+    _variants: &'static [&'static str],
+    _visitor: V,
+  ) -> Result<V::Value, Self::Error> {
+    Err(ParseError::custom_err(
+      "expected a string or object for enum".to_string(),
+    ))
+  }
+
+  forward_to_deserialize_any! {
+    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64
     char str string bytes byte_buf unit unit_struct
     seq tuple tuple_struct map struct identifier ignored_any
   }
 }
 
-fn deserialize_token<'de, V: Visitor<'de>>(
-  parser: &mut JsoncParser<'de>,
-  token: Token<'de>,
-  visitor: V,
-) -> Result<V::Value, ParseError> {
-  let token_range = Range::new(parser.scanner.token_start(), parser.scanner.token_end());
-  let text = parser.text;
-  let result = match token {
-    Token::Null => visitor.visit_unit(),
-    Token::Boolean(b) => visitor.visit_bool(b),
-    Token::Number(n) => visit_number(n, visitor),
-    Token::String(s) => match s {
-      Cow::Borrowed(b) => visitor.visit_borrowed_str(b),
-      Cow::Owned(o) => visitor.visit_string(o),
-    },
-    Token::OpenBracket => {
-      parser.enter_container()?;
-      let seq_state = Cell::new(SeqState::BeforeFirst);
-      let result = visitor.visit_seq(ScannerSeqAccess {
-        parser,
-        state: &seq_state,
-      });
-      if result.is_ok()
-        && seq_state.get() != SeqState::Finished
-        && let Err(e) = drain_array(parser, seq_state.get() == SeqState::BeforeFirst)
-      {
-        parser.exit_container();
-        return Err(e);
-      }
-      parser.exit_container();
-      result
-    }
-    Token::OpenBrace => {
-      parser.enter_container()?;
-      let map_state = Cell::new(MapState::BeforeFirst);
-      let last_key_range = Cell::new(None);
-      let result = visitor.visit_map(ScannerMapAccess {
-        parser,
-        state: &map_state,
-        last_key_range: &last_key_range,
-      });
-      if result.is_ok()
-        && map_state.get() != MapState::Finished
-        && let Err(e) = drain_object(parser, map_state.get())
-      {
-        parser.exit_container();
-        return Err(e);
-      }
-      parser.exit_container();
-      // errors raised immediately after next_key_seed (e.g. duplicate_field) belong to that key
-      let err_range = last_key_range.get().unwrap_or(token_range);
-      return result.map_err(|e| e.with_position(err_range, text));
-    }
-    other => return Err(parser.unexpected_token_error(&other)),
-  };
-  result.map_err(|e| e.with_position(token_range, text))
-}
-
-fn deserialize_value<'de, T: DeserializeSeed<'de>>(
-  parser: &mut JsoncParser<'de>,
-  seed: T,
-) -> Result<T::Value, ParseError> {
-  let Some(token) = parser.scan()? else {
-    return Err(
-      parser
-        .scanner
-        .create_error_for_current_token(ParseErrorKind::Custom("unexpected end of input".to_string())),
-    );
-  };
-  let value_start = parser.scanner.token_start();
-  deserialize_put_back(parser, token, value_start, |p| seed.deserialize(p))
-}
-
-/// Validates a scanned value token, puts it back for user deserialization,
-/// and drains any value left unconsumed so `pending_token` is always cleared.
-fn deserialize_put_back<'de, T>(
-  parser: &mut JsoncParser<'de>,
-  token: Token<'de>,
-  value_start: usize,
-  f: impl FnOnce(&mut JsoncParser<'de>) -> Result<T, ParseError>,
-) -> Result<T, ParseError> {
-  if !token.is_value_start() {
-    return Err(parser.unexpected_token_error(&token));
-  }
-  let text = parser.text;
-  parser.put_back(token);
-  match f(parser) {
-    Ok(value) => {
-      if parser.has_pending_token() {
-        <::serde::de::IgnoredAny as ::serde::Deserialize>::deserialize(&mut *parser)?;
-      }
-      Ok(value)
-    }
-    Err(e) => {
-      let err = e.with_position(Range::new(value_start, parser.scanner.token_end()), text);
-      if parser.has_pending_token() {
-        let _ = <::serde::de::IgnoredAny as ::serde::Deserialize>::deserialize(&mut *parser);
-      }
-      Err(err)
-    }
-  }
-}
-
 // number handling
 
-fn visit_number<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value, ParseError> {
+#[inline(never)]
+fn visit_number_slow<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value, ParseError> {
   if let Some((negative, hex)) = parse_hex_prefix(raw) {
     return match parse_hex_int(negative, hex)? {
       HexInt::Unsigned(v) => visitor.visit_u64(v),
@@ -287,16 +603,21 @@ fn visit_number<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value,
   }
 
   let num_str = raw.strip_prefix('+').unwrap_or(raw);
-  if num_str.starts_with('-') {
-    if let Ok(v) = num_str.parse::<i64>() {
-      // `-0` parses as `0i64` and loses the sign; visit `-0.0` to match serde_json
-      if v == 0 {
-        return visitor.visit_f64(-0.0);
+  let bytes = num_str.as_bytes();
+  // floats contain '.', 'e', or 'E'; skip integer parsing directly to f64::from_str
+  let has_float_marker = bytes.iter().any(|&b| matches!(b, b'.' | b'e' | b'E'));
+  if !has_float_marker {
+    if bytes.first() == Some(&b'-') {
+      if let Ok(v) = num_str.parse::<i64>() {
+        // `-0` parses as `0i64` and loses the sign; visit `-0.0` to match serde_json
+        if v == 0 {
+          return visitor.visit_f64(-0.0);
+        }
+        return visitor.visit_i64(v);
       }
-      return visitor.visit_i64(v);
+    } else if let Ok(v) = num_str.parse::<u64>() {
+      return visitor.visit_u64(v);
     }
-  } else if let Ok(v) = num_str.parse::<u64>() {
-    return visitor.visit_u64(v);
   }
   match num_str.parse::<f64>() {
     Ok(v) if v.is_finite() => visitor.visit_f64(v),
@@ -311,19 +632,41 @@ fn deserialize_number_with<'de, V: Visitor<'de>>(
   visitor: V,
   visit: impl FnOnce(&str, V) -> Result<V::Value, ParseError>,
 ) -> Result<V::Value, ParseError> {
-  match parser.scan()? {
-    None => Err(
-      parser
-        .scanner
-        .create_error_for_current_token(ParseErrorKind::Custom("unexpected end of input".to_string())),
-    ),
-    Some(Token::Number(raw)) => {
-      let token_range = Range::new(parser.scanner.token_start(), parser.scanner.token_end());
-      let text = parser.text;
-      visit(raw, visitor).map_err(|e| e.with_position(token_range, text))
+  let Some(b) = parser.skip_trivia()? else {
+    return Err(unexpected_eof_error(parser));
+  };
+  match b {
+    b'0'..=b'9' | b'-' | b'+' => {
+      let raw = parser.scanner.scan_number_str()?;
+      visit(raw, visitor).map_err(|e| attach_current_token_pos(parser, e))
     }
-    Some(token) => deserialize_token(parser, token, visitor),
+    _ => match parser.scanner.scan_token_from_byte(b)? {
+      Token::Number(raw) => visit(raw, visitor).map_err(|e| attach_current_token_pos(parser, e)),
+      token => deserialize_token_slow(parser, token, visitor),
+    },
   }
+}
+
+#[cold]
+#[inline(never)]
+fn deserialize_token_slow<'de, V: Visitor<'de>>(
+  parser: &mut JsoncParser<'de>,
+  token: Token<'de>,
+  visitor: V,
+) -> Result<V::Value, ParseError> {
+  let res = match token {
+    Token::Null => visitor.visit_unit(),
+    Token::Boolean(b) => visitor.visit_bool(b),
+    Token::Number(raw) => visit_number_slow(raw, visitor),
+    Token::String(s) => match s {
+      Cow::Borrowed(b) => visitor.visit_borrowed_str(b),
+      Cow::Owned(o) => visitor.visit_string(o),
+    },
+    Token::OpenBracket => return deserialize_seq_body(parser, visitor),
+    Token::OpenBrace => return deserialize_map_body(parser, visitor),
+    other => return Err(parser.unexpected_token_error(&other)),
+  };
+  res.map_err(|e| attach_current_token_pos(parser, e))
 }
 
 fn visit_i128<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value, ParseError> {
@@ -355,7 +698,7 @@ fn visit_i128<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value, P
   if is_decimal_integer(num_str) {
     return Err(number_out_of_range_error());
   }
-  visit_number(raw, visitor)
+  visit_number_slow(raw, visitor)
 }
 
 fn visit_u128<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value, ParseError> {
@@ -386,7 +729,7 @@ fn visit_u128<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value, P
     }
     return Err(number_out_of_range_error());
   }
-  visit_number(raw, visitor)
+  visit_number_slow(raw, visitor)
 }
 
 fn visit_f32<'de, V: Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value, ParseError> {
@@ -463,26 +806,33 @@ fn number_out_of_range_error() -> ParseError {
 
 /// Consumes remaining array elements and the closing `]` when a visitor
 /// (e.g. for a tuple or zero-length array) stops reading before the end of the array.
+#[cold]
+#[inline(never)]
 fn drain_array(parser: &mut JsoncParser, mut first: bool) -> Result<(), ParseError> {
   loop {
-    let token = if first {
+    let next_byte = if first {
       first = false;
-      parser.scan()?
-    } else {
-      parser.scan_array_comma()?
-    };
-    match token {
-      Some(Token::CloseBracket) => return Ok(()),
-      Some(token) => {
-        parser.put_back(token);
-        <::serde::de::IgnoredAny as ::serde::Deserialize>::deserialize(&mut *parser)?;
+      match parser.skip_trivia()? {
+        Some(b']') => {
+          parser.scanner.consume_byte();
+          return Ok(());
+        }
+        Some(b) => Some(b),
+        None => {
+          return Err(
+            parser
+              .scanner
+              .create_error_for_current_token(ParseErrorKind::UnterminatedArray),
+          );
+        }
       }
-      None => {
-        return Err(
-          parser
-            .scanner
-            .create_error_for_current_token(ParseErrorKind::UnterminatedArray),
-        );
+    } else {
+      parser.scan_array_next_byte_after_element()?
+    };
+    match next_byte {
+      None => return Ok(()),
+      Some(b) => {
+        deserialize_any_from_byte(parser, b, ::serde::de::IgnoredAny)?;
       }
     }
   }
@@ -504,29 +854,37 @@ impl<'de, 'b> SeqAccess<'de> for ScannerSeqAccess<'de, 'b> {
   type Error = ParseError;
 
   fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
-    let token = match self.state.get() {
-      SeqState::BeforeFirst => self.parser.scan()?,
-      SeqState::AfterElement => self.parser.scan_array_comma()?,
+    let next_byte = match self.state.get() {
+      SeqState::BeforeFirst => match self.parser.skip_trivia()? {
+        Some(b']') => {
+          self.parser.scanner.consume_byte();
+          self.state.set(SeqState::Finished);
+          return Ok(None);
+        }
+        Some(b) => {
+          self.state.set(SeqState::AfterElement);
+          b
+        }
+        None => {
+          return Err(
+            self
+              .parser
+              .scanner
+              .create_error_for_current_token(ParseErrorKind::UnterminatedArray),
+          );
+        }
+      },
+      SeqState::AfterElement => match self.parser.scan_array_next_byte_after_element()? {
+        Some(b) => b,
+        None => {
+          self.state.set(SeqState::Finished);
+          return Ok(None);
+        }
+      },
       SeqState::Finished => return Ok(None),
     };
 
-    match token {
-      Some(Token::CloseBracket) => {
-        self.state.set(SeqState::Finished);
-        Ok(None)
-      }
-      Some(token) => {
-        self.state.set(SeqState::AfterElement);
-        let value_start = self.parser.scanner.token_start();
-        deserialize_put_back(self.parser, token, value_start, |p| seed.deserialize(p)).map(Some)
-      }
-      None => Err(
-        self
-          .parser
-          .scanner
-          .create_error_for_current_token(ParseErrorKind::UnterminatedArray),
-      ),
-    }
+    deserialize_value_at_byte(self.parser, next_byte, |p| seed.deserialize(p)).map(Some)
   }
 }
 
@@ -534,6 +892,8 @@ impl<'de, 'b> SeqAccess<'de> for ScannerSeqAccess<'de, 'b> {
 
 /// Consumes remaining object entries and the closing `}` when a visitor
 /// stops reading before the end of the object.
+#[cold]
+#[inline(never)]
 fn drain_object(parser: &mut JsoncParser, state: MapState) -> Result<(), ParseError> {
   let mut first = match state {
     MapState::BeforeFirst => true,
@@ -569,7 +929,6 @@ enum MapState {
 struct ScannerMapAccess<'a, 'b> {
   parser: &'b mut JsoncParser<'a>,
   state: &'b Cell<MapState>,
-  last_key_range: &'b Cell<Option<Range>>,
 }
 
 impl<'de, 'b> MapAccess<'de> for ScannerMapAccess<'de, 'b> {
@@ -579,7 +938,6 @@ impl<'de, 'b> MapAccess<'de> for ScannerMapAccess<'de, 'b> {
     let first = match self.state.get() {
       MapState::BeforeFirst => true,
       MapState::PendingValue => {
-        self.last_key_range.set(None);
         self.parser.scan_object_colon()?;
         self.state.set(MapState::AfterEntry);
         <::serde::de::IgnoredAny as ::serde::Deserialize>::deserialize(&mut *self.parser)?;
@@ -593,20 +951,16 @@ impl<'de, 'b> MapAccess<'de> for ScannerMapAccess<'de, 'b> {
     match key {
       None => {
         self.state.set(MapState::Finished);
-        self.last_key_range.set(None);
         Ok(None)
       }
       Some(key) => {
-        let key_range = Range::new(self.parser.scanner.token_start(), self.parser.scanner.token_end());
-        let text = self.parser.text;
         self.state.set(MapState::PendingValue);
-        self.last_key_range.set(Some(key_range));
         // borrow the key from the source when it's clean, only allocating for
         // owned (escaped) keys — mirrors the value path's `Cow` keys
         seed
           .deserialize(MapKeyDeserializer(key.into_cow()))
           .map(Some)
-          .map_err(|e| e.with_position(key_range, text))
+          .map_err(|e| attach_current_token_pos(self.parser, e))
       }
     }
   }
@@ -622,10 +976,39 @@ impl<'de, 'b> MapAccess<'de> for ScannerMapAccess<'de, 'b> {
           )),
       );
     }
-    self.last_key_range.set(None);
     self.parser.scan_object_colon()?;
     self.state.set(MapState::AfterEntry);
     deserialize_value(self.parser, seed)
+  }
+
+  fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(
+    &mut self,
+    kseed: K,
+    vseed: V,
+  ) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
+    let first = match self.state.get() {
+      MapState::BeforeFirst => true,
+      MapState::PendingValue => {
+        self.parser.scan_object_colon()?;
+        self.state.set(MapState::AfterEntry);
+        <::serde::de::IgnoredAny as ::serde::Deserialize>::deserialize(&mut *self.parser)?;
+        false
+      }
+      MapState::AfterEntry => false,
+      MapState::Finished => return Ok(None),
+    };
+    let Some(key) = self.parser.scan_object_entry(first)? else {
+      self.state.set(MapState::Finished);
+      return Ok(None);
+    };
+    self.state.set(MapState::PendingValue);
+    let k = kseed
+      .deserialize(MapKeyDeserializer(key.into_cow()))
+      .map_err(|e| attach_current_token_pos(self.parser, e))?;
+    self.parser.scan_object_colon()?;
+    self.state.set(MapState::AfterEntry);
+    let v = deserialize_value(self.parser, vseed)?;
+    Ok(Some((k, v)))
   }
 }
 
@@ -728,61 +1111,127 @@ impl<'de> ::serde::Deserializer<'de> for MapKeyDeserializer<'de> {
   }
 }
 
-fn deserialize_int_key<'de, V: Visitor<'de>>(s: &str, visitor: V) -> Result<V::Value, ParseError> {
-  if !is_valid_json_int(s) {
-    return Err(::serde::de::Error::invalid_type(Unexpected::Str(s), &visitor));
+enum IntKeyResult<T> {
+  Value(T),
+  InvalidSyntax,
+  Overflow,
+}
+
+fn parse_json_int_key_u64(s: &str) -> IntKeyResult<(bool, u64)> {
+  if s == "0" {
+    return IntKeyResult::Value((false, 0));
   }
-  if s.starts_with('-') {
-    match s.parse::<i64>() {
-      Ok(v) => visitor.visit_i64(v),
-      Err(_) => Err(number_out_of_range_error()),
-    }
+  let bytes = s.as_bytes();
+  let (negative, digits) = if let Some(rest) = bytes.strip_prefix(b"-") {
+    (true, rest)
   } else {
-    match s.parse::<u64>() {
-      Ok(v) => visitor.visit_u64(v),
-      Err(_) => Err(number_out_of_range_error()),
+    (false, bytes)
+  };
+  let Some(&first @ b'1'..=b'9') = digits.first() else {
+    return IntKeyResult::InvalidSyntax;
+  };
+  let mut value = (first - b'0') as u64;
+  for (idx, &b) in digits[1..].iter().enumerate() {
+    let d = b.wrapping_sub(b'0');
+    if d > 9 {
+      return IntKeyResult::InvalidSyntax;
+    }
+    match value.checked_mul(10).and_then(|v| v.checked_add(d as u64)) {
+      Some(next) => value = next,
+      None => {
+        return if digits[idx + 2..].iter().all(|b| b.is_ascii_digit()) {
+          IntKeyResult::Overflow
+        } else {
+          IntKeyResult::InvalidSyntax
+        };
+      }
+    }
+  }
+  IntKeyResult::Value((negative, value))
+}
+
+fn parse_json_int_key_u128(s: &str) -> IntKeyResult<(bool, u128)> {
+  if s == "0" {
+    return IntKeyResult::Value((false, 0));
+  }
+  let bytes = s.as_bytes();
+  let (negative, digits) = if let Some(rest) = bytes.strip_prefix(b"-") {
+    (true, rest)
+  } else {
+    (false, bytes)
+  };
+  let Some(&first @ b'1'..=b'9') = digits.first() else {
+    return IntKeyResult::InvalidSyntax;
+  };
+  let mut value = (first - b'0') as u128;
+  for (idx, &b) in digits[1..].iter().enumerate() {
+    let d = b.wrapping_sub(b'0');
+    if d > 9 {
+      return IntKeyResult::InvalidSyntax;
+    }
+    match value.checked_mul(10).and_then(|v| v.checked_add(d as u128)) {
+      Some(next) => value = next,
+      None => {
+        return if digits[idx + 2..].iter().all(|b| b.is_ascii_digit()) {
+          IntKeyResult::Overflow
+        } else {
+          IntKeyResult::InvalidSyntax
+        };
+      }
+    }
+  }
+  IntKeyResult::Value((negative, value))
+}
+
+fn deserialize_int_key<'de, V: Visitor<'de>>(s: &str, visitor: V) -> Result<V::Value, ParseError> {
+  match parse_json_int_key_u64(s) {
+    IntKeyResult::InvalidSyntax => Err(::serde::de::Error::invalid_type(Unexpected::Str(s), &visitor)),
+    IntKeyResult::Overflow => Err(number_out_of_range_error()),
+    IntKeyResult::Value((false, v)) => visitor.visit_u64(v),
+    IntKeyResult::Value((true, v)) => {
+      if v <= i64::MIN.unsigned_abs() {
+        visitor.visit_i64(v.wrapping_neg() as i64)
+      } else {
+        Err(number_out_of_range_error())
+      }
     }
   }
 }
 
 fn deserialize_i128_key<'de, V: Visitor<'de>>(s: &str, visitor: V) -> Result<V::Value, ParseError> {
-  if !is_valid_json_int(s) {
-    return Err(::serde::de::Error::invalid_type(Unexpected::Str(s), &visitor));
+  match parse_json_int_key_u128(s) {
+    IntKeyResult::InvalidSyntax => Err(::serde::de::Error::invalid_type(Unexpected::Str(s), &visitor)),
+    IntKeyResult::Overflow => Err(number_out_of_range_error()),
+    IntKeyResult::Value((false, v)) => {
+      if let Ok(v) = i128::try_from(v) {
+        visitor.visit_i128(v)
+      } else {
+        visitor.visit_u128(v)
+      }
+    }
+    IntKeyResult::Value((true, v)) => {
+      if v <= i128::MIN.unsigned_abs() {
+        visitor.visit_i128(v.wrapping_neg() as i128)
+      } else {
+        Err(number_out_of_range_error())
+      }
+    }
   }
-  if let Ok(v) = s.parse::<i128>() {
-    return visitor.visit_i128(v);
-  }
-  if !s.starts_with('-')
-    && let Ok(v) = s.parse::<u128>()
-  {
-    return visitor.visit_u128(v);
-  }
-  Err(number_out_of_range_error())
 }
 
 fn deserialize_u128_key<'de, V: Visitor<'de>>(s: &str, visitor: V) -> Result<V::Value, ParseError> {
-  if !is_valid_json_int(s) {
-    return Err(::serde::de::Error::invalid_type(Unexpected::Str(s), &visitor));
-  }
-  if s.starts_with('-') {
-    match s.parse::<i128>() {
-      Ok(v) => visit_signed_int(v, visitor),
-      Err(_) => Err(number_out_of_range_error()),
-    }
-  } else {
-    match s.parse::<u128>() {
-      Ok(v) => visitor.visit_u128(v),
-      Err(_) => Err(number_out_of_range_error()),
+  match parse_json_int_key_u128(s) {
+    IntKeyResult::InvalidSyntax => Err(::serde::de::Error::invalid_type(Unexpected::Str(s), &visitor)),
+    IntKeyResult::Overflow => Err(number_out_of_range_error()),
+    IntKeyResult::Value((false, v)) => visitor.visit_u128(v),
+    IntKeyResult::Value((true, v)) => {
+      if v <= i128::MIN.unsigned_abs() {
+        visit_signed_int(v.wrapping_neg() as i128, visitor)
+      } else {
+        Err(number_out_of_range_error())
+      }
     }
   }
-}
-
-fn is_valid_json_int(s: &str) -> bool {
-  if s == "0" {
-    return true;
-  }
-  let digits = s.strip_prefix('-').unwrap_or(s);
-  matches!(digits.as_bytes().first(), Some(b'1'..=b'9')) && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_valid_json_float(s: &str) -> bool {
@@ -1009,13 +1458,22 @@ impl<'de, 'b> VariantAccess<'de> for ObjectVariantAccess<'de, 'b> {
 
   fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error> {
     self.value_consumed.set(true);
-    match self.parser.scan()? {
-      Some(Token::OpenBracket) => deserialize_token(self.parser, Token::OpenBracket, visitor),
-      other => Err(unexpected_or_expected_error(
-        self.parser,
-        other,
-        "expected an array for tuple variant",
-      )),
+    match self.parser.skip_trivia()? {
+      Some(b'[') => {
+        self.parser.scanner.consume_byte();
+        deserialize_seq_body(self.parser, visitor)
+      }
+      other => {
+        let token = match other {
+          Some(b) => Some(self.parser.scanner.scan_token_from_byte(b)?),
+          None => None,
+        };
+        Err(unexpected_or_expected_error(
+          self.parser,
+          token,
+          "expected an array for tuple variant",
+        ))
+      }
     }
   }
 
@@ -1025,15 +1483,47 @@ impl<'de, 'b> VariantAccess<'de> for ObjectVariantAccess<'de, 'b> {
     visitor: V,
   ) -> Result<V::Value, Self::Error> {
     self.value_consumed.set(true);
-    match self.parser.scan()? {
-      Some(Token::OpenBrace) => deserialize_token(self.parser, Token::OpenBrace, visitor),
-      other => Err(unexpected_or_expected_error(
-        self.parser,
-        other,
-        "expected an object for struct variant",
-      )),
+    match self.parser.skip_trivia()? {
+      Some(b'{') => {
+        self.parser.scanner.consume_byte();
+        deserialize_map_body(self.parser, visitor)
+      }
+      other => {
+        let token = match other {
+          Some(b) => Some(self.parser.scanner.scan_token_from_byte(b)?),
+          None => None,
+        };
+        Err(unexpected_or_expected_error(
+          self.parser,
+          token,
+          "expected an object for struct variant",
+        ))
+      }
     }
   }
+}
+
+#[cold]
+#[inline(never)]
+fn unexpected_eof_error(parser: &JsoncParser) -> ParseError {
+  parser
+    .scanner
+    .create_error_for_current_token(ParseErrorKind::Custom("unexpected end of input".to_string()))
+}
+
+#[cold]
+#[inline(never)]
+fn attach_current_token_pos(parser: &JsoncParser, err: ParseError) -> ParseError {
+  err.with_position(
+    Range::new(parser.scanner.token_start(), parser.scanner.token_end()),
+    parser.text,
+  )
+}
+
+#[cold]
+#[inline(never)]
+fn attach_range_pos(parser: &JsoncParser, range: Range, err: ParseError) -> ParseError {
+  err.with_position(range, parser.text)
 }
 
 fn unexpected_or_expected_error(parser: &JsoncParser, token: Option<Token>, expected_msg: &str) -> ParseError {
@@ -4527,12 +5017,42 @@ mod tests {
     let err = parse_to_serde_value::<AlwaysErr>("}", &default_opts).unwrap_err();
     assert!(matches!(err.kind(), ParseErrorKind::UnexpectedCloseBrace), "got: {err}");
 
-    // direct deserialize_option clears pending_token after an error
+    // malformed or disallowed tokens fail with the scanner error rather than the visitor's error
+    let err = parse_to_serde_value::<AlwaysErr>("-", &default_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::ExpectedDigitFollowingNegativeSign),
+      "got: {err}"
+    );
+    let err = parse_to_serde_value::<AlwaysErr>("1e", &default_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::ExpectedPlusMinusOrDigitInNumberLiteral),
+      "got: {err}"
+    );
+    let err = parse_to_serde_value::<AlwaysErr>("\"unterminated", &default_opts).unwrap_err();
+    assert!(
+      matches!(
+        err.kind(),
+        ParseErrorKind::String(crate::ParseStringErrorKind::UnterminatedStringLiteral)
+      ),
+      "got: {err}"
+    );
+    let err = parse_to_serde_value::<AlwaysErr>("+1", &strict_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::UnaryPlusNumbersNotAllowed),
+      "got: {err}"
+    );
+    let err = parse_to_serde_value::<AlwaysErr>("0x1", &strict_opts).unwrap_err();
+    assert!(
+      matches!(err.kind(), ParseErrorKind::HexadecimalNumbersNotAllowed),
+      "got: {err}"
+    );
+
+    // direct deserialize_option drains the unread value after an error
     let mut parser = JsoncParser::new("\n  {\"k\": [1, 2]}", &default_opts);
     let err = <Option<AlwaysErr> as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
     assert_eq!(err.range(), Range::new(3, 4));
     assert_eq!(err.to_string(), "boom on line 2 column 3");
-    assert!(!parser.has_pending_token());
+    assert!(parser.scan().unwrap().is_none());
 
     // custom seq visitor catches Err from AlwaysErr / Option<AlwaysErr> and continues iteration
     #[derive(Debug, PartialEq)]
@@ -4655,7 +5175,6 @@ mod tests {
       for malformed in ["[{bad}, 42]", "[{bad: 1"] {
         let mut parser = JsoncParser::new(malformed, opts);
         let _ = <CatchSeq as ::serde::Deserialize>::deserialize(&mut parser);
-        assert!(!parser.has_pending_token(), "input: {malformed}");
         for _ in 0..512 {
           parser
             .enter_container()
@@ -4770,7 +5289,6 @@ mod tests {
           std::mem::discriminant(&expected_kind),
           "direct input: {bad}, got: {err}"
         );
-        assert!(!parser.has_pending_token());
 
         let mut parser = JsoncParser::new(bad, opts);
         let err = <Option<u32> as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
@@ -4803,12 +5321,12 @@ mod tests {
         );
       }
 
-      // valid value-start tokens still reach visit_some and clear pending_token on error
+      // valid value-start tokens still reach visit_some and drain the unread value on error
       let mut parser = JsoncParser::new("\n  {\"x\": 1}", opts);
       let err = <RejectSome as ::serde::Deserialize>::deserialize(&mut parser).unwrap_err();
       assert_eq!(err.range(), Range::new(3, 4));
       assert_eq!(err.to_string(), "value not allowed on line 2 column 3");
-      assert!(!parser.has_pending_token());
+      assert!(parser.scan().unwrap().is_none());
     }
   }
 
