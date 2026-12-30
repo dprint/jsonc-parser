@@ -143,7 +143,7 @@ impl ParseError {
   #[cold]
   #[inline(never)]
   pub(crate) fn new(range: Range, kind: ParseErrorKind, file_text: &str) -> ParseError {
-    let (line_display, column_display) = get_line_and_column_display(range, file_text);
+    let (line_display, column_display) = get_line_and_column_display(range.start, file_text);
     ParseError(Box::new(ParseErrorInner {
       range,
       line_display,
@@ -195,7 +195,7 @@ impl ParseError {
   #[inline(never)]
   pub(crate) fn with_position(mut self, range: Range, file_text: &str) -> ParseError {
     if self.0.range.start == 0 && self.0.range.end == 0 {
-      let (line_display, column_display) = get_line_and_column_display(range, file_text);
+      let (line_display, column_display) = get_line_and_column_display(range.start, file_text);
       self.0.range = range;
       self.0.line_display = line_display;
       self.0.column_display = column_display;
@@ -215,11 +215,11 @@ impl fmt::Display for ParseError {
   }
 }
 
-fn get_line_and_column_display(range: Range, file_text: &str) -> (usize, usize) {
+pub(crate) fn get_line_and_column_display(start: usize, file_text: &str) -> (usize, usize) {
   let bytes = file_text.as_bytes();
   let mut line_index = 0;
   let mut line_start = 0;
-  for (i, &b) in bytes[..range.start].iter().enumerate() {
+  for (i, &b) in bytes[..start].iter().enumerate() {
     // a lone \r ends a line comment, so it also counts as a line break here
     if b == b'\n' || b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
       line_index += 1;
@@ -227,7 +227,7 @@ fn get_line_and_column_display(range: Range, file_text: &str) -> (usize, usize) 
     }
   }
 
-  let line_slice = &file_text[line_start..range.start];
+  let line_slice = &file_text[line_start..start];
   // strip a file-leading UTF-8 BOM so line 1 columns match display width without error_unicode_width
   let line_slice = if line_index == 0 {
     line_slice.strip_prefix('\u{FEFF}').unwrap_or(line_slice)
