@@ -44,6 +44,32 @@ pub trait Ranged {
     &text[range.start..range.end]
   }
 
+  /// Gets the 1-based `(line, column)` of the range's start in the original
+  /// file text, using the same rules as [parse errors](crate::errors::ParseError).
+  ///
+  /// LF, CRLF, and lone CR each count as one line break. A leading UTF-8 BOM
+  /// is ignored. Columns count Unicode scalar values by default, or display
+  /// width with the `error_unicode_width` feature.
+  ///
+  /// Each call scans the prefix before the start byte index in O(start) time.
+  ///
+  /// # Panics
+  ///
+  /// Panics if the start byte index exceeds `file_text.len()` or is not on a
+  /// UTF-8 character boundary.
+  ///
+  /// # Example
+  ///
+  /// ```
+  /// use jsonc_parser::common::{Range, Ranged};
+  ///
+  /// let text = "[\n  42]";
+  /// assert_eq!(Range::new(4, 6).line_and_column_display(text), (2, 3));
+  /// ```
+  fn line_and_column_display(&self, file_text: &str) -> (usize, usize) {
+    crate::errors::get_line_and_column_display(self.start(), file_text)
+  }
+
   /// Gets the end byte index minus the start byte index of the range, saturating at `0` if `end < start`.
   fn width(&self) -> usize {
     let range = self.range();
@@ -176,6 +202,38 @@ fn fill_bare_decimal_point(num: &str) -> std::borrow::Cow<'_, str> {
 mod tests {
   use super::Range;
   use super::Ranged;
+
+  #[test]
+  fn range_line_and_column_display() {
+    for (text, start, expected) in [
+      ("", 0, (1, 1)),
+      ("\u{FEFF}x", 0, (1, 1)),
+      ("\u{FEFF}x", 3, (1, 1)),
+      ("é\nx", 3, (2, 1)),
+      ("a\r\nb", 2, (1, 3)),
+      ("a\r\nb", 3, (2, 1)),
+      ("a\rb", 2, (2, 1)),
+      ("a\n", 2, (2, 1)),
+    ] {
+      let range = Range::new(start, text.len());
+      assert_eq!(range.line_and_column_display(text), expected, "{text:?} at {start}");
+    }
+
+    let text = "éあ";
+    let eof = Range::from_byte_index(text.len());
+    let column = if cfg!(feature = "error_unicode_width") { 4 } else { 3 };
+    assert_eq!(eof.line_and_column_display(text), (1, column));
+  }
+
+  #[test]
+  fn range_line_and_column_matches_parse_error() {
+    let text = "[\r\n  \"あ\", @]";
+    let err = crate::parse_to_value(text, &Default::default()).unwrap_err();
+    assert_eq!(
+      err.range().line_and_column_display(text),
+      (err.line_display(), err.column_display())
+    );
+  }
 
   #[test]
   fn range_width_and_eq() {
